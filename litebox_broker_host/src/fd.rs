@@ -5,9 +5,8 @@ use alloc::vec::Vec;
 use litebox_broker_core::BrokerError;
 use litebox_broker_protocol::ObjectHandle;
 use litebox_broker_protocol::fd::{
-    FD_LIST_BUFFER_SIZE, FD_LIST_STRIDE, FD_POLL_BITMAP_SIZE, FdCreate, FdFileOperation, FdKind,
-    FdOperation, FdPollEvent, FdRequest, FdResponse, FdSocketOperation, GuestFd,
-    MAX_SOCKET_PEEK_BUFFER_SIZE,
+    FD_POLL_BITMAP_SIZE, FD_POLL_BUFFER_SIZE, FdCreate, FdFileOperation, FdKind, FdOperation,
+    FdPollEvent, FdRequest, FdResponse, FdSocketOperation, MAX_SOCKET_PEEK_BUFFER_SIZE,
 };
 use litebox_broker_protocol::fs::{
     FileAccessMode, FileOpenFlags, FileType, MAX_FILE_TRANSFER_SIZE,
@@ -18,8 +17,8 @@ use litebox_platform::buffer::WriteBuffer as _;
 
 use super::{
     Arc, BrokerOperation, BrokerProcess, BrokerResult, FileError, FileRequest, FileResponse,
-    ReadinessSink, RequestResult, SharedBufferPool, SharedBufferSequence, SharedMemory,
-    handle_request, write_shared_buffer,
+    ReadinessSink, RequestResult, SharedBufferPool, SharedMemory, handle_request,
+    write_shared_buffer,
 };
 
 pub(super) fn handle<Memory: SharedMemory>(
@@ -59,33 +58,35 @@ pub(super) fn handle<Memory: SharedMemory>(
                     .transpose()?;
                 target.fd_socket(process, socket, operation, buffer.as_mut(), readiness)?
             }
-            FdOperation::Close(fd) => FdResponse::Changed(target.close_fd(fd)?),
+            FdOperation::Close(fd) => {
+                target.close_fd(fd)?;
+                FdResponse::Done
+            }
             FdOperation::Rollback {
                 first,
                 second,
                 installed,
             } => {
-                let (revision, first, second) = target.rollback_fds(first, second, installed)?;
-                FdResponse::RolledBack {
-                    revision,
-                    first,
-                    second,
-                }
+                target.rollback_fds(first, second, installed)?;
+                FdResponse::Done
             }
             FdOperation::CloseRange {
                 first,
                 last,
                 cloexec,
-            } => FdResponse::Changed(target.sweep_fds(first, last, cloexec, false)?),
+            } => {
+                target.sweep_fds(first, last, cloexec, false)?;
+                FdResponse::Done
+            }
             FdOperation::Duplicate {
                 fd,
                 target: placement,
                 cloexec,
             } => {
-                let (first, revision) = target.duplicate_fd(fd, placement, cloexec)?;
+                let first = target.duplicate_fd(fd, placement, cloexec)?;
                 FdResponse::Installed {
                     first,
-                    revision,
+                    installed: 0,
                     second: None,
                     peer: None,
                 }
@@ -94,18 +95,9 @@ pub(super) fn handle<Memory: SharedMemory>(
             FdOperation::SetCloexec { fd, cloexec } => {
                 FdResponse::Cloexec(target.fd_cloexec(fd, Some(cloexec))?)
             }
-            FdOperation::Exec(None) => {
-                FdResponse::Changed(target.sweep_fds(GuestFd(0), GuestFd(u32::MAX), false, true)?)
-            }
-            FdOperation::Exec(Some(buffer)) => {
-                target.sweep_fds(GuestFd(0), GuestFd(u32::MAX), false, true)?;
-                list(target, buffer, buffers)?
-            }
-            FdOperation::List(buffer) => {
-                if request.pending_child.is_some() {
-                    target.register_readiness(readiness)?;
-                }
-                list(target, buffer, buffers)?
+            FdOperation::Exec => {
+                target.close_on_exec()?;
+                FdResponse::Done
             }
             FdOperation::Io {
                 file,
@@ -120,7 +112,10 @@ pub(super) fn handle<Memory: SharedMemory>(
                 target.cancel_fd_io(retry)?;
                 FdResponse::Done
             }
-            FdOperation::Stat(file) => litebox_broker_core::fs::stat(target, file)?,
+            FdOperation::Stat {
+                target: file,
+                expected,
+            } => litebox_broker_core::fs::stat(target, file, expected)?,
             FdOperation::GetStatus(fd) => target.fd_status(fd, None)?,
             FdOperation::SetStatus { fd, mask, flags } => {
                 target.fd_status(fd, Some((mask, flags)))?
@@ -138,7 +133,7 @@ pub(super) fn handle<Memory: SharedMemory>(
                         super::ErrorCode::MalformedRequest,
                     ));
                 }
-                let input = super::shared_buffer(buffers, buffer, FD_LIST_BUFFER_SIZE)?;
+                let input = super::shared_buffer(buffers, buffer, FD_POLL_BUFFER_SIZE)?;
                 let mut bitmap = super::allocate_zeroed(bitmap_len)?;
                 input
                     .copy_to_slice_at(0, &mut bitmap)
@@ -146,7 +141,7 @@ pub(super) fn handle<Memory: SharedMemory>(
                 let events = target.fd_poll(nfds, &bitmap)?;
                 let length = events.len() * FdPollEvent::SIZE;
                 if length > buffer.length() as usize {
-                    return Err(BrokerError::InvalidArgument.into());
+                    return Err(BrokerError::OutOfMemory.into());
                 }
                 let mut bytes = Vec::new();
                 bytes
@@ -155,7 +150,7 @@ pub(super) fn handle<Memory: SharedMemory>(
                 for event in &events {
                     bytes.extend_from_slice(&event.encode());
                 }
-                write_shared_buffer(buffers, buffer, &bytes, FD_LIST_BUFFER_SIZE)?;
+                write_shared_buffer(buffers, buffer, &bytes, FD_POLL_BUFFER_SIZE)?;
                 FdResponse::Polled(u32::try_from(events.len()).expect("bounded fd table"))
             }
             FdOperation::EpollCtl {
@@ -244,19 +239,6 @@ pub(super) fn handle<Memory: SharedMemory>(
     })
 }
 
-fn list<Memory: SharedMemory>(
-    target: &BrokerProcess,
-    buffer: SharedBufferSequence,
-    buffers: &SharedBufferPool<Memory>,
-) -> RequestResult<FdResponse> {
-    let (revision, bytes) = target.list_fds(buffer.length() as usize)?;
-    write_shared_buffer(buffers, buffer, &bytes, FD_LIST_BUFFER_SIZE)?;
-    Ok(FdResponse::Listed {
-        revision,
-        entries: u32::try_from(bytes.len() / FD_LIST_STRIDE).expect("bounded snapshot size"),
-    })
-}
-
 /// Reserves one descriptor, then creates its object with `create` and installs it.
 fn install_one(
     process: &BrokerProcess,
@@ -268,9 +250,9 @@ fn install_one(
 ) -> RequestResult<FdResponse> {
     let pending = target.reserve_fds::<1>(cloexec)?;
     let handle = create()?;
-    let ([first], revision) = pending.install(process, target, [(handle, kind)], readiness)?;
+    let ([first], _) = pending.install(process, target, [(handle, kind)], readiness)?;
     Ok(FdResponse::Installed {
-        revision,
+        installed: 0,
         first,
         second: None,
         peer: None,
@@ -298,7 +280,7 @@ fn create<Memory: SharedMemory>(
             let pending = target.reserve_fds::<2>(cloexec)?;
             let (read, write) =
                 litebox_broker_core::pipe::create(process, capacity, atomic_write_size, flags)?;
-            let ([first, second], revision) = pending.install(
+            let ([first, second], installed) = pending.install(
                 process,
                 target,
                 [(read, FdKind::PipeRead), (write, FdKind::PipeWrite)],
@@ -307,7 +289,7 @@ fn create<Memory: SharedMemory>(
             return Ok(FdResponse::Installed {
                 first,
                 second: Some(second),
-                revision,
+                installed,
                 peer: None,
             });
         }
@@ -320,19 +302,19 @@ fn create<Memory: SharedMemory>(
                 request.flags,
                 readiness,
             )?;
-            let ([first, second], revision) =
+            let ([first, second], installed) =
                 pending.install(target, target, [(first, kind), (second, kind)], readiness)?;
             return Ok(FdResponse::Installed {
                 first,
                 second: Some(second),
-                revision,
+                installed,
                 peer: None,
             });
         }
         FdCreate::Inet(request) => {
             let pending = target.reserve_fds::<1>(cloexec)?;
             let handle = litebox_broker_core::socket::create(process, request, readiness.clone())?;
-            let ([first], revision) = pending.install(
+            let ([first], _) = pending.install(
                 process,
                 target,
                 [(handle, FdKind::Inet(request.socket_type))],
@@ -340,7 +322,7 @@ fn create<Memory: SharedMemory>(
             )?;
             return Ok(FdResponse::Installed {
                 first,
-                revision,
+                installed: 0,
                 second: None,
                 peer: None,
             });
@@ -354,11 +336,10 @@ fn create<Memory: SharedMemory>(
                 readiness,
             )?;
             let kind = FdKind::Unix(request.socket_type);
-            let ([first], revision) =
-                pending.install(target, target, [(handle, kind)], readiness)?;
+            let ([first], _) = pending.install(target, target, [(handle, kind)], readiness)?;
             return Ok(FdResponse::Installed {
                 first,
-                revision,
+                installed: 0,
                 second: None,
                 peer: None,
             });
@@ -367,11 +348,11 @@ fn create<Memory: SharedMemory>(
             let pending = target.reserve_fds::<1>(cloexec)?;
             let handle =
                 litebox_broker_core::vsock_socket::create(process, request, readiness.clone())?;
-            let ([first], revision) =
+            let ([first], _) =
                 pending.install(process, target, [(handle, FdKind::Vsock)], readiness)?;
             return Ok(FdResponse::Installed {
                 first,
-                revision,
+                installed: 0,
                 second: None,
                 peer: None,
             });
@@ -445,11 +426,11 @@ fn create<Memory: SharedMemory>(
         }
         _ => unreachable!(),
     };
-    let ([first], revision) = pending.install(process, target, [(handle, kind)], readiness)?;
+    let ([first], _) = pending.install(process, target, [(handle, kind)], readiness)?;
     Ok(FdResponse::Installed {
         first,
         second: None,
-        revision,
+        installed: 0,
         peer,
     })
 }

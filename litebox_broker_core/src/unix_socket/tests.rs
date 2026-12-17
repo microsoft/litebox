@@ -9,7 +9,6 @@ use crate::readiness::tests::TestReadinessSink;
 use crate::test_platform::TestPlatform;
 use crate::test_support::TestBrokerBuilder;
 use crate::{CallerCredential, PolicyEngine};
-use litebox_broker_protocol::fd::FdInfo;
 use litebox_broker_protocol::unix_socket::MAX_UNIX_SOCKET_TRANSFER_SIZE;
 use std::vec;
 
@@ -26,11 +25,10 @@ fn install<const N: usize>(
         .install(process, process, objects, sink)
         .unwrap()
         .0
-        .map(|info| info.number)
 }
 
 fn handle_of(process: &BrokerProcess, fd: GuestFd) -> ObjectHandle {
-    process.fd_info(fd).unwrap().handle
+    process.fd_handle(fd).unwrap()
 }
 
 fn create(
@@ -59,7 +57,7 @@ fn create_pair(
 }
 
 fn open_file(process: &BrokerProcess, fd: GuestFd) -> Result<OpenFile> {
-    process.io_target(process.fd_info(fd)?.into())
+    process.io_target(fd.into())
 }
 
 fn listen(process: &BrokerProcess, fd: GuestFd, backlog: u32) -> Result<UnixSocketResult<()>> {
@@ -126,7 +124,7 @@ fn name(
 }
 
 struct ReceivedObjects {
-    objects: Vec<FdInfo>,
+    objects: Vec<GuestFd>,
     objects_truncated: bool,
 }
 
@@ -144,7 +142,7 @@ fn receive_objects(
         delivery.install(process, options, ObjectRights::all(), sink);
     data.truncate(received.received);
     ReceivedObjects {
-        objects: objects.into_iter().map(|fd| fd.info).collect(),
+        objects: objects.into_iter().map(|fd| fd.fd).collect(),
         objects_truncated,
     }
 }
@@ -293,7 +291,7 @@ impl Fixture {
             false,
             &self.readiness_sink,
         )? {
-            FdResponse::Installed { first, .. } => Ok(Ok(first.number)),
+            FdResponse::Installed { first, .. } => Ok(Ok(first)),
             FdResponse::UnixFailed(error) => Ok(Err(error)),
             FdResponse::SocketWouldBlock { retry, .. } => {
                 process.cancel_fd_io(retry)?;
@@ -1437,11 +1435,9 @@ fn messages_carry_references_to_other_processes() {
     let [object] = received.objects[..] else {
         panic!("expected one object, got {:?}", received.objects);
     };
-    assert_eq!(object.kind, FdKind::PipeWrite);
-    assert_eq!(fixture.other.fd_info(object.number), Ok(object));
     let ping: &[u8] = b"ping";
     assert_eq!(
-        crate::pipe::write(&fixture.other, object.handle, &ping),
+        crate::pipe::write(&fixture.other, handle_of(&fixture.other, object), &ping),
         Ok(4)
     );
     let mut data = vec![0; 8];
@@ -1478,18 +1474,18 @@ fn stream_receives_stop_after_the_bytes_sent_with_objects() {
     let (data, peeked) = fixture.receive_objects(process, reader, 16, 4, true);
     assert_eq!(data, b"abcd");
     assert_eq!(peeked.objects.len(), 1);
-    fixture.close(peeked.objects[0].number);
+    fixture.close(peeked.objects[0]);
     // A receive that ends before the carried bytes gets no objects.
     let (data, received) = fixture.receive_objects(process, reader, 1, 4, false);
     assert_eq!((&data[..], received.objects.len()), (&b"a"[..], 0));
     // A receive that starts in plain bytes stops after the carried ones.
     let (data, received) = fixture.receive_objects(process, reader, 16, 4, false);
     assert_eq!((&data[..], received.objects.len()), (&b"bcd"[..], 1));
-    fixture.close(received.objects[0].number);
+    fixture.close(received.objects[0]);
     // A partial receive of carried bytes still gets their objects, once.
     let (data, received) = fixture.receive_objects(process, reader, 1, 4, false);
     assert_eq!((&data[..], received.objects.len()), (&b"e"[..], 1));
-    fixture.close(received.objects[0].number);
+    fixture.close(received.objects[0]);
     let (data, received) = fixture.receive_objects(process, reader, 16, 4, false);
     assert_eq!((&data[..], received.objects.len()), (&b"f"[..], 0));
     fixture.close(carried);
@@ -1516,7 +1512,7 @@ fn receives_discard_the_objects_beyond_their_limit() {
     assert_eq!(received.objects.len(), 1);
     assert!(fixture.released(second_reader));
     assert!(!fixture.released(first_reader));
-    fixture.close(received.objects[0].number);
+    fixture.close(received.objects[0]);
     assert!(fixture.released(first_reader));
     assert_eq!(fixture.queued(), (0, 0));
 }
@@ -1633,7 +1629,7 @@ fn received_references_publish_changes_the_sender_makes() {
         ..ReceiveOptions::default()
     };
     let received = receive_objects(other, reader, &mut data, options, &readiness_sink);
-    let received_read_end = received.objects[0].handle;
+    let received_read_end = handle_of(other, received.objects[0]);
     sink.published.lock().unwrap().clear();
     sink.republished.lock().unwrap().clear();
 
@@ -1690,7 +1686,7 @@ fn passed_references_keep_the_senders_rights() {
         Ok(1)
     );
     let (_, received) = fixture.receive_objects(other, reader, 8, 1, false);
-    let (_, rights) = other.fd_object(received.objects[0].number).unwrap();
+    let (_, rights) = other.fd_object(received.objects[0]).unwrap();
     assert_eq!(rights, ObjectRights::WAIT);
 }
 
@@ -1800,9 +1796,9 @@ fn peeking_a_datagram_leaves_its_objects_queued() {
     let (_, received) = fixture.receive_objects(process, reader, 8, 1, false);
     assert_eq!((peeked.objects.len(), received.objects.len()), (1, 1));
     assert_eq!(fixture.in_flight(), 0);
-    fixture.close(peeked.objects[0].number);
+    fixture.close(peeked.objects[0]);
     assert!(!fixture.released(carried_reader));
-    fixture.close(received.objects[0].number);
+    fixture.close(received.objects[0]);
     assert!(fixture.released(carried_reader));
 }
 

@@ -59,12 +59,12 @@ impl BrokerProcess {
         let pending = self.reserve_fds::<1>(cloexec)?;
         match accept_socket(caller, &listener, flags, readiness.clone()) {
             Ok(SocketOutcome::Completed(accepted)) => {
-                let ([first], revision) =
+                let ([first], installed) =
                     pending.install(caller, self, [(accepted.handle, FdKind::Vsock)], readiness)?;
                 Ok(FdResponse::Installed {
                     first,
                     second: None,
-                    revision,
+                    installed,
                     peer: Some(FdPeer::Vsock(accepted.remote_address)),
                 })
             }

@@ -145,11 +145,13 @@ fn test_channel_negotiates_routes_one_request_and_returns_peer_closed() {
             startup: None,
         }
     );
-    let handle = match &channel.results[0] {
-        BrokerResult::Fd(FdResponse::Installed { first, .. }) => first.handle,
-        response => panic!("unexpected response: {response:?}"),
-    };
-    assert_ne!(handle.0, 0);
+    assert!(matches!(
+        channel.results[0],
+        BrokerResult::Fd(FdResponse::Installed {
+            first: litebox_broker_protocol::fd::GuestFd(0),
+            ..
+        })
+    ));
     assert_eq!(channel.response_ids, [RequestId(41)]);
 }
 

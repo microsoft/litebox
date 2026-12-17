@@ -5,18 +5,13 @@
 
 use litebox_broker_protocol::fs::{FileAccessMode, FileMode as Mode, FileOpenFlags};
 
-use crate::syscalls::{fd_cache::fd_errno, file::FilesState};
+use crate::syscalls::file::fd_errno;
 use crate::{GlobalState, ShimPlatform};
 use litebox_broker_protocol::fd::FdResponse;
 use litebox_common_linux::errno::Errno;
 
-impl<Platform: ShimPlatform> FilesState<Platform> {
-    pub(crate) fn initialize_stdio(
-        &self,
-        global: &GlobalState<Platform>,
-        context: &litebox::fs::Context,
-    ) -> Result<(), Errno> {
-        let mutation = self.mutation();
+impl<Platform: ShimPlatform> GlobalState<Platform> {
+    pub(crate) fn initialize_stdio(&self, context: &litebox::fs::Context) -> Result<(), Errno> {
         for (number, (path, access)) in [
             ("/dev/stdin", FileAccessMode::ReadOnly),
             ("/dev/stdout", FileAccessMode::WriteOnly),
@@ -25,7 +20,7 @@ impl<Platform: ShimPlatform> FilesState<Platform> {
         .into_iter()
         .enumerate()
         {
-            let response = global
+            let response = self
                 .litebox
                 .open_fd(
                     None,
@@ -38,14 +33,10 @@ impl<Platform: ShimPlatform> FilesState<Platform> {
                     false,
                 )
                 .map_err(|error| fd_errno(error, Errno::ENOBUFS))??;
-            let FdResponse::Installed {
-                first, revision, ..
-            } = response
-            else {
+            let FdResponse::Installed { first, .. } = response else {
                 return Err(Errno::EIO);
             };
-            assert_eq!(first.number.0 as usize, number);
-            mutation.install(revision, first);
+            assert_eq!(first.0 as usize, number);
         }
         Ok(())
     }

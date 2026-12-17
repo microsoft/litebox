@@ -301,9 +301,10 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
     }
 
     /// Reads from `fd`, waiting on the same open file even if the fd number is closed.
+    /// If requested, records the open file's identity for later mapping probes.
     #[expect(
         clippy::too_many_arguments,
-        reason = "private file mappings verify the identity returned with their data"
+        reason = "private file mappings capture the identity returned with their data"
     )]
     pub fn fd_read(
         &self,
@@ -313,9 +314,10 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
         mut buffer: impl ReadBuffer,
         offset: Option<usize>,
         mode: FdIoMode,
-        mapping_key: Option<ObjectHandle>,
+        mut mapping_key: Option<&mut Option<ObjectHandle>>,
     ) -> Result<FdReadResult, FdIoError> {
         let broker = self.broker_control().ok_or(ErrorCode::Internal)?;
+        let mapping = matches!(mode, FdIoMode::Map { .. });
         let mut mode = mode;
         with_staging(
             buffer.len().min(MAX_FILE_TRANSFER_SIZE as usize),
@@ -352,11 +354,10 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
                             object,
                             more,
                         }) => {
-                            if mapping_key.is_none_or(|key| key == object) {
-                                Ok((count as usize, more.then_some(object)))
-                            } else {
-                                Err(ErrorCode::UnknownObject.into())
+                            if let Some(key) = mapping_key.as_deref_mut() {
+                                *key = Some(object);
                             }
+                            Ok((count as usize, more.then_some(object)))
                         }
                         Ok(response) => io_response(response).map(|(count, _)| (count, None)),
                         Err(error) => Err(error),
@@ -382,10 +383,7 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
                     let Some(object) = next else {
                         return Ok(FdReadResult::Bytes(copied));
                     };
-                    mode = FdIoMode::ReadNext {
-                        object,
-                        mapping: mapping_key.is_some(),
-                    };
+                    mode = FdIoMode::ReadNext { object, mapping };
                 }
             },
         )

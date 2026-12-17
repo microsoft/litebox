@@ -36,7 +36,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             FileOpenFlags::NONE
         };
         Ok(self
-            .create_fds(
+            .create_fd(
                 FdCreate::Timer(CreateTimerRequest {
                     flags: status,
                     clock,
@@ -44,8 +44,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 flags.contains(TfdFlags::CLOEXEC),
                 Errno::ENOMEM,
             )?
-            .0
-            .number
             .0)
     }
 

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use litebox_broker_local::BrokerLocal;
 use litebox_broker_protocol::fd::{
-    FdCreate, FdInfo, FdIoMode, FdIoTarget, FdOperation, FdRequest, FdResponse,
+    FdCreate, FdIoMode, FdIoTarget, FdOperation, FdRequest, FdResponse, GuestFd,
 };
 use litebox_broker_protocol::fs::FileOpenFlags;
 use litebox_broker_protocol::process::{AllocateChildRequest, ProcessStartupData};
@@ -65,7 +65,7 @@ fn main() {
 fn create_eventfd<Channel: LocalCallChannel>(
     local: &BrokerLocal<Channel>,
     initial_count: u64,
-) -> FdInfo
+) -> GuestFd
 where
     Channel::Error: std::fmt::Debug,
 {
@@ -339,8 +339,8 @@ fn run_fake_runner(args: &[OsString]) {
             }
         }
         assert!(matches!(
-            fd_request(FdOperation::Close(tcp.number)),
-            FdResponse::Changed(_)
+            fd_request(FdOperation::Close(tcp)),
+            FdResponse::Done
         ));
 
         let udp = create(SocketType::Datagram, IpProtocol::Udp);
@@ -407,8 +407,8 @@ fn run_fake_runner(args: &[OsString]) {
             std::net::SocketAddrV4::new(gateway, udp_port)
         );
         assert!(matches!(
-            fd_request(FdOperation::Close(udp.number)),
-            FdResponse::Changed(_)
+            fd_request(FdOperation::Close(udp)),
+            FdResponse::Done
         ));
         return;
     }
@@ -468,7 +468,7 @@ fn run_fake_runner(args: &[OsString]) {
     start.wait();
     let mut concurrent_fds = callers
         .into_iter()
-        .map(|caller| caller.join().unwrap().number)
+        .map(|caller| caller.join().unwrap())
         .collect::<Vec<_>>();
     concurrent_fds.sort_unstable();
     concurrent_fds.dedup();
@@ -477,8 +477,8 @@ fn run_fake_runner(args: &[OsString]) {
     let fd = create_eventfd(&local, 0);
     let poll = || {
         use litebox_broker_protocol::fd::{FdPollEvent, FdPollState};
-        let mut bitmap = vec![0; (fd.number.0 as usize / 8) + 1];
-        bitmap[fd.number.0 as usize / 8] = 1 << (fd.number.0 % 8);
+        let mut bitmap = vec![0; (fd.0 as usize / 8) + 1];
+        bitmap[fd.0 as usize / 8] = 1 << (fd.0 % 8);
         let buffer = SharedBufferSequence::new(
             &[SharedBufferSlotIndex(0)],
             FdPollEvent::SIZE.max(bitmap.len()).try_into().unwrap(),
@@ -491,10 +491,10 @@ fn run_fake_runner(args: &[OsString]) {
         let [event] = events.as_slice() else {
             panic!("expected one poll record");
         };
-        let FdPollState::Ready { object, flags } = event.state else {
+        let FdPollState::Ready { flags, .. } = event.state else {
             panic!("expected eventfd readiness");
         };
-        assert_eq!((event.fd, object), (fd.number, fd.handle));
+        assert_eq!(event.fd, fd);
         flags
     };
     assert_eq!(poll(), ReadinessFlags::WRITE);

@@ -79,6 +79,7 @@ impl<'a, Platform: ShimPlatform> ElfFile<'a, Platform> {
                 MapFlags::MAP_PRIVATE | MapFlags::MAP_FIXED,
                 &file,
                 offset,
+                None,
             )?;
         }
         Ok(())

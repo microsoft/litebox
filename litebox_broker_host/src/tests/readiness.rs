@@ -47,8 +47,8 @@ fn association_shared_buffer_sequences_stage_ready_events() {
         panic!("expected eventfd");
     };
     let add = fd_op(FdOperation::EpollCtl {
-        queue: queue.number,
-        target: event.number,
+        queue,
+        target: event,
         control: EpollControl::Add(ReadinessQueueInterest {
             readiness: ReadinessFlags::READ,
             token: 0x1122_3344_5566_7788,
@@ -70,7 +70,7 @@ fn association_shared_buffer_sequences_stage_ready_events() {
         handle_request(
             &process,
             fd_op(FdOperation::EpollTake {
-                queue: queue.number,
+                queue,
                 expected,
                 buffer,
             }),
@@ -85,14 +85,15 @@ fn association_shared_buffer_sequences_stage_ready_events() {
         )
         .unwrap();
     let buffer = single_slot_sequence(3, 2 * READY_EVENT_SIZE);
+    let handle = process.fd_handle(queue).unwrap();
     assert_eq!(
-        take(buffer, Some(event.handle)),
+        take(buffer, Some(process.fd_handle(event).unwrap())),
         Err(RequestFailure::Respond(ErrorCode::UnknownObject))
     );
     assert_eq!(
-        take(buffer, Some(queue.handle)),
+        take(buffer, Some(handle)),
         Ok(BrokerResult::Fd(FdResponse::EpollReady {
-            object: queue.handle,
+            object: handle,
             count: 1
         }))
     );
@@ -122,6 +123,6 @@ fn association_shared_buffer_sequences_stage_ready_events() {
         );
     }
 
-    process.close_fd(queue.number).unwrap();
-    process.close_fd(event.number).unwrap();
+    process.close_fd(queue).unwrap();
+    process.close_fd(event).unwrap();
 }

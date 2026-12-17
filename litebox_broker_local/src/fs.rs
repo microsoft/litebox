@@ -698,8 +698,12 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
     pub fn set_process_executable(
         &self,
         handle: ObjectHandle,
+        close_on_exec: bool,
     ) -> Result<FileOperationResult<()>, Channel::Error> {
-        match self.request_file(FileRequest::SetProcessExecutable(handle))? {
+        match self.request_file(FileRequest::SetProcessExecutable {
+            handle,
+            close_on_exec,
+        })? {
             FileResponse::SetProcessExecutable => Ok(Ok(())),
             FileResponse::Failed(error) => Ok(Err(error)),
             response => panic!("broker returned unexpected set-executable response: {response:?}"),

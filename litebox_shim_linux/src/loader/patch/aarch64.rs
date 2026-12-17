@@ -12,7 +12,7 @@ use litebox_syscall_rewriter::RewriteOptions;
 use litebox_syscall_rewriter::aarch64::{CodeScanRanges, ElfCodeMetadata};
 use zerocopy::FromZeros as _;
 
-use super::{ElfPatchState, MappedFile, read_file_exact_at};
+use super::{ElfPatchInit, ElfPatchState, MappedFile, read_file_exact_at};
 use crate::{ShimPlatform, Task, UserPtr, UserPtrMut};
 
 /// Pre-patched AArch64 trampolines are populated (and their gates finalized)
@@ -202,27 +202,33 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// back to one page (with trap fallback on exhaustion) if scanning fails.
     pub(super) fn plan_runtime_trampoline(
         file: &MappedFile<'_, Platform>,
-    ) -> (ArchPatchState, usize) {
-        let scanned = file.status().ok().and_then(|stat| {
-            let file_size = usize::try_from(stat.size).ok()?;
+    ) -> Result<(ArchPatchState, usize), ElfPatchInit> {
+        let scanned = (|| {
+            let stat = file.status()?;
+            let file_size = usize::try_from(stat.size).map_err(|_| Errno::EOVERFLOW)?;
             let word_len = file_size.div_ceil(8);
-            let mut words = u64::new_vec_zeroed(word_len).ok()?;
+            let mut words = u64::new_vec_zeroed(word_len).map_err(|_| Errno::ENOMEM)?;
             let bytes = zerocopy::IntoBytes::as_mut_bytes(words.as_mut_slice());
-            read_file_exact_at(file, &mut bytes[..file_size], 0).ok()?;
-            let metadata = ElfCodeMetadata::parse_aligned_in_place(&mut words, file_size).ok()?;
+            read_file_exact_at(file, &mut bytes[..file_size], 0)?;
+            let metadata = ElfCodeMetadata::parse_aligned_in_place(&mut words, file_size)
+                .map_err(|_| Errno::ENOEXEC)?;
             let upper_bound = metadata
                 .trampoline_size_upper_bound(
                     &zerocopy::IntoBytes::as_bytes(words.as_slice())[..file_size],
                     crate::aarch64_rewrite_options(),
                 )
                 .ok();
-            Some((metadata, upper_bound))
-        });
-        let Some((metadata, upper_bound)) = scanned else {
-            litebox_util_log::warn!(
-                "AArch64 ELF pre-scan unavailable; using one-page trampoline with trap fallback"
-            );
-            return (ArchPatchState::default(), PAGE_SIZE);
+            Ok((metadata, upper_bound))
+        })();
+        let (metadata, upper_bound) = match scanned {
+            Ok(scanned) => scanned,
+            Err(Errno::EBADF) => return Err(ElfPatchInit::StaleFile),
+            Err(_) => {
+                litebox_util_log::warn!(
+                    "AArch64 ELF pre-scan unavailable; using one-page trampoline with trap fallback"
+                );
+                return Ok((ArchPatchState::default(), PAGE_SIZE));
+            }
         };
         let (executable_bytes, identified_bytes) = metadata.coverage_bytes();
         let initial_cursor = litebox_trampoline::TRAMPOLINE_ENTRY_POINT_BYTES
@@ -250,7 +256,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             trampoline_invalidated: false,
             code_metadata: Some(metadata),
         };
-        (arch, capacity)
+        Ok((arch, capacity))
     }
 
     /// Applies `request`, excluding AOT trampolines placed inside their load spans,

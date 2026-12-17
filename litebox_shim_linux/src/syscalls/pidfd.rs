@@ -3,13 +3,14 @@
 
 //! Process file descriptors (`pidfd_open(2)`).
 
-use litebox_broker_protocol::fd::{FdCreate, FdOperation, FdResponse, GuestFd};
+use litebox_broker_protocol::fd::{FdCreate, FdOperation, GuestFd};
 use litebox_broker_protocol::process::OpenProcessHandleRequest;
 use litebox_broker_protocol::{ProcessId, fs::FileOpenFlags};
 use litebox_common_linux::{PidfdFlags, errno::Errno};
 
 use litebox::process::PendingChild;
 
+use super::file::installed_fds;
 use crate::{ShimPlatform, Task, UserPtrMut};
 
 impl<Platform: ShimPlatform> Task<Platform> {
@@ -36,7 +37,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             FileOpenFlags::NONE
         };
         Ok(self
-            .create_fds(
+            .create_fd(
                 FdCreate::Pidfd(OpenProcessHandleRequest {
                     process_id: ProcessId(pid.cast_unsigned()),
                     flags: status,
@@ -44,8 +45,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 true,
                 Errno::EAGAIN,
             )?
-            .0
-            .number
             .0)
     }
 
@@ -55,8 +54,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
         child: &PendingChild,
         dest: UserPtrMut<i32>,
     ) -> Result<GuestFd, Errno> {
-        let files = self.files.borrow().clone();
-        let mutation = files.mutation();
         let response = self.fd_request(FdOperation::Create {
             object: FdCreate::Pidfd(OpenProcessHandleRequest {
                 process_id: child.identity().process_id,
@@ -64,23 +61,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
             }),
             cloexec: true,
         })?;
-        let FdResponse::Installed {
-            first, revision, ..
-        } = response
-        else {
-            return Err(self
-                .cache_installed(&mutation, response)
-                .err()
-                .unwrap_or(Errno::EIO));
-        };
+        let (first, _, _, installed) = installed_fds(response)?;
         if dest
-            .write_at_offset::<Platform>(0, first.number.0.cast_signed())
+            .write_at_offset::<Platform>(0, first.0.cast_signed())
             .is_none()
         {
-            self.rollback_fds(&mutation, first.number, None, revision);
+            self.rollback_fds(first, None, installed);
             return Err(Errno::EFAULT);
         }
-        self.cache_installed(&mutation, response)?;
-        Ok(first.number)
+        Ok(first)
     }
 }

@@ -45,7 +45,7 @@ fn active_requests_operate_timers() {
     let BrokerResult::Fd(FdResponse::Installed { first, .. }) = response else {
         panic!("unexpected create response: {response:?}");
     };
-    let fd = first.number;
+    let fd = first;
     let setting = TimerSetting::Absolute {
         deadline: Duration::new(1, 10),
         interval_ns: 5,
@@ -73,7 +73,7 @@ fn active_requests_operate_timers() {
     else {
         panic!("expected a blocked timerfd read");
     };
-    assert_eq!(object, first.handle);
+    assert_eq!(Ok(object), process.fd_handle(fd));
     clock.advance(Duration::from_nanos(12));
     assert_eq!(
         request(FdOperation::TimerGet(fd)),
@@ -91,7 +91,7 @@ fn active_requests_operate_timers() {
     assert_eq!(u64::from_ne_bytes(bytes), 1);
     assert!(matches!(
         request(FdOperation::Close(fd)),
-        BrokerResult::Fd(FdResponse::Changed(_))
+        BrokerResult::Fd(FdResponse::Done)
     ));
     assert_eq!(clock.alarm_count(), 0);
 }

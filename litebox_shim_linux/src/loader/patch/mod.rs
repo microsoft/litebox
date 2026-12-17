@@ -25,7 +25,7 @@ use alloc::{
 use core::ops::Range;
 use litebox_broker_protocol::{
     ObjectHandle,
-    fd::{FdInfo, FdIoMode, FileTarget},
+    fd::{FdIoMode, FileTarget, GuestFd},
     fs::FileStatus,
     segment::SegmentId,
 };
@@ -36,9 +36,7 @@ use litebox_common_linux::{
     mm::MmapPlacement,
 };
 use litebox_platform::buffer::ReadBuffer;
-use litebox_trampoline::{
-    TRAMPOLINE_HEADER_SIZE, TrampolineHeaderError, trampoline_allocation_range,
-};
+use litebox_trampoline::{TRAMPOLINE_HEADER_SIZE, trampoline_allocation_range};
 
 use crate::ShimPlatform;
 use crate::Task;
@@ -142,9 +140,8 @@ pub(crate) struct ElfPatchState {
     /// For pre-patched binaries: file offset and size of the trampoline data.
     trampoline_file_offset: u64,
     trampoline_file_size: usize,
-    /// Descriptor captured at mmap time for a deferred trampoline read. The broker checks
-    /// its handle as part of the read, without an extra lookup or retained reference.
-    guest_fd: Option<FdInfo>,
+    /// Descriptor number for a deferred trampoline read, checked against the patch key.
+    guest_fd: Option<GuestFd>,
     /// Actual trampoline address, or the required address for pre-patched code.
     trampoline_addr: usize,
     /// Page-aligned guest address span enclosing all PT_LOAD segments, including gaps.
@@ -177,26 +174,28 @@ pub(crate) struct ElfPatchState {
 /// The ELF loader owns private opens; guest mappings address their descriptor table.
 pub(crate) enum MappedFile<'a, Platform: ShimPlatform> {
     Private(&'a litebox::fs::File<Platform>),
-    Guest(&'a Task<Platform>, FdInfo),
+    Guest(&'a Task<Platform>, GuestFd, ObjectHandle),
 }
 
 impl<Platform: ShimPlatform> MappedFile<'_, Platform> {
     pub(crate) fn identity(&self) -> ObjectHandle {
         match self {
             Self::Private(file) => file.handle(),
-            Self::Guest(_, info) => info.handle,
+            Self::Guest(_, _, object) => *object,
         }
     }
 
     pub(crate) fn read(&self, buf: impl ReadBuffer, offset: usize) -> Result<usize, Errno> {
         match self {
             Self::Private(file) => Ok(file.read(buf, Some(offset), None)?),
-            Self::Guest(task, info) => task.read_broker_fd(
-                info.number,
+            Self::Guest(task, fd, object) => task.read_broker_fd(
+                *fd,
                 buf,
                 Some(offset),
-                FdIoMode::Map,
-                Some(info.handle),
+                FdIoMode::Map {
+                    expected: Some(*object),
+                },
+                None,
             ),
         }
     }
@@ -204,7 +203,7 @@ impl<Platform: ShimPlatform> MappedFile<'_, Platform> {
     fn status(&self) -> Result<FileStatus, Errno> {
         match self {
             Self::Private(file) => Ok(file.status()?),
-            Self::Guest(task, info) => task.broker_stat(FileTarget::Fd(info.number)),
+            Self::Guest(task, fd, object) => task.broker_stat(FileTarget::Fd(*fd), Some(*object)),
         }
     }
 }
@@ -233,9 +232,11 @@ fn read_file_exact_at<Platform: ShimPlatform>(
 /// Returns `Ok(None)` if the file is unreadable or carries no LiteBox header.
 fn read_trampoline_layout<Platform: ShimPlatform>(
     file: &MappedFile<'_, Platform>,
-) -> Result<Option<TrampolineLayout>, TrampolineHeaderError> {
-    let Ok(stat) = file.status() else {
-        return Ok(None);
+) -> Result<Option<TrampolineLayout>, ElfPatchInit> {
+    let stat = match file.status() {
+        Ok(stat) => stat,
+        Err(Errno::EBADF) => return Err(ElfPatchInit::StaleFile),
+        Err(_) => return Ok(None),
     };
     let Some(header_offset) = stat.size.checked_sub(TRAMPOLINE_HEADER_SIZE as u64) else {
         return Ok(None);
@@ -247,9 +248,13 @@ fn read_trampoline_layout<Platform: ShimPlatform>(
     let mut tail = [0u8; TRAMPOLINE_HEADER_SIZE];
     match file.read(&mut tail, read_offset) {
         Ok(n) if n == TRAMPOLINE_HEADER_SIZE => {}
+        Err(Errno::EBADF) => return Err(ElfPatchInit::StaleFile),
         _ => return Ok(None),
     }
-    parse_trampoline_header(&tail, header_offset)
+    parse_trampoline_header(&tail, header_offset).map_err(|error| {
+        litebox_util_log::debug!(header_offset, error:?; "malformed LiteBox trampoline");
+        ElfPatchInit::Malformed
+    })
 }
 
 /// Patching work for one file mapping, started by
@@ -753,6 +758,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let mut phdrs_buf = alloc::vec![0u8; phdrs_size];
         match file.read(&mut phdrs_buf, e_phoff) {
             Ok(n) if n == phdrs_buf.len() => {}
+            Err(Errno::EBADF) => return Err(ElfPatchInit::StaleFile),
             _ => return Err(ElfPatchInit::Untracked),
         }
 
@@ -795,22 +801,13 @@ impl<Platform: ShimPlatform> Task<Platform> {
             return Err(ElfPatchInit::Untracked); // No PT_LOAD segments
         }
 
-        let trampoline_layout = match read_trampoline_layout(file) {
-            Err(error) => {
-                litebox_util_log::debug!(
-                    file_offset:? = file_offset, error:? = error;
-                    "malformed LiteBox trampoline"
-                );
-                return Err(ElfPatchInit::Malformed);
-            }
-            Ok(layout) => layout,
-        };
+        let trampoline_layout = read_trampoline_layout(file)?;
 
         let (arch, trampoline_capacity) = if trampoline_layout.is_some() {
             // Pre-patched files carry their own trampoline.
             (arch::ArchPatchState::default(), 0)
         } else if Platform::patches_syscalls_at_load() {
-            Self::plan_runtime_trampoline(file)
+            Self::plan_runtime_trampoline(file)?
         } else {
             (arch::ArchPatchState::default(), 0)
         };
@@ -913,7 +910,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 trampoline_file_offset,
                 trampoline_file_size,
                 guest_fd: match file {
-                    MappedFile::Guest(_, info) => Some(*info),
+                    MappedFile::Guest(_, number, _) => Some(*number),
                     MappedFile::Private(_) => None,
                 },
                 trampoline_addr,
@@ -1217,7 +1214,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 // XXX: This read resolves the descriptor number, so it fails once the fd is
                 // closed (or from a fork child's table). Read the trampoline by broker handle
                 // so that `mmap -> close -> mprotect(PROT_EXEC)` works for pre-patched files.
-                guest = MappedFile::Guest(self, guest_fd.ok_or(Errno::ENOMEM)?);
+                guest = MappedFile::Guest(self, guest_fd.ok_or(Errno::ENOMEM)?, fd);
                 &guest
             };
             let mut data = alloc::vec![0; size];
@@ -1604,9 +1601,16 @@ mod tests {
     use crate::syscalls::tests::{TestPlatform as Platform, create_file, init_platform};
 
     fn elf_patch_key(task: &Task<Platform>, fd: i32) -> ObjectHandle {
-        let info = task.fd(fd).expect("file descriptor should resolve");
-        assert_eq!(info.kind, litebox_broker_protocol::fd::FdKind::File);
-        info.handle
+        let mut key = None;
+        task.read_broker_fd(
+            super::GuestFd::try_from(fd).unwrap(),
+            &mut [0u8][..],
+            Some(0),
+            super::FdIoMode::Map { expected: None },
+            Some(&mut key),
+        )
+        .unwrap();
+        key.expect("the broker should identify the file")
     }
 
     fn runtime_patch_state(
@@ -1671,10 +1675,13 @@ mod tests {
         .expect("file descriptor should fit i32");
         // RISC-V does not support runtime rewriting yet.
         #[cfg(not(target_arch = "riscv64"))]
-        task.global.elf_patch_cache.lock().insert(
-            elf_patch_key(&task, fd),
-            runtime_patch_state(RangeSet::new(), 0, true),
-        );
+        {
+            let key = elf_patch_key(&task, fd);
+            task.global
+                .elf_patch_cache
+                .lock()
+                .insert(key, runtime_patch_state(RangeSet::new(), 0, true));
+        }
 
         for (prot, permissions) in [
             (ProtFlags::PROT_NONE, MemoryRegionPermissions::empty()),
@@ -1818,10 +1825,11 @@ mod tests {
     }
 
     fn trampoline_mapping(task: &Task<Platform>, fd: i32) -> Option<core::ops::Range<usize>> {
+        let key = elf_patch_key(task, fd);
         task.global
             .elf_patch_cache
             .lock()
-            .get(&elf_patch_key(task, fd))
+            .get(&key)
             .filter(|state| state.trampoline_mapped)
             .map(|state| state.trampoline_addr..state.trampoline_addr + state.trampoline_mapped_len)
     }
@@ -1880,8 +1888,9 @@ mod tests {
             let trampoline =
                 address.as_usize() + PAGE_SIZE + gap..address.as_usize() + 3 * PAGE_SIZE + gap;
             {
+                let key = elf_patch_key(&task, fd);
                 let cache = task.global.elf_patch_cache.lock();
-                let state = &cache[&elf_patch_key(&task, fd)];
+                let state = &cache[&key];
                 assert_eq!(state.trampoline_addr, trampoline.start);
                 assert!(!state.trampoline_mapped);
             }
@@ -2047,8 +2056,9 @@ mod tests {
             .unwrap();
         assert_eq!(first.as_usize(), image.as_usize());
         {
+            let key = elf_patch_key(&task, fd);
             let cache = task.global.elf_patch_cache.lock();
-            let state = &cache[&elf_patch_key(&task, fd)];
+            let state = &cache[&key];
             assert_eq!(
                 state.load_span,
                 Some(first.as_usize()..first.as_usize() + load_size)
@@ -2134,8 +2144,9 @@ mod tests {
             } else {
                 None
             };
+            let key = elf_patch_key(&task, fd);
             assert_eq!(
-                task.global.elf_patch_cache.lock()[&elf_patch_key(&task, fd)].load_span,
+                task.global.elf_patch_cache.lock()[&key].load_span,
                 expected_span,
             );
             task.sys_munmap(address, PAGE_SIZE).unwrap();
@@ -2172,7 +2183,7 @@ mod tests {
             .unwrap();
         let trampoline = {
             let cache = task.global.elf_patch_cache.lock();
-            let state = &cache[&elf_patch_key(&task, fd)];
+            let state = &cache[&key];
             assert!(state.runtime_patches_committed);
             assert!(state.trampoline_cursor > PAGE_SIZE);
             assert!(state.trampoline_mapped_len > PAGE_SIZE);
@@ -2342,10 +2353,8 @@ mod tests {
             task.sys_mprotect(address, PAGE_SIZE, ProtFlags::PROT_READ_EXEC)
                 .unwrap();
             let trampoline = trampoline_mapping(&task, fd).unwrap();
-            assert!(
-                task.global.elf_patch_cache.lock()[&elf_patch_key(&task, fd)]
-                    .runtime_patches_committed
-            );
+            let key = elf_patch_key(&task, fd);
+            assert!(task.global.elf_patch_cache.lock()[&key].runtime_patches_committed);
             if blocked {
                 assert!(
                     trampoline.end <= preferred.start
@@ -2541,8 +2550,9 @@ mod tests {
             task.sys_mprotect(address, PAGE_SIZE, ProtFlags::PROT_READ_EXEC)
                 .unwrap();
             let trampoline = {
+                let key = elf_patch_key(&task, fd);
                 let cache = task.global.elf_patch_cache.lock();
-                let state = &cache[&elf_patch_key(&task, fd)];
+                let state = &cache[&key];
                 assert!(state.runtime_patches_committed);
                 assert_eq!(
                     state.file_mappings.iter().cloned().collect::<Vec<_>>(),
@@ -2588,9 +2598,10 @@ mod tests {
         )
         .unwrap();
         {
+            let key = elf_patch_key(&task, fd);
             let cache = task.global.elf_patch_cache.lock();
             assert_eq!(
-                cache[&elf_patch_key(&task, fd)]
+                cache[&key]
                     .file_mappings
                     .iter()
                     .cloned()
@@ -2706,8 +2717,9 @@ mod tests {
                 0,
             )
             .expect("file mapping should succeed");
+        let key = elf_patch_key(&task, fd);
         task.global.elf_patch_cache.lock().insert(
-            elf_patch_key(&task, fd),
+            key,
             runtime_patch_state(
                 core::iter::once(address.as_usize()..address.as_usize() + 3 * PAGE_SIZE).collect(),
                 address.as_usize() + 3 * PAGE_SIZE,

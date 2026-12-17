@@ -19,8 +19,8 @@ use litebox::{
 };
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
-    DupTarget, EpollControl, FdCreate, FdFileOperation, FdIoMode, FdKind, FdOperation, FdResponse,
-    FileAttributeOperation, FileTarget, GuestFd,
+    DupTarget, EpollControl, FdCreate, FdFileOperation, FdIoMode, FdOperation, FdPeer, FdRequest,
+    FdResponse, FileAttributeOperation, FileTarget, GuestFd,
 };
 use litebox_broker_protocol::fs::{
     DirectoryRecordBudget, FileAccessMode, FileError, FileLockOperation, FileMode as Mode,
@@ -31,7 +31,7 @@ use litebox_broker_protocol::readiness_queue::ReadinessQueueError;
 use litebox_broker_protocol::terminal::{
     ChangeTiming, TerminalOperation, TerminalResponse, TerminalSettings,
 };
-use litebox_broker_protocol::{ObjectHandle, ProcessGroupId};
+use litebox_broker_protocol::{ObjectHandle, ProcessGroupId, ProcessId};
 use litebox_common_linux::{
     AccessFlags, AtFlags, CloseRangeFlags, EfdFlags, EpollCreateFlags, EpollOp, FcntlArg,
     FileDescriptorFlags, FileStat, InodeType, IoReadVec, IoWriteVec, IoctlArg, OFlags, PAGE_SIZE,
@@ -40,7 +40,7 @@ use litebox_common_linux::{
 use litebox_platform::buffer::{Buffer as _, ReadBuffer, WriteBuffer};
 use litebox_platform::time::{Instant as _, TimeProvider};
 
-use super::{fd_cache::fd_errno, process::RestartBlock};
+use super::process::RestartBlock;
 use crate::guest_buffer::{GuestReadBuffer, GuestWriteBuffer};
 use crate::{ShimPlatform, Task, UserPtr, UserPtrMut};
 #[cfg(test)]
@@ -183,7 +183,110 @@ pub(crate) fn status_flags_change(mask: OFlags, flags: OFlags) -> (FileOpenFlags
     (file_mask, file_flags)
 }
 
-pub(crate) use super::fd_cache::FilesState;
+pub(crate) fn fd_errno(error: ErrorCode, exhaustion_errno: Errno) -> Errno {
+    match error {
+        ErrorCode::UnknownObject | ErrorCode::InvalidRights => Errno::EBADF,
+        ErrorCode::TooManyOpenFiles => Errno::EMFILE,
+        ErrorCode::InvalidArgument => Errno::EINVAL,
+        ErrorCode::DescriptorBusy => Errno::EBUSY,
+        ErrorCode::WouldBlock | ErrorCode::NonBlockingWouldBlock => Errno::EAGAIN,
+        ErrorCode::OutOfMemory => Errno::ENOMEM,
+        ErrorCode::ResourceExhausted => exhaustion_errno,
+        ErrorCode::PolicyDenied => Errno::EACCES,
+        ErrorCode::UnsupportedOperation => Errno::EOPNOTSUPP,
+        _ => Errno::EIO,
+    }
+}
+
+pub(super) fn installed_fds(
+    response: FdResponse,
+) -> Result<(GuestFd, Option<GuestFd>, Option<FdPeer>, u64), Errno> {
+    match response {
+        FdResponse::Installed {
+            first,
+            second,
+            peer,
+            installed,
+        } => Ok((first, second, peer, installed)),
+        FdResponse::PidfdMissing { thread } => {
+            Err(if thread { Errno::ENOENT } else { Errno::ESRCH })
+        }
+        FdResponse::FileFailed(error) => Err(OpenError::from(error).into()),
+        FdResponse::SocketFailed(error) => Err(error.into()),
+        FdResponse::UnixFailed(error) => Err(error.into()),
+        _ => Err(Errno::EIO),
+    }
+}
+
+impl<P: ShimPlatform> Task<P> {
+    pub(super) fn pending_fd_child(&self) -> Option<ProcessId> {
+        self.vfork
+            .borrow()
+            .as_ref()
+            .map(|state| state.child.identity().process_id)
+    }
+
+    pub(super) fn fd_request(&self, operation: FdOperation) -> Result<FdResponse, Errno> {
+        self.fd_request_with_exhaustion_errno(operation, Errno::ENOBUFS)
+    }
+
+    fn fd_request_with_exhaustion_errno(
+        &self,
+        operation: FdOperation,
+        exhaustion_errno: Errno,
+    ) -> Result<FdResponse, Errno> {
+        self.global
+            .litebox
+            .fd_request(FdRequest {
+                pending_child: self.pending_fd_child(),
+                operation,
+            })
+            .map_err(|error| fd_errno(error, exhaustion_errno))
+    }
+
+    pub(super) fn create_fd(
+        &self,
+        object: FdCreate,
+        cloexec: bool,
+        exhaustion_errno: Errno,
+    ) -> Result<GuestFd, Errno> {
+        let response = self.fd_request_with_exhaustion_errno(
+            FdOperation::Create { object, cloexec },
+            exhaustion_errno,
+        )?;
+        Ok(installed_fds(response)?.0)
+    }
+
+    pub(super) fn create_fd_pair(
+        &self,
+        object: FdCreate,
+        cloexec: bool,
+        exhaustion_errno: Errno,
+        publish: impl FnOnce(GuestFd, GuestFd) -> Result<(), Errno>,
+    ) -> Result<(GuestFd, GuestFd), Errno> {
+        let response = self.fd_request_with_exhaustion_errno(
+            FdOperation::Create { object, cloexec },
+            exhaustion_errno,
+        )?;
+        let (first, second, _, installed) = installed_fds(response)?;
+        let second = second.ok_or(Errno::EIO)?;
+        if let Err(error) = publish(first, second) {
+            self.rollback_fds(first, Some(second), installed);
+            return Err(error);
+        }
+        Ok((first, second))
+    }
+
+    pub(super) fn rollback_fds(&self, first: GuestFd, second: Option<GuestFd>, installed: u64) {
+        // XXX: Unlike Linux, fds are installed before guest copyout and rolled back on failure,
+        // so other threads can briefly observe them. Needs reserve-then-install.
+        let _ = self.fd_request(FdOperation::Rollback {
+            first,
+            second,
+            installed,
+        });
+    }
+}
 
 /// Path in the file system
 #[derive(Debug)]
@@ -431,8 +534,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
             options |= OFlags::NOCTTY;
         }
         let (access, options) = file_open_options(options)?;
-        let files = self.files.borrow().clone();
-        let mutation = files.mutation();
         let response = self
             .global
             .litebox
@@ -447,7 +548,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 flags.contains(OFlags::CLOEXEC),
             )
             .map_err(|error| fd_errno(error, Errno::ENOBUFS))??;
-        Ok(self.cache_installed(&mutation, response)?.0.number.0)
+        Ok(installed_fds(response)?.0.0)
     }
 
     /// Handle path-based `symlink` and `symlinkat`.
@@ -901,7 +1002,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         mut buf: impl ReadBuffer,
         offset: Option<usize>,
         mode: FdIoMode,
-        mapping_key: Option<ObjectHandle>,
+        mapping_key: Option<&mut Option<ObjectHandle>>,
     ) -> Result<usize, Errno> {
         match self.global.litebox.fd_read(
             self.pending_fd_child(),
@@ -915,7 +1016,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
             Ok(FdReadResult::Bytes(count)) => Ok(count),
             Ok(FdReadResult::SignalMask(reader)) => self.read_signalfd(buf, &reader),
             Err(error) => Err(match error {
-                FdIoError::File(FileError::NoSuchDevice) if mode == FdIoMode::Map => Errno::ENODEV,
+                FdIoError::File(FileError::NoSuchDevice)
+                    if matches!(mode, FdIoMode::Map { .. }) =>
+                {
+                    Errno::ENODEV
+                }
                 FdIoError::File(FileError::NonSeekable) => Errno::ESPIPE,
                 FdIoError::File(error) => ReadError::from(error).into(),
                 error => fd_io_errno(error),
@@ -1107,10 +1212,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// Handle syscall `lseek`
     pub fn sys_lseek(&self, fd: i32, offset: isize, whence: SeekWhence) -> Result<usize, Errno> {
         let fd = GuestFd::try_from(fd).map_err(|_| Errno::EBADF)?;
-        // Like Linux, seeking a signal file does nothing.
-        if self.is_signalfd(fd) {
-            return Ok(0);
-        }
         self.seek_broker_fd(fd, offset, whence)
     }
 
@@ -1307,12 +1408,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
     }
 
     pub(crate) fn do_close(&self, number: GuestFd) -> Result<(), Errno> {
-        let files = self.files.borrow().clone();
-        let mutation = files.mutation();
-        let FdResponse::Changed(revision) = self.fd_request(FdOperation::Close(number))? else {
+        let FdResponse::Done = self.fd_request(FdOperation::Close(number))? else {
             return Err(Errno::EIO);
         };
-        mutation.remove(number, number, revision);
         Ok(())
     }
 
@@ -1340,21 +1438,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
             log_unsupported!("close_range with CLOSE_RANGE_UNSHARE");
             return Err(Errno::EINVAL);
         }
-        let files = self.files.borrow().clone();
-        let mutation = files.mutation();
-        let cloexec = flags.contains(CloseRangeFlags::CLOEXEC);
-        let (first, last) = (GuestFd(first), GuestFd(last));
-        let FdResponse::Changed(revision) = self.fd_request(FdOperation::CloseRange {
-            first,
-            last,
-            cloexec,
+        let FdResponse::Done = self.fd_request(FdOperation::CloseRange {
+            first: GuestFd(first),
+            last: GuestFd(last),
+            cloexec: flags.contains(CloseRangeFlags::CLOEXEC),
         })?
         else {
             return Err(Errno::EIO);
         };
-        if !cloexec {
-            mutation.remove(first, last, revision);
-        }
         Ok(())
     }
 
@@ -1411,14 +1502,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
         iovcnt: usize,
         offset: Option<usize>,
     ) -> Result<usize, Errno> {
-        let fd = self.checked_io_fd(fd, offset)?;
+        let fd = GuestFd::try_from(fd).map_err(|_| Errno::EBADF)?;
         check_iovcnt(iovcnt)?;
         let iovs: &[IoReadVec] = &iovec
             .to_owned_slice::<Platform>(iovcnt)
             .ok_or(Errno::EFAULT)?;
         let buf = GuestReadBuffer::<Platform>::new(iovs)?;
         let mode = if buf.is_empty() {
-            FdIoMode::EmptyVector
+            FdIoMode::EmptyVector { write: false }
         } else {
             FdIoMode::Read
         };
@@ -1433,17 +1524,20 @@ impl<Platform: ShimPlatform> Task<Platform> {
         iovcnt: usize,
         offset: Option<usize>,
     ) -> Result<usize, Errno> {
-        let fd = self.checked_io_fd(fd, offset)?;
+        let fd = GuestFd::try_from(fd).map_err(|_| Errno::EBADF)?;
         check_iovcnt(iovcnt)?;
         let iovs: &[IoWriteVec] = &iovec
             .to_owned_slice::<Platform>(iovcnt)
             .ok_or(Errno::EFAULT)?;
         let buf = GuestWriteBuffer::<Platform>::new(iovs)?;
         if buf.is_empty() {
-            if offset.is_none() && self.is_signalfd(fd) {
-                return Err(Errno::EINVAL);
-            }
-            return self.read_broker_fd(fd, &mut [][..], offset, FdIoMode::EmptyVector, None);
+            return self.read_broker_fd(
+                fd,
+                &mut [][..],
+                offset,
+                FdIoMode::EmptyVector { write: true },
+                None,
+            );
         }
         self.write_fd(
             fd,
@@ -1484,24 +1578,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
 /// with `EINVAL` for `readv`/`writev`/`preadv`/`pwritev`.
 const IOV_MAX: usize = 1024;
 
-impl<Platform: ShimPlatform> Task<Platform> {
-    /// Positioned I/O on a signal file fails before checking the iovecs.
-    fn checked_io_fd(&self, fd: i32, offset: Option<usize>) -> Result<GuestFd, Errno> {
-        let fd = GuestFd::try_from(fd).map_err(|_| Errno::EBADF)?;
-        if offset.is_some() && self.is_signalfd(fd) {
-            return Err(Errno::ESPIPE);
-        }
-        Ok(fd)
-    }
-
-    fn is_signalfd(&self, fd: GuestFd) -> bool {
-        self.files
-            .borrow()
-            .fd(fd)
-            .is_ok_and(|info| info.kind == FdKind::SignalFile)
-    }
-}
-
+// XXX: Preserve ESPIPE before iovec validation for positioned signalfd I/O without an fd probe.
 fn check_iovcnt(iovcnt: usize) -> Result<(), Errno> {
     if iovcnt > IOV_MAX {
         Err(Errno::EINVAL)
@@ -1612,11 +1689,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 self.do_access(DirectoryAnchor::None, &path, mode, caller, follow_symlink)
             }
             FsPath::Cwd if flags.contains(AtFlags::AT_EMPTY_PATH) => {
-                let status = self.broker_stat(FileTarget::Cwd)?;
+                let status = self.broker_stat(FileTarget::Cwd, None)?;
                 Self::do_access_mode(status.mode, status.owner, caller, &mode)
             }
             FsPath::Fd(fd) if flags.contains(AtFlags::AT_EMPTY_PATH) => {
-                let status = self.broker_stat(file_target(fd)?)?;
+                let status = self.broker_stat(file_target(fd)?, None)?;
                 Self::do_access_mode(status.mode, status.owner, caller, &mode)
             }
             FsPath::Cwd | FsPath::Fd(_) => Err(Errno::ENOENT),
@@ -1648,8 +1725,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
 }
 
 impl<Platform: ShimPlatform> Task<Platform> {
-    pub(crate) fn broker_stat(&self, target: FileTarget) -> Result<FileStatus, Errno> {
-        match self.fd_request(FdOperation::Stat(target))? {
+    pub(crate) fn broker_stat(
+        &self,
+        target: FileTarget,
+        expected: Option<ObjectHandle>,
+    ) -> Result<FileStatus, Errno> {
+        match self.fd_request(FdOperation::Stat { target, expected })? {
             FdResponse::Stat(status) => Ok(status),
             FdResponse::FileFailed(error) => Err(FileStatusError::from(error).into()),
             response => {
@@ -1697,7 +1778,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
     /// Handle syscall `fstat`
     pub fn sys_fstat(&self, fd: i32) -> Result<FileStat, Errno> {
-        self.broker_stat(file_target(fd)?)?.try_into()
+        self.broker_stat(file_target(fd)?, None)?.try_into()
     }
 
     /// Handle syscall `statfs`.
@@ -1724,10 +1805,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 self.do_path_stat(path.anchor(self), &path.path, follow_symlink)
             }
             FsPath::Cwd if flags.contains(AtFlags::AT_EMPTY_PATH) => {
-                T::try_from(self.broker_stat(FileTarget::Cwd)?)
+                T::try_from(self.broker_stat(FileTarget::Cwd, None)?)
             }
             FsPath::Fd(fd) if flags.contains(AtFlags::AT_EMPTY_PATH) => {
-                T::try_from(self.broker_stat(file_target(fd)?)?)
+                T::try_from(self.broker_stat(file_target(fd)?, None)?)
             }
             FsPath::Cwd | FsPath::Fd(_) => Err(Errno::ENOENT),
             FsPath::FdRelative { fd, path } => {
@@ -2077,11 +2158,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
             },
             semaphore: flags.contains(EfdFlags::SEMAPHORE),
         };
-        Ok(self
-            .create_fds(object, flags.contains(EfdFlags::CLOEXEC), Errno::ENOMEM)?
-            .0
-            .number
-            .0)
+        self.create_fd(object, flags.contains(EfdFlags::CLOEXEC), Errno::ENOMEM)
+            .map(|fd| fd.0)
     }
 
     fn fd_terminal_control(
@@ -2281,12 +2359,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
             return Err(Errno::EINVAL);
         }
 
-        self.create_fds(
+        self.create_fd(
             FdCreate::Epoll,
             flags.contains(EpollCreateFlags::EPOLL_CLOEXEC),
             Errno::ENOMEM,
         )
-        .map(|(fd, _, _)| fd.number.0)
+        .map(|fd| fd.0)
     }
 
     /// Handle syscall `epoll_ctl`
@@ -2673,23 +2751,18 @@ impl<Platform: ShimPlatform> Task<Platform> {
         Ok(count)
     }
 
-    // XXX: Not atomic for other threads: the broker closes the replaced handle before this
-    // cache update, so a concurrent lookup can see a closed handle and fail with EBADF.
-    // Resolving fds in the broker for each operation fixes this.
     fn duplicate_fd(
         &self,
         fd: GuestFd,
         target: DupTarget,
         cloexec: bool,
     ) -> Result<GuestFd, Errno> {
-        let files = self.files.borrow().clone();
-        let mutation = files.mutation();
         let response = self.fd_request(FdOperation::Duplicate {
             fd,
             target,
             cloexec,
         })?;
-        Ok(self.cache_installed(&mutation, response)?.0.number)
+        Ok(installed_fds(response)?.0)
     }
 
     fn set_cloexec(&self, fd: GuestFd, cloexec: bool) -> Result<u32, Errno> {

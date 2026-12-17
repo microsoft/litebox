@@ -6,8 +6,8 @@ use alloc::vec::Vec;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::FdPeer;
 use litebox_broker_protocol::fd::{
-    FD_LIST_STRIDE, FdCreate, FdInfo, FdIoMode, FdIoTarget, FdOperation, FdPollEvent, FdRequest,
-    FdResponse, FdSocketOperation, GuestFd, ReceivedFd,
+    FdCreate, FdIoMode, FdIoTarget, FdOperation, FdPollEvent, FdRequest, FdResponse,
+    FdSocketOperation, GuestFd, ReceivedFd,
 };
 use litebox_broker_protocol::fs::OpenFileRequest;
 use litebox_broker_protocol::message::{BrokerOperation, BrokerResult};
@@ -142,7 +142,7 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
                 count, more: again, ..
             } if matches!(
                 transfer,
-                FdIoMode::Read | FdIoMode::ReadNext { .. } | FdIoMode::Map
+                FdIoMode::Read | FdIoMode::ReadNext { .. } | FdIoMode::Map { .. }
             ) && (!again || (more && count != 0 && count as usize == bytes.len())) =>
             {
                 count as usize
@@ -304,43 +304,5 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
                 cloexec,
             },
         })
-    }
-
-    /// Lists the selected table, optionally sweeping CLOEXEC first.
-    ///
-    /// # Panics
-    /// Panics if the broker returns a malformed snapshot.
-    pub fn list_fds(
-        &self,
-        pending_child: Option<ProcessId>,
-        buffer: SharedBufferSequence,
-        exec: bool,
-    ) -> Result<(u64, Vec<FdInfo>), Channel::Error> {
-        let operation = if exec {
-            FdOperation::Exec(Some(buffer))
-        } else {
-            FdOperation::List(buffer)
-        };
-        let response = self.fd_request(FdRequest {
-            pending_child,
-            operation,
-        })?;
-        let FdResponse::Listed { revision, entries } = response else {
-            panic!("unexpected broker fd list response: {response:?}");
-        };
-        let count = entries as usize;
-        assert!(
-            count <= buffer.length() as usize / FD_LIST_STRIDE,
-            "oversized fd snapshot"
-        );
-        let mut fds = Vec::new();
-        fds.try_reserve_exact(count)
-            .map_err(|_| BrokerLocalError::Broker(ErrorCode::OutOfMemory))?;
-        for index in 0..count {
-            let mut record = [0; FD_LIST_STRIDE];
-            self.read_shared_buffer_at(buffer, index * FD_LIST_STRIDE, &mut record);
-            fds.push(FdInfo::read(&record).expect("invalid fd snapshot record"));
-        }
-        Ok((revision, fds))
     }
 }

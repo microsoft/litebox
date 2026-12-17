@@ -1151,6 +1151,8 @@ fn test_rwlock_readers_not_starved_after_writer_handoff() {
 
 #[test]
 fn exec_commit_sweeps_cloexec_and_keeps_sparse_descriptors() {
+    use litebox_broker_protocol::fd::{FdOperation, FdResponse};
+
     let task = init_platform();
     let (read_fd, write_fd) = task.do_pipe2(OFlags::CLOEXEC, |_, _| Ok(())).unwrap();
     let eventfd = task.sys_eventfd2(0, EfdFlags::empty()).unwrap();
@@ -1167,22 +1169,16 @@ fn exec_commit_sweeps_cloexec_and_keeps_sparse_descriptors() {
         .unwrap();
     let high = 1000;
     assert_eq!(task.sys_dup(1, Some(high), None), Ok(high.cast_unsigned()));
-    task.commit_exec_fds().unwrap();
+    assert_eq!(task.fd_request(FdOperation::Exec), Ok(FdResponse::Done));
     for fd in [read_fd.0, write_fd.0, pidfd] {
         assert_eq!(
             task.sys_fcntl(fd.cast_signed(), FcntlArg::GETFD),
             Err(Errno::EBADF)
         );
-        assert!(matches!(task.fd(fd.cast_signed()), Err(Errno::EBADF)));
     }
     for fd in [eventfd, epoll, high.cast_unsigned()] {
         assert_eq!(task.sys_fcntl(fd.cast_signed(), FcntlArg::GETFD), Ok(0));
-        assert!(task.fd(fd.cast_signed()).is_ok());
     }
-    assert!(matches!(
-        task.fd(eventfd.cast_signed()),
-        Ok(info) if info.kind == litebox_broker_protocol::fd::FdKind::Event
-    ));
 }
 
 #[test]

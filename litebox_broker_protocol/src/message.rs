@@ -94,9 +94,7 @@ impl BrokerOperation {
             }) => operation.buffer(),
             Self::Fd(FdRequest {
                 operation:
-                    FdOperation::List(buffer)
-                    | FdOperation::Exec(Some(buffer))
-                    | FdOperation::Io { buffer, .. }
+                    FdOperation::Io { buffer, .. }
                     | FdOperation::Poll { buffer, .. }
                     | FdOperation::EpollTake { buffer, .. }
                     | FdOperation::File {
@@ -180,7 +178,7 @@ impl BrokerOperation {
                 FileRequest::Seek(_)
                 | FileRequest::HandleStatus(_)
                 | FileRequest::SetTimes(_)
-                | FileRequest::SetProcessExecutable(_),
+                | FileRequest::SetProcessExecutable { .. },
             ) => None,
         }
     }
@@ -694,7 +692,7 @@ wire_enum! {
         },
         /// Record the regular file a caller-owned handle opens as the file of the program image
         /// the caller runs.
-        SetProcessExecutable(ObjectHandle),
+        SetProcessExecutable { handle: ObjectHandle, close_on_exec: bool },
         /// Change access and modification times by path.
         SetPathTimes {
             dir: PathAnchor,

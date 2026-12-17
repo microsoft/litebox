@@ -694,10 +694,11 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> File<Platform> {
 
     /// Records this open regular file as the file of the program image the calling process runs,
     /// which its procfs `exe` link then names. Processes it creates later inherit it.
-    pub fn set_process_executable(&self) -> Result<(), OpenError> {
+    /// If `close_on_exec` is true, also closes descriptors marked close-on-exec.
+    pub fn set_process_executable(&self, close_on_exec: bool) -> Result<(), OpenError> {
         Ok(self
             .broker
-            .set_process_executable(self.handle)
+            .set_process_executable(self.handle, close_on_exec)
             .map_err(|_| OpenError::Io)??)
     }
 

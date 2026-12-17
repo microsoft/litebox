@@ -6,10 +6,10 @@ use core::time::Duration;
 
 use crate::error::ErrorCode;
 use crate::fd::{
-    DupTarget, EpollControl, FdCreate, FdFileOperation, FdInfo, FdIoMode, FdIoTarget, FdKind,
-    FdOperation, FdRequest, FdResponse, FdSocketAddress, FdSocketOperation, FdSocketQuery,
-    FdSocketSetting, FileAttributeOperation, FileTarget, GuestFd, PidfdWaitTarget,
-    SignalMaskOperation, SocketBuffer, SocketDestination, SocketReceive, SocketSend, SocketTarget,
+    DupTarget, EpollControl, FdCreate, FdFileOperation, FdIoMode, FdIoTarget, FdOperation,
+    FdRequest, FdResponse, FdSocketAddress, FdSocketOperation, FdSocketQuery, FdSocketSetting,
+    FileAttributeOperation, FileTarget, GuestFd, PidfdWaitTarget, SignalMaskOperation,
+    SocketBuffer, SocketDestination, SocketReceive, SocketSend, SocketTarget,
 };
 use crate::fs::{
     ChmodFileRequest, ChownFileRequest, DirectoryRecordBudget, FileAccessMode, FileError,
@@ -221,8 +221,14 @@ fn request_codec_round_trips_all_variants() {
             bitmap_len: 1,
             buffer: sequence(2, 48)
         }),
-        fd(FdOperation::Stat(FileTarget::Fd(GuestFd(3)))),
-        fd(FdOperation::Stat(FileTarget::Cwd)),
+        fd(FdOperation::Stat {
+            target: FileTarget::Fd(GuestFd(3)),
+            expected: Some(handle)
+        }),
+        fd(FdOperation::Stat {
+            target: FileTarget::Cwd,
+            expected: None
+        }),
         fd(FdOperation::GetStatus(GuestFd(3))),
         fd(FdOperation::SetStatus {
             fd: GuestFd(3),
@@ -557,7 +563,10 @@ fn request_codec_round_trips_all_variants() {
         }),
         BrokerOperation::Fd(FdRequest {
             pending_child: Some(ProcessId(77)),
-            operation: FdOperation::Stat(FileTarget::Cwd),
+            operation: FdOperation::Stat {
+                target: FileTarget::Cwd,
+                expected: None
+            },
         }),
         fd(FdOperation::FileAttribute {
             target: FileTarget::Cwd,
@@ -578,7 +587,10 @@ fn request_codec_round_trips_all_variants() {
             user: FileUser::ROOT,
             follow: false,
         }),
-        BrokerOperation::File(FileRequest::SetProcessExecutable(handle)),
+        BrokerOperation::File(FileRequest::SetProcessExecutable {
+            handle,
+            close_on_exec: true
+        }),
         BrokerOperation::Fd(FdRequest {
             pending_child: Some(ProcessId(77)),
             operation: FdOperation::FileAttribute {
@@ -600,16 +612,19 @@ fn request_codec_round_trips_all_variants() {
             new_pid_namespace: None,
             sibling: false,
             inherit_segment_attachments: true,
+            vfork: false,
         })),
         BrokerOperation::Process(ProcessRequest::AllocateChild(AllocateChildRequest {
             new_pid_namespace: Some(PidNamespaceOptions::new(true, false)),
             sibling: true,
             inherit_segment_attachments: false,
+            vfork: true,
         })),
         BrokerOperation::Process(ProcessRequest::AllocateChild(AllocateChildRequest {
             new_pid_namespace: Some(PidNamespaceOptions::new(false, true)),
             sibling: false,
             inherit_segment_attachments: false,
+            vfork: false,
         })),
         BrokerOperation::Process(ProcessRequest::CreateNamespaces(CreateNamespacesRequest {
             process_id: process_id(7),
@@ -823,7 +838,7 @@ fn request_codec_round_trips_all_variants() {
         }),
         BrokerOperation::Fd(FdRequest {
             pending_child: None,
-            operation: FdOperation::Exec(Some(largest_sequence)),
+            operation: FdOperation::Exec,
         }),
         fd(FdOperation::Create {
             object: FdCreate::Inet(CreateSocketRequest {
@@ -1547,17 +1562,9 @@ fn response_codec_round_trips_all_variants() {
         BrokerResult::Error(ErrorCode::Internal),
         BrokerResult::Error(ErrorCode::TooManyOpenFiles),
         BrokerResult::Fd(FdResponse::Installed {
-            first: FdInfo {
-                number: GuestFd(3),
-                handle: ObjectHandle(10),
-                kind: FdKind::PipeRead
-            },
-            second: Some(FdInfo {
-                number: GuestFd(4),
-                handle: ObjectHandle(11),
-                kind: FdKind::PipeWrite
-            }),
-            revision: u64::MAX,
+            first: GuestFd(3),
+            second: Some(GuestFd(4)),
+            installed: u64::MAX,
             peer: None,
         }),
     ];
@@ -1651,7 +1658,10 @@ fn decode_rejects_malformed_handshake_request_frames() {
             request_id: TEST_REQUEST_ID,
             operation: BrokerOperation::Fd(FdRequest {
                 pending_child: None,
-                operation: FdOperation::Stat(FileTarget::Fd(GuestFd(3))),
+                operation: FdOperation::Stat {
+                    target: FileTarget::Fd(GuestFd(3)),
+                    expected: None
+                },
             }),
         })),
         Err(WireError::WrongMessagePhase)
@@ -1944,17 +1954,26 @@ fn decode_rejects_malformed_request_frames() {
         decode_request(&invalid_orphan_adoption),
         Err(WireError::InvalidTag)
     );
-    // The option tag and all four bool fields reject non-boolean values.
+    // Reject an invalid option tag, namespace flags, or boolean field.
     let allocate_child = encode_request(&BrokerRequest {
         request_id: TEST_REQUEST_ID,
         operation: BrokerOperation::Process(ProcessRequest::AllocateChild(AllocateChildRequest {
             new_pid_namespace: Some(PidNamespaceOptions::new(true, true)),
             sibling: true,
             inherit_segment_attachments: true,
+            vfork: false,
         })),
     });
-    assert_eq!(allocate_child[10..], [0, 1, 1, 1, 1, 1]);
-    for (index, value) in [(11, 2), (12, 0b100), (12, 0x80), (13, 2), (14, 2), (15, 2)] {
+    assert_eq!(allocate_child[10..], [0, 1, 1, 1, 1, 1, 0]);
+    for (index, value) in [
+        (11, 2),
+        (12, 0b100),
+        (12, 0x80),
+        (13, 2),
+        (14, 2),
+        (15, 2),
+        (16, 2),
+    ] {
         let mut invalid_allocate_child = allocate_child.clone();
         invalid_allocate_child[index] = value;
         assert_eq!(
@@ -1992,7 +2011,10 @@ fn decode_rejects_malformed_request_frames() {
         request_id: TEST_REQUEST_ID,
         operation: BrokerOperation::Fd(FdRequest {
             pending_child: None,
-            operation: FdOperation::Stat(FileTarget::Fd(GuestFd(3))),
+            operation: FdOperation::Stat {
+                target: FileTarget::Fd(GuestFd(3)),
+                expected: None,
+            },
         }),
     });
     frame.push(0xff);

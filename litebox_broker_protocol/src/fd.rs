@@ -31,7 +31,6 @@ use crate::unix_socket::{
 use crate::vsock_socket::{CreateVsockSocketRequest, VsockAddress};
 use crate::wire::{Decoder, Encoder, Wire, WireError};
 use crate::{ObjectHandle, ProcessId};
-use alloc::vec::Vec;
 
 /// Guest file descriptor number in a process's descriptor table.
 ///
@@ -49,69 +48,32 @@ impl TryFrom<i32> for GuestFd {
     }
 }
 
-wire_enum! {
-    /// Type information needed to build a shim-side view of a broker object.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum FdKind {
-        File,
-        PipeRead,
-        PipeWrite,
-        Inet(SocketType),
-        Unix(SocketType),
-        Vsock,
-        Event,
-        Timer,
-        Epoll,
-        Pidfd,
-        SignalFile,
-    }
-}
-
-wire_struct! {
-    /// One installed descriptor and its (non-owning) handle for object operations.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct FdInfo {
-        pub number: GuestFd,
-        pub handle: ObjectHandle,
-        pub kind: FdKind,
-    }
+/// Descriptor kind used for dispatch within the broker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FdKind {
+    File,
+    PipeRead,
+    PipeWrite,
+    Inet(SocketType),
+    Unix(SocketType),
+    Vsock,
+    Event,
+    Timer,
+    Epoll,
+    Pidfd,
+    SignalFile,
 }
 
 /// Maximum length of a non-file descriptor I/O transfer buffer.
 pub const MAX_FD_IO_SIZE: u32 = SHARED_BUFFER_SLOT_SIZE;
 
-/// The byte stride of entries in a list response, including padding.
-pub const FD_LIST_STRIDE: usize = FdInfo::MAX_SIZE;
-/// Maximum number of entries which can be returned in one descriptor snapshot.
-// XXX: The fork-time list must fit one shared buffer, which caps open fds well below
-// RLIMIT_NOFILE; page the list.
-pub const MAX_FD_ENTRIES: usize = FD_LIST_BUFFER_SIZE as usize / FD_LIST_STRIDE;
-/// Maximum byte size of a descriptor snapshot.
+/// Maximum byte size of a poll request or reply.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "the buffer layout bounds the slot count"
 )]
-pub const FD_LIST_BUFFER_SIZE: u32 =
+pub const FD_POLL_BUFFER_SIZE: u32 =
     SHARED_BUFFER_SLOT_SIZE * MAX_SHARED_BUFFER_SEQUENCE_SLOTS as u32;
-
-impl FdInfo {
-    /// Encodes the snapshot into a preallocated buffer.
-    #[must_use]
-    pub fn encode_list(entries: impl IntoIterator<Item = Self>, bytes: Vec<u8>) -> Vec<u8> {
-        let mut encoder = Encoder { bytes };
-        for entry in entries {
-            let end = encoder.bytes.len() + FD_LIST_STRIDE;
-            entry.encode(&mut encoder);
-            encoder.bytes.resize(end, 0);
-        }
-        encoder.bytes
-    }
-
-    /// Reads one descriptor from a shared-buffer snapshot.
-    pub fn read(bytes: &[u8]) -> Result<Self, WireError> {
-        Self::decode(&mut Decoder::new(bytes))
-    }
-}
 
 /// Maximum byte length of a poll descriptor bitmap.
 pub const FD_POLL_BITMAP_SIZE: usize = ResourceLimit::MAX_OPEN_FILES.div_ceil(8);
@@ -133,10 +95,6 @@ pub enum FdPollState {
     SignalMask(u64),
 }
 
-// Replies only include installed fds, so this guarantees a maximal poll reply fits in one
-// shared buffer.
-const _: () = assert!(FdPollEvent::SIZE <= FD_LIST_STRIDE);
-
 impl FdPollEvent {
     /// Byte stride of the fixed-size records in a poll reply.
     pub const SIZE: usize = 14;
@@ -144,7 +102,9 @@ impl FdPollEvent {
     /// Maximum output capacity for a poll of `count` distinct descriptors.
     #[must_use]
     pub fn capacity(count: usize) -> usize {
-        count.min(MAX_FD_ENTRIES) * Self::SIZE
+        // XXX: Poll replies with more installed descriptors than fit in one buffer need a
+        // different wire format. This limits the reply, not the descriptor table.
+        count.min(FD_POLL_BUFFER_SIZE as usize / Self::SIZE) * Self::SIZE
     }
 
     /// Encodes one reply record. All readiness flags used by poll fit in one byte.
@@ -222,7 +182,7 @@ wire_enum! {
     /// Operations on a shared signal mask.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum SignalMaskOperation {
-        /// A retained read keeps its retry ID until cancellation.
+        /// Query a retained read without consuming its retry ID.
         Query,
         /// Replace the mask for all references to this open file.
         Set(u64),
@@ -240,21 +200,18 @@ wire_enum! {
     }
 }
 
-impl From<FdInfo> for FdIoTarget {
-    fn from(info: FdInfo) -> Self {
-        Self::Number {
-            fd: info.number,
-            offset: None,
-        }
+impl From<GuestFd> for FdIoTarget {
+    fn from(fd: GuestFd) -> Self {
+        Self::Number { fd, offset: None }
     }
 }
 
 wire_struct! {
-    /// A descriptor installed by recvmsg and the revision at which it was installed.
+    /// A descriptor installed by recvmsg and its copyout rollback token.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct ReceivedFd {
-        pub info: FdInfo,
-        pub revision: u64,
+        pub fd: GuestFd,
+        pub installed: u64,
     }
 }
 
@@ -343,10 +300,10 @@ wire_enum! {
         EventWords { fault: bool },
         /// A transfer out of a regular file, for sendfile.
         Sendfile { out: GuestFd },
-        /// Load bytes for a private file mapping.
-        Map,
+        /// Load bytes for a private file mapping, optionally checking the open file's identity.
+        Map { expected: Option<ObjectHandle> },
         /// Resolve and validate an fd, without transferring data for an empty iovec array.
-        EmptyVector,
+        EmptyVector { write: bool },
     }
 }
 
@@ -373,12 +330,6 @@ wire_enum! {
 impl From<GuestFd> for SocketTarget {
     fn from(fd: GuestFd) -> Self {
         Self::Number(fd)
-    }
-}
-
-impl From<FdInfo> for SocketTarget {
-    fn from(info: FdInfo) -> Self {
-        info.number.into()
     }
 }
 
@@ -590,8 +541,7 @@ wire_enum! {
         Duplicate { fd: GuestFd, target: DupTarget, cloexec: bool },
         GetCloexec(GuestFd),
         SetCloexec { fd: GuestFd, cloexec: bool },
-        List(SharedBufferSequence),
-        Exec(Option<SharedBufferSequence>),
+        Exec,
         /// Counter reads return one native-endian u64. Eventfd writes contain one native-endian
         /// u64 per staged iovec (one for `write`), applied in order. If a word blocks, the
         /// `WouldBlock` reply counts the bytes already applied; retry with only the remaining words.
@@ -600,7 +550,7 @@ wire_enum! {
         /// On a file read, `more` means a previous window already succeeded; do not wait.
         Io { file: FdIoTarget, buffer: SharedBufferSequence, mode: FdIoMode, more: bool },
         CancelIo(u64),
-        Stat(FileTarget),
+        Stat { target: FileTarget, expected: Option<ObjectHandle> },
         /// Reads access mode and status flags from the open file description.
         GetStatus(GuestFd),
         /// Changes flags in `mask` (within [`FileOpenFlags::STATUS`]) to their values in
@@ -655,14 +605,12 @@ wire_enum! {
     /// Result of a descriptor operation.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum FdResponse {
-        Installed { revision: u64, first: FdInfo, second: Option<FdInfo>, peer: Option<FdPeer> },
-        Changed(u64),
+        /// `installed` is a copyout rollback token (zero if no rollback is possible).
+        Installed { first: GuestFd, second: Option<GuestFd>, peer: Option<FdPeer>, installed: u64 },
         Cloexec(bool),
         /// The process (or, for `PidfdWait`, a matching child) is missing. Only creation can
         /// report that the requested ID belongs to a thread rather than a process.
         PidfdMissing { thread: bool },
-        Listed { revision: u64, entries: u32 },
-        RolledBack { revision: u64, first: bool, second: bool },
         FileFailed(FileError),
         /// An ordinary socket failure, distinct from broker and request-validation failures.
         SocketFailed(SocketError),

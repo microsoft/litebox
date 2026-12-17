@@ -130,16 +130,10 @@ pub(super) struct ReceivedFds {
 }
 
 impl<Platform: ShimPlatform> Task<Platform> {
-    /// Removes received descriptors the guest will not learn of. Rolling back by install
-    /// revision leaves alone a number another thread has since reused.
+    /// Removes undisclosed descriptors without touching numbers that have since been reused.
     pub(super) fn rollback_received_fds(&self, fds: &[ReceivedFd]) {
-        if fds.is_empty() {
-            return;
-        }
-        let files = self.files.borrow().clone();
-        let mutation = files.mutation();
         for fd in fds {
-            self.rollback_fds(&mutation, fd.info.number, None, fd.revision);
+            self.rollback_fds(fd.fd, None, fd.installed);
         }
     }
 }
@@ -200,7 +194,7 @@ pub(super) fn write_received_fds<Platform: ShimPlatform>(
         .take_while(|&(index, fd)| {
             let offset = isize::try_from(CmsgHdr::LEN + index * size_of::<i32>())
                 .expect("bounded control offset");
-            let number = i32::try_from(fd.info.number.0).expect("descriptor numbers fit in i32");
+            let number = i32::try_from(fd.fd.0).expect("descriptor numbers fit in i32");
             control
                 .write_slice_at_offset::<Platform>(offset, &number.to_ne_bytes())
                 .is_some()

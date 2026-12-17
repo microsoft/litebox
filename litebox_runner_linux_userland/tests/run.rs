@@ -1665,7 +1665,7 @@ fn run_test_broker_connection(
     let publisher_readiness = readiness.clone();
     let publisher = std::thread::spawn(move || publisher_readiness.run(&mut notifications));
     // Count explicit non-file descriptor closes. Loader and cwd handles are not descriptors.
-    let counts = std::sync::Mutex::new((0, std::collections::BTreeSet::new()));
+    let close_count = std::sync::atomic::AtomicUsize::new(0);
     // Serves each call lane the runner starts using on its own thread, until the runner closes the
     // association.
     std::thread::scope(|scope| {
@@ -1674,8 +1674,13 @@ fn run_test_broker_connection(
             .next_lane()
             .expect("failed to receive a broker test call lane")
         {
-            let (association, counts, shutdown, shared_objects) =
-                (&association, &counts, &shutdown, &shared_objects);
+            let (association, process, close_count, shutdown, shared_objects) = (
+                &association,
+                &process,
+                &close_count,
+                &shutdown,
+                &shared_objects,
+            );
             scope.spawn(move || {
                 let _shutdown_on_panic = ShutdownOnPanic(shutdown);
                 loop {
@@ -1684,15 +1689,11 @@ fn run_test_broker_connection(
                         .expect("failed to receive broker test request")
                     {
                         litebox_broker_transport::channel::HostReceive::Message(request) => {
-                            let closed = if let BrokerOperation::Fd(FdRequest {
-                                operation: FdOperation::Close(fd),
-                                ..
-                            }) = &request.operation
-                            {
-                                Some(*fd)
-                            } else {
-                                None
-                            };
+                            let closing_non_file = matches!(
+                                request.operation,
+                                BrokerOperation::Fd(FdRequest { operation: FdOperation::Close(fd), .. })
+                                    if process.fd_kind(fd).is_ok_and(|kind| kind != FdKind::File)
+                            );
                             association
                                 .execute_request_with(
                                     request,
@@ -1704,33 +1705,8 @@ fn run_test_broker_connection(
                                         )
                                     },
                                     |response| {
-                                        {
-                                            let (close_count, non_files) =
-                                                &mut *counts.lock().unwrap();
-                                            match &response.result {
-                                                BrokerResult::Fd(FdResponse::Installed {
-                                                    first,
-                                                    second,
-                                                    ..
-                                                }) => {
-                                                    for fd in core::iter::once(first).chain(second)
-                                                    {
-                                                        if fd.kind == FdKind::File {
-                                                            non_files.remove(&fd.number);
-                                                        } else {
-                                                            non_files.insert(fd.number);
-                                                        }
-                                                    }
-                                                }
-                                                BrokerResult::Fd(FdResponse::Changed(_)) => {
-                                                    if let Some(fd) = closed
-                                                        && non_files.remove(&fd)
-                                                    {
-                                                        *close_count += 1;
-                                                    }
-                                                }
-                                                _ => {}
-                                            }
+                                        if closing_non_file && matches!(response.result, BrokerResult::Fd(FdResponse::Done)) {
+                                            close_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                         }
                                         lane.send_response(response)
                                     },
@@ -1765,9 +1741,8 @@ fn run_test_broker_connection(
         );
     }
     association.finish();
-    let (close_object_count, _) = counts.into_inner().unwrap();
     close_object_count_tx
-        .send(close_object_count)
+        .send(close_count.into_inner())
         .expect("failed to report broker close-object count");
 }
 

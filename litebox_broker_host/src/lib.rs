@@ -548,9 +548,19 @@ fn handle_process_request<Memory: SharedMemory>(
     readiness_sink: &Arc<dyn ReadinessSink>,
 ) -> RequestResult<ProcessResponse> {
     let response = match request {
-        ProcessRequest::AllocateChild(request) => process
-            .allocate_child_process(request)
-            .map(ProcessResponse::AllocateChild),
+        ProcessRequest::AllocateChild(request) => {
+            let identity = process.allocate_child_process(request)?;
+            if request.vfork {
+                let child = identity.process_id;
+                if let Err(error) = process.with_fd_target(Some(child), |target| {
+                    target.register_readiness(readiness_sink)
+                }) {
+                    let _ = process.cancel_child_process(child);
+                    return Err(error.into());
+                }
+            }
+            Ok(ProcessResponse::AllocateChild(identity))
+        }
         ProcessRequest::CreateNamespaces(request) => process
             .create_namespaces(request)
             .map(|()| ProcessResponse::CreateNamespaces),
@@ -864,9 +874,17 @@ fn handle_file_request<Memory: SharedMemory>(
                 },
             )
         }
-        FileRequest::SetProcessExecutable(handle) => Ok(
+        FileRequest::SetProcessExecutable {
+            handle,
+            close_on_exec,
+        } => Ok(
             match litebox_broker_core::fs::set_process_executable(process, handle)? {
-                Ok(()) => FileResponse::SetProcessExecutable,
+                Ok(()) => {
+                    if close_on_exec {
+                        process.close_on_exec()?;
+                    }
+                    FileResponse::SetProcessExecutable
+                }
                 Err(error) => FileResponse::Failed(error),
             },
         ),

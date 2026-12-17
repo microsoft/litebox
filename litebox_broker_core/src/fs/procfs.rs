@@ -359,7 +359,7 @@ impl Backend for ProcFs {
                     let process = Directory::own_process(target, caller)
                         .map_err(|error| fail(error.into()))?;
                     parse_fd(name)
-                        .filter(|&number| process.fd_info(number).is_ok())
+                        .filter(|&number| process.fd_handle(number).is_ok())
                         .map(|number| Symlink::Fd(target.clone(), number))
                 }
             };

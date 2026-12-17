@@ -96,10 +96,11 @@ fn unsupported() -> litebox_syscall_rewriter::Error {
 
 impl<Platform: ShimPlatform> Task<Platform> {
     /// Marks an unrewritten file so that mapping its code fails.
+    #[expect(clippy::unnecessary_wraps, reason = "shared interface with AArch64")]
     pub(super) fn plan_runtime_trampoline(
         _file: &MappedFile<'_, Platform>,
-    ) -> (ArchPatchState, usize) {
-        (ArchPatchState { unrewritten: true }, 0)
+    ) -> Result<(ArchPatchState, usize), super::ElfPatchInit> {
+        Ok((ArchPatchState { unrewritten: true }, 0))
     }
 
     /// Returns the placeholder rewriter; RISC-V keeps no per-mapping state.

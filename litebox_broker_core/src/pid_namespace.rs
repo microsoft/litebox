@@ -1186,7 +1186,7 @@ mod tests {
         else {
             panic!("expected a pidfd")
         };
-        first.number
+        first
     }
 
     /// Joins the PID namespace of `source`'s process for `process`'s later

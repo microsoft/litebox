@@ -11,8 +11,7 @@ use hashbrown::HashMap;
 use litebox_broker_local::BrokerLocal;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
-    FD_LIST_BUFFER_SIZE, FdInfo, FdIoMode, FdIoTarget, FdOperation, FdPollEvent, FdRequest,
-    FdResponse, GuestFd,
+    FdIoMode, FdIoTarget, FdOperation, FdPollEvent, FdRequest, FdResponse, GuestFd,
 };
 use litebox_broker_protocol::fs::{
     DirectoryRecordBudget, FileAccessMode, FileDirectoryEntry, FileError, FileMode, FileOpenFlags,
@@ -380,6 +379,7 @@ pub(crate) trait BrokerControl: SegmentControl {
     fn set_process_executable(
         &self,
         handle: ObjectHandle,
+        close_on_exec: bool,
     ) -> Result<Result<(), FileError>, BrokerControlError>;
 
     fn chmod_file(
@@ -512,12 +512,6 @@ pub(crate) trait BrokerControl: SegmentControl {
         operation: &dyn Fn(SharedBufferSequence) -> FdOperation,
         bytes: &mut [u8],
     ) -> Result<FdResponse, BrokerControlError>;
-
-    fn list_fds(
-        &self,
-        pending_child: Option<ProcessId>,
-        exec: bool,
-    ) -> Result<(u64, Vec<FdInfo>), BrokerControlError>;
 
     #[allow(clippy::too_many_arguments)]
     fn open_fd(
@@ -1297,8 +1291,9 @@ where
     fn set_process_executable(
         &self,
         handle: ObjectHandle,
+        close_on_exec: bool,
     ) -> Result<Result<(), FileError>, BrokerControlError> {
-        self.request(|local| local.set_process_executable(handle))
+        self.request(|local| local.set_process_executable(handle, close_on_exec))
     }
 
     fn chmod_file(
@@ -1516,15 +1511,6 @@ where
     ) -> Result<FdResponse, BrokerControlError> {
         let lease = self.acquire_shared_buffer(bytes.len())?;
         self.request(|local| local.fd_socket_io(pending_child, operation(lease.sequence()), bytes))
-    }
-
-    fn list_fds(
-        &self,
-        pending_child: Option<ProcessId>,
-        exec: bool,
-    ) -> Result<(u64, Vec<FdInfo>), BrokerControlError> {
-        let lease = self.acquire_shared_buffer(FD_LIST_BUFFER_SIZE as usize)?;
-        self.request(|local| local.list_fds(pending_child, lease.sequence(), exec))
     }
 
     fn open_fd(

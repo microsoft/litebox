@@ -22,7 +22,18 @@ use crate::Task;
 use crate::UserPtrMut;
 use crate::guest_buffer::GuestReadBuffer;
 use crate::loader::patch::MappedFile;
-use litebox_broker_protocol::{fd::GuestFd, fs::MAX_FILE_TRANSFER_SIZE};
+use litebox_broker_protocol::{
+    fd::{FdIoMode, GuestFd},
+    fs::MAX_FILE_TRANSFER_SIZE,
+};
+
+fn mmap_read_errno(error: Errno) -> Errno {
+    if error == Errno::EISDIR {
+        Errno::ENODEV
+    } else {
+        error
+    }
+}
 
 pub(crate) fn prot_flags_from_permissions(permissions: MemoryRegionPermissions) -> ProtFlags {
     let mut prot = ProtFlags::PROT_NONE;
@@ -76,19 +87,39 @@ impl<Platform: ShimPlatform> Task<Platform> {
         fd: i32,
         offset: usize,
     ) -> Result<UserPtrMut<u8>, Errno> {
-        // Deferred ELF patch state is still keyed by the cached identity, not by descriptor number.
-        let info = self.fd(fd)?;
+        let fd = GuestFd::try_from(fd).map_err(|_| Errno::EBADF)?;
+        // Use the first data read to identify the file before probing ELF metadata or replacing pages.
+        let window = len.min(MAX_FILE_TRANSFER_SIZE as usize);
+        let mut bytes = alloc::vec::Vec::new();
+        bytes.try_reserve_exact(window).map_err(|_| Errno::ENOMEM)?;
+        bytes.resize(window, 0);
+        let mut object = None;
+        let count = self
+            .read_broker_fd(
+                fd,
+                bytes.as_mut_slice(),
+                Some(offset),
+                FdIoMode::Map { expected: None },
+                Some(&mut object),
+            )
+            .map_err(mmap_read_errno)?;
+        let file = MappedFile::Guest(self, fd, object.ok_or(Errno::EIO)?);
         self.do_mmap_resolved_file(
             suggested_addr,
             len,
             prot,
             flags,
-            &MappedFile::Guest(self, info),
+            &file,
             offset,
+            Some(&bytes[..count]),
         )
     }
 
-    /// Same as [`Self::do_mmap_file`], for a descriptor already resolved.
+    /// Maps a private loader file or a guest descriptor identified by its first read.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "reuse the first broker read when filling the mapping"
+    )]
     pub(crate) fn do_mmap_resolved_file(
         &self,
         suggested_addr: Option<usize>,
@@ -97,6 +128,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         flags: MapFlags,
         file: &MappedFile<'_, Platform>,
         offset: usize,
+        first_window: Option<&[u8]>,
     ) -> Result<UserPtrMut<u8>, Errno> {
         self.do_mmap_patched_file(
             suggested_addr,
@@ -105,7 +137,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
             flags,
             file,
             offset,
-            |addr, flags| self.do_mmap_file_memcpy(addr, len, prot, flags, file, offset),
+            |addr, flags| {
+                self.do_mmap_file_memcpy(addr, len, prot, flags, file, offset, first_window)
+            },
         )
     }
 
@@ -196,6 +230,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
     }
 
     /// Map a file by reading its contents through the filesystem API into allocated pages.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "reuse the first broker read when filling the mapping"
+    )]
     fn do_mmap_file_memcpy(
         &self,
         suggested_addr: Option<usize>,
@@ -204,33 +242,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
         flags: MapFlags,
         file: &MappedFile<'_, Platform>,
         offset: usize,
+        first_window: Option<&[u8]>,
     ) -> Result<UserPtrMut<u8>, Errno> {
-        let file_read_errno = |error| {
-            if error == Errno::EISDIR {
-                Errno::ENODEV
-            } else {
-                error
-            }
-        };
-        let first_window = if matches!(file, MappedFile::Guest(..))
-            && suggested_addr.is_some()
-            && flags.contains(MapFlags::MAP_FIXED)
-            && !flags.contains(MapFlags::MAP_FIXED_NOREPLACE)
-        {
-            // Read before replacing pages: the cached file kind can be stale and ELF metadata
-            // reads may have been skipped, so this is the first read that can fail (e.g. ENODEV).
-            let window = len.min(MAX_FILE_TRANSFER_SIZE as usize);
-            let mut bytes = alloc::vec::Vec::new();
-            bytes.try_reserve_exact(window).map_err(|_| Errno::ENOMEM)?;
-            bytes.resize(window, 0);
-            let count = file
-                .read(bytes.as_mut_slice(), offset)
-                .map_err(file_read_errno)?;
-            bytes.truncate(count);
-            Some(bytes)
-        } else {
-            None
-        };
         let mut read_error = None;
         let op = |ptr: UserPtrMut<u8>| -> Result<usize, MappingError> {
             // A malicious user may unmap ptr while we are reading, which the
@@ -246,7 +259,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     return Ok(0);
                 }
                 buffer
-                    .copy_from_slice_at(0, &bytes)
+                    .copy_from_slice_at(0, bytes)
                     .map_err(|_| MappingError::MemoryAccess)?;
                 copied = bytes.len();
             }
@@ -258,7 +271,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                         offset + copied,
                     )
                     .map_err(|error| {
-                        read_error = Some(file_read_errno(error));
+                        read_error = Some(mmap_read_errno(error));
                         MappingError::MemoryAccess
                     })?;
                 if size == 0 {
@@ -631,7 +644,6 @@ mod tests {
 
     #[test]
     fn fixed_mapping_rejects_nonfiles_before_replacing_pages() {
-        use crate::loader::patch::MappedFile;
         use litebox_common_linux::{AddressFamily, SockFlags, SockType};
 
         let task = init_platform();
@@ -653,15 +665,13 @@ mod tests {
             .unwrap();
         for fd in [pipe, socket] {
             let fd = i32::try_from(fd.0).unwrap();
-            // Exercise the data read directly, as when ELF metadata probing is skipped.
-            let file = MappedFile::Guest(&task, task.fd(fd).unwrap());
             assert_eq!(
-                task.do_mmap_file_memcpy(
+                task.do_mmap_file(
                     Some(addr.as_usize()),
                     len,
                     ProtFlags::PROT_READ_EXEC,
                     MapFlags::MAP_PRIVATE | MapFlags::MAP_FIXED,
-                    &file,
+                    fd,
                     0,
                 )
                 .unwrap_err(),

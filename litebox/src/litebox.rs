@@ -3,12 +3,12 @@
 
 //! A module to house all the code for the top-level [`LiteBox`] object.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::sync::Arc;
+use litebox_broker_protocol::ProcessId;
 
 use litebox_broker_local::BrokerLocal;
-use litebox_broker_protocol::ProcessId;
 use litebox_broker_protocol::error::ErrorCode;
-use litebox_broker_protocol::fd::{FdInfo, FdRequest, FdResponse};
+use litebox_broker_protocol::fd::{FdRequest, FdResponse};
 use litebox_broker_protocol::message::BrokerNotification;
 use litebox_broker_transport::channel::LocalCallChannel;
 use litebox_platform::time::TimeProvider;
@@ -39,18 +39,6 @@ impl<Platform: RawSyncPrimitivesProvider> LiteBox<Platform> {
             .broker_control()
             .ok_or(ErrorCode::PeerClosed)?
             .fd_request(request)?)
-    }
-
-    /// Lists the selected descriptor table, optionally sweeping CLOEXEC first.
-    pub fn list_fds(
-        &self,
-        pending_child: Option<ProcessId>,
-        exec: bool,
-    ) -> Result<(u64, Vec<FdInfo>), ErrorCode> {
-        Ok(self
-            .broker_control()
-            .ok_or(ErrorCode::PeerClosed)?
-            .list_fds(pending_child, exec)?)
     }
 
     /// Create a new (empty) [`LiteBox`] instance for the given `platform`.
