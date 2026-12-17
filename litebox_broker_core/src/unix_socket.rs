@@ -36,7 +36,8 @@ use hashbrown::HashMap;
 use litebox_broker_protocol::ObjectHandle;
 use litebox_broker_protocol::fd::{FdKind, FdPeer, FdResponse, GuestFd, ReceivedFd};
 use litebox_broker_protocol::fs::{
-    FileAccessMode, FileError, FileMode, FileOpenFlags, FileStatusFlags, FileUser, PathAnchor,
+    FileAccessMode, FileError, FileMode, FileOpenFlags, FileStatus, FileStatusFlags, FileUser,
+    PathAnchor,
 };
 use litebox_broker_protocol::readiness::ReadinessFlags;
 use litebox_broker_protocol::socket::{
@@ -655,18 +656,18 @@ fn bind(
         FileOpenFlags::CREATE | FileOpenFlags::EXCLUSIVE,
         mode,
     );
+    let created = created.map(|result| {
+        result.map(|(file, status)| (NameKey::of_node(&file, status.node_info), file))
+    });
     // Declared before the state guard, so a marker the socket does not keep
     // drops after the lock.
     let mut marker;
     let mut state = socket.state.lock();
     state.binding = false;
     let key = match created? {
-        Ok((file, status)) => {
+        Ok((key, file)) => {
             marker = Some(file);
-            NameKey::Node {
-                dev: status.node_info.dev,
-                ino: status.node_info.ino,
-            }
+            key
         }
         Err(FileError::AlreadyExists | FileError::IsDirectory) => {
             return Ok(Err(UnixSocketError::AddressInUse));
@@ -724,12 +725,8 @@ fn connect(
     let socket = &lease.socket;
     // The node stays open until the connect finishes, so its identity cannot
     // be reused meanwhile.
-    let (key, _node) = match lookup(process, address, user, socket.kind)? {
+    let (target, _node) = match find_bound(process, &socket.sockets, address, user, socket.kind)? {
         Ok(found) => found,
-        Err(error) => return Ok(Err(error)),
-    };
-    let target = match socket.sockets.find(&key, socket.kind) {
-        Ok(target) => target,
         Err(error) => return Ok(Err(error)),
     };
     match socket.kind {
@@ -824,12 +821,8 @@ fn send(
             // The node stays open until the send finishes, as for `connect`.
             let (target, _node) = match address {
                 Some(address) => {
-                    let (key, node) = match lookup(process, address, user, SocketType::Datagram)? {
-                        Ok(found) => found,
-                        Err(error) => return Ok(Err(error)),
-                    };
-                    match socket.sockets.find(&key, SocketType::Datagram) {
-                        Ok(target) => (Some(target), node),
+                    match find_bound(process, &socket.sockets, address, user, socket.kind)? {
+                        Ok((target, node)) => (Some(target), node),
                         Err(error) => return Ok(Err(error)),
                     }
                 }
@@ -941,18 +934,59 @@ fn creation_rights(
     Ok((rights, status))
 }
 
+/// Finds the `socket_type` socket bound to `address`, checking `user`'s write
+/// permission on its path first, as Linux does, unless the backend checks
+/// permissions itself. The path's node is returned open, as by [`lookup`].
+fn find_bound(
+    process: &BrokerProcess,
+    sockets: &UnixSockets,
+    address: &UnixSocketName,
+    user: FileUser,
+    socket_type: SocketType,
+) -> Result<UnixSocketResult<(Arc<Socket>, Option<File>)>> {
+    let (key, node) = match lookup(process, address, user, socket_type)? {
+        Ok(found) => found,
+        Err(error) => return Ok(Err(error)),
+    };
+    // `lookup`'s path-only open copies no node up an overlay, but checks
+    // nothing, so write permission is checked against the status here.
+    if let Some((file, status)) = &node
+        && !file.permissions_by_backend()
+    {
+        let write = if user.user == status.owner.user {
+            FileMode::WUSR
+        } else if user.group == status.owner.group {
+            FileMode::WGRP
+        } else {
+            FileMode::WOTH
+        };
+        if !status.mode.contains(write) {
+            return Ok(Err(UnixSocketError::File(FileError::AccessNotAllowed)));
+        }
+    }
+    let Some(target) = sockets.holder(&key) else {
+        return Ok(Err(UnixSocketError::ConnectionRefused));
+    };
+    if target.kind != socket_type {
+        return Ok(Err(UnixSocketError::WrongType));
+    }
+    Ok(Ok((target, node.map(|(file, _)| file))))
+}
+
+/// A path's node, held open, and its status.
+type PathNode = (File, FileStatus);
+
 /// Resolves `address` to the key of the name a `socket_type` socket bound to
 /// it holds.
 ///
-/// A path resolves to its node, which requires write permission like Linux.
-/// The node is returned open, so callers keep its key from naming another
-/// node while they use it.
+/// A path resolves to its node, which is returned open, with its status, so
+/// callers keep its key from naming another node while they use it.
 fn lookup(
     process: &BrokerProcess,
     address: &UnixSocketName,
     user: FileUser,
     socket_type: SocketType,
-) -> Result<UnixSocketResult<(NameKey, Option<File>)>> {
+) -> Result<UnixSocketResult<(NameKey, Option<PathNode>)>> {
     let path = match address {
         UnixSocketName::Path(path) => match core::str::from_utf8(path) {
             Ok(path) => path,
@@ -963,8 +997,6 @@ fn lookup(
         }
         UnixSocketName::Unnamed => return Ok(Err(UnixSocketError::InvalidArgument)),
     };
-    // A path-only open does not copy the node up an overlay, so write
-    // permission is checked against its status instead.
     let (file, status) = match crate::fs::open_without_reference(
         process,
         if path.starts_with('/') {
@@ -983,21 +1015,8 @@ fn lookup(
         Ok(opened) => opened,
         Err(error) => return Ok(Err(UnixSocketError::File(error))),
     };
-    let write = if user.user == status.owner.user {
-        FileMode::WUSR
-    } else if user.group == status.owner.group {
-        FileMode::WGRP
-    } else {
-        FileMode::WOTH
-    };
-    if !status.mode.contains(write) {
-        return Ok(Err(UnixSocketError::File(FileError::AccessNotAllowed)));
-    }
-    let key = NameKey::Node {
-        dev: status.node_info.dev,
-        ino: status.node_info.ino,
-    };
-    Ok(Ok((key, Some(file))))
+    let key = NameKey::of_node(&file, status.node_info);
+    Ok(Ok((key, Some((file, status)))))
 }
 
 impl ObjectEntry {
@@ -1121,19 +1140,9 @@ impl UnixSockets {
         }
     }
 
-    /// Returns the socket holding the name `key`, which must have type
-    /// `socket_type`.
-    fn find(&self, key: &NameKey, socket_type: SocketType) -> UnixSocketResult<Arc<Socket>> {
-        let socket = self
-            .names
-            .read()
-            .get(key)
-            .and_then(Weak::upgrade)
-            .ok_or(UnixSocketError::ConnectionRefused)?;
-        if socket.kind != socket_type {
-            return Err(UnixSocketError::WrongType);
-        }
-        Ok(socket)
+    /// Returns the socket holding the name `key`, if any.
+    fn holder(&self, key: &NameKey) -> Option<Arc<Socket>> {
+        self.names.read().get(key).and_then(Weak::upgrade)
     }
 
     /// Releases the name `key` if `socket` still holds it.
@@ -1405,9 +1414,28 @@ impl Delivery {
 enum NameKey {
     /// The filesystem node a path name created.
     Node { dev: u64, ino: u64 },
+    /// The node a path name created, by its backend's key for it (see
+    /// `Backend::lock_key`).
+    Backend(usize, u64),
     /// An abstract name, which sockets of each type hold separately like
     /// Linux.
     Abstract(SocketType, Vec<u8>),
+}
+
+impl NameKey {
+    /// The name of `file`'s node, keyed as its `flock`s are: a backend's
+    /// (device, inode) pairs may repeat across the host file systems it
+    /// reaches, and one file may show under several devices, as through two
+    /// mounts of its directory.
+    fn of_node(file: &File, node: crate::fs::NodeInfo) -> Self {
+        match file.lock_key() {
+            Some((space, id)) => Self::Backend(space, id),
+            None => Self::Node {
+                dev: node.dev,
+                ino: node.ino,
+            },
+        }
+    }
 }
 
 /// One Unix socket.

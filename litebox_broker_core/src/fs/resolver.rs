@@ -2316,6 +2316,10 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         self.backend.status(caller, entry.handle.as_ref())
     }
 
+    pub(super) fn lock_key(&self, entry: &ResolverEntry<Backend>) -> Option<(usize, u64)> {
+        self.backend.lock_key(entry.handle.as_ref())
+    }
+
     /// Applies, or fails without blocking, an advisory whole-file lock held by the open
     /// description `owner`.
     ///
@@ -2533,6 +2537,10 @@ impl<Backend: super::backend::Backend> ResolverEntry<Backend> {
 
     pub(super) const fn is_directory(&self) -> bool {
         matches!(self.handle, Handle::Dir(_))
+    }
+
+    pub(super) const fn permissions_by_backend(&self) -> bool {
+        matches!(self.permission_check, OpenPermissionCheck::ByBackend)
     }
 
     /// Absolute name of the opened object as recorded when it was opened, naming the directory

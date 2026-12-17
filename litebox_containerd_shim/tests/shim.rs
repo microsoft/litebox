@@ -227,6 +227,7 @@ on_both_backends! {
         with_mount_privilege_a_pod_s_application_container_has_its_directory_binds,
         with_mount_privilege_a_pod_s_application_containers_share_a_writable_volume,
         with_mount_privilege_a_pod_s_application_containers_lock_a_volume_s_files,
+        with_mount_privilege_a_pod_s_application_containers_connect_through_a_volume,
         with_mount_privilege_binds_copy_files_and_serve_directories,
         with_mount_privilege_nested_binds_are_checked_as_served,
         with_mount_privilege_a_writable_directory_bind_takes_the_guest_s_writes,
@@ -1447,6 +1448,81 @@ fn with_mount_privilege_a_pod_s_application_containers_lock_a_volume_s_files(bac
     // Unmounted with the last container that binds it.
     let staged = shim.state_dir().join("share/staged");
     assert_eq!(std::fs::read_dir(staged).unwrap().count(), 0);
+    shim.kill("", 9, false).unwrap();
+    assert_eq!(shim.wait(""), 137);
+    shim.finish(pid);
+}
+
+/// A CRI pod's application containers connect through a Unix socket in a volume, as sidecars do,
+/// each binding it at a path of its own, the client read-only, with a deprivileged broker. The
+/// volumes, fresh tmpfs, give their sockets the same inode number. A socket's file outlives it.
+fn with_mount_privilege_a_pod_s_application_containers_connect_through_a_volume(backend: Backend) {
+    let env = [("LITEBOX_USER", "4242:4243")];
+    let mut shim = Shim::launch_as(backend, &process(&["guest", "root", "wait"]), &env, 0o022);
+    // The user traverses it to the broker and the state root.
+    std::fs::set_permissions(shim.dir.path(), std::fs::Permissions::from_mode(0o711)).unwrap();
+    shim.configure(|spec| spec["annotations"] = serde_json::json!({SANDBOX_ID: "c"}));
+    let pid = shim.create().unwrap();
+    shim.start("").unwrap();
+    let pairs = [("d", "e"), ("f", "g")];
+    let volume = |server: &str| PathBuf::from(shim.path(&format!("volume-{server}")));
+    let wait = |id: &str| {
+        let wait = WaitRequest {
+            id: id.to_owned(),
+            ..Default::default()
+        };
+        let status = shim.client.wait(deadline(), &wait).unwrap().exit_status;
+        (status, shim.output(&format!("{id}.out")))
+    };
+    for (server, _) in pairs {
+        let shared = volume(server);
+        std::fs::create_dir(&shared).unwrap();
+        let flags = rustix::mount::MountFlags::empty();
+        rustix::mount::mount("tmpfs", &shared, "tmpfs", flags, c"mode=0777").unwrap();
+        let listen = ["guest", "listen", "/sockets/app.sock"];
+        start_with_bind(&shim, server, &listen, &shared, "/sockets", "rw");
+        shim.wait_output(&format!("{server}.out"), "listening\n");
+    }
+    let ino = |server: &str| {
+        std::fs::metadata(volume(server).join("app.sock"))
+            .unwrap()
+            .ino()
+    };
+    assert_eq!(ino("d"), ino("f"), "the volumes' sockets must collide");
+    for (server, client) in pairs {
+        let args = ["guest", "connect", "/run/app/app.sock", client];
+        start_with_bind(&shim, client, &args, &volume(server), "/run/app", "ro");
+        let (client_status, client_output) = wait(client);
+        // Else the server would wait in its accept until the test times out.
+        assert_eq!(client_status, 0, "client: {client_output}");
+        let (server_status, server_output) = wait(server);
+        let outputs = format!(
+            "client {client_status}: {client_output}\nserver {server_status}: {server_output}"
+        );
+        assert_eq!(server_status, 0, "{outputs}");
+        assert!(
+            server_output.ends_with(&format!("got={client}\n")),
+            "{outputs}"
+        );
+    }
+    let args = ["guest", "connect", "/run/app/app.sock", "h"];
+    start_with_bind(&shim, "h", &args, &volume("d"), "/run/app", "ro");
+    let (status, output) = wait("h");
+    assert_eq!(status, 54, "{output}");
+    assert!(
+        output.ends_with("connect: Connection refused\n"),
+        "{output}"
+    );
+    for id in ["d", "e", "f", "g", "h"] {
+        let delete = DeleteRequest {
+            id: id.to_owned(),
+            ..Default::default()
+        };
+        shim.client.delete(deadline(), &delete).unwrap();
+    }
+    for (server, _) in pairs {
+        rustix::mount::unmount(volume(server), rustix::mount::UnmountFlags::DETACH).unwrap();
+    }
     shim.kill("", 9, false).unwrap();
     assert_eq!(shim.wait(""), 137);
     shim.finish(pid);
