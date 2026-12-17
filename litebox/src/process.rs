@@ -85,15 +85,18 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform> {
     /// inherits this process's address space, starts with its segment
     /// attachments. The child's initial thread holds a copy of the credential
     /// of `request.creator`, the thread of this process that allocates it, and
-    /// the child is discarded if that thread exits before the child starts.
+    /// the child is discarded if that thread exits or is taken over while the
+    /// child is still pending.
     ///
     /// Fails with [`ProcessError::InvalidChild`] if the child's namespace has
-    /// ended or `request.creator` is not a thread of this process, with
+    /// ended, `request.creator` is not a thread of this process, or that
+    /// thread exits or is taken over before the child is recorded, with
     /// [`ProcessError::Busy`] if this process already holds as
     /// many pending children as it may, and with
     /// [`ProcessError::ResourceExhausted`] at a process limit,
-    /// a namespace count or nesting limit, or if a segment cannot count the
-    /// inherited attachments.
+    /// a namespace count or nesting limit, if a segment cannot count the
+    /// inherited attachments, or if no credential version remains for the
+    /// child's copy.
     pub fn allocate_child_process(
         &self,
         request: AllocateChildRequest,

@@ -112,8 +112,9 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
     /// # Panics
     ///
     /// Panics if the broker reports an unrecoverable error, returns a protocol
-    /// response that does not match the negotiation request, or setup returns
-    /// shared memory with an invalid size.
+    /// response that does not match the negotiation request, an oversized
+    /// presentation map or a payload outside the shared buffers, or setup
+    /// returns shared memory with an invalid size.
     pub fn negotiate<Setup: LocalSetupChannel<Error = Channel::Error>, Activated>(
         mut setup: Setup,
         activate: impl FnOnce(

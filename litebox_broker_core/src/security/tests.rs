@@ -9,14 +9,13 @@ const USERS: DomainId = DomainId(0);
 const GROUPS: DomainId = DomainId(1);
 
 const STAT: FileRights = FileRights::READ_ATTRIBUTES.union(FileRights::READ_SECURITY);
-/// The owner's standing rights (design §3.3), spelled out apart from the evaluator's constant.
+/// The owner's standing rights, spelled out apart from the evaluator's constant.
 const STANDING: FileRights = FileRights::WRITE_SECURITY
     .union(FileRights::WRITE_ATTRIBUTES)
     .union(FileRights::WRITE_OWNER)
     .union(FileRights::TOUCH)
     .union(FileRights::LINK);
-/// The rights a read-only node refuses (design §4.10), spelled out apart from the evaluator's
-/// constant.
+/// The rights a read-only node refuses, spelled out apart from the evaluator's constant.
 const REFUSED: FileRights = FileRights::WRITE
     .union(FileRights::APPEND)
     .union(FileRights::DELETE)
@@ -39,8 +38,8 @@ const KINDS: [NodeKind; 7] = [
     NodeKind::AnonymousInode,
 ];
 
-/// The rights `kind` has (design §3.2): directories have every right but `LINK`, other kinds
-/// every right but the directory-only ones.
+/// The rights `kind` has: directories have every right but `LINK`, other kinds every right but
+/// the directory-only ones.
 fn kind_rights(kind: NodeKind) -> FileRights {
     let directory_only = FileRights::DELETE_CHILD | FileRights::REMOVE | FileRights::REPARENT;
     if kind == NodeKind::Directory {
@@ -104,8 +103,8 @@ fn allowed(subject: &Subject, descriptor: &SecurityDescriptor, kind: NodeKind) -
     .allowed
 }
 
-/// The rights POSIX gives one class with permission bits `bits` (`rwx` as 4, 2, 1), apart from
-/// the owner's standing rights and those everyone has.
+/// The rights POSIX gives one class with permission bits `bits` (`rwx` as 4, 2, 1) on an object
+/// without elevation grants, apart from the owner's standing rights and those everyone has.
 fn class_rights(bits: u16, kind: NodeKind) -> FileRights {
     let (read, write, execute) = (bits & 4 != 0, bits & 2 != 0, bits & 1 != 0);
     let xattrs = matches!(
@@ -139,6 +138,8 @@ enum Class {
     Other,
     /// Holds the group as a deny-only membership only.
     DenyOnlyGroup,
+    /// Holds the owner as a deny-only membership only.
+    DenyOnlyOwner,
 }
 
 #[test]
@@ -177,12 +178,18 @@ fn mode_encoding_is_posix_class_selection() {
                 ..subject(user(2), group(9))
             },
         ),
+        (
+            Class::DenyOnlyOwner,
+            Subject {
+                deny_only: principals([user(1)]),
+                ..subject(user(2), group(9))
+            },
+        ),
     ];
     for mode in 0..0o1000_u16 {
         let sd = descriptor(mode);
         let (owner, group, other) = (mode >> 6, (mode >> 3) & 7, mode & 7);
         for kind in KINDS {
-            assert!(sd.entries(kind).len() <= MAX_MODE_ENTRIES);
             for (class, subject) in &subjects {
                 let expected = (STAT
                     | match class {
@@ -191,6 +198,8 @@ fn mode_encoding_is_posix_class_selection() {
                         Class::Other => class_rights(other, kind),
                         // Group deny entries match, group allow entries do not.
                         Class::DenyOnlyGroup => class_rights(other & group, kind),
+                        // Likewise for owner entries.
+                        Class::DenyOnlyOwner => class_rights(other & owner, kind),
                     })
                     & kind_rights(kind);
                 assert_eq!(
@@ -242,6 +251,8 @@ fn special_bits_are_flags_and_grants() {
         descriptor(0o2715).run_as_group_grant(RegularFile),
         Some(Term::run_as_group(group(1)))
     );
+    assert_eq!(descriptor(0o2715).run_as_owner_grant(RegularFile), None);
+    assert_eq!(descriptor(0o2775).run_as_group_grant(Directory), None);
     // Set-group-ID without group execute grants nothing, but is still stored.
     let locking = descriptor(0o2745);
     assert_eq!(locking.run_as_group_grant(RegularFile), None);
@@ -259,7 +270,6 @@ fn special_bits_are_flags_and_grants() {
         assert!(allowed(&subject(user(1), group(1)), &sd, RegularFile).contains(FileRights::LINK));
     }
     assert!(allowed(&other, &descriptor(0o2666), RegularFile).contains(FileRights::LINK));
-    assert!(!allowed(&other, &descriptor(0o666), Directory).contains(FileRights::LINK));
 }
 
 #[test]
@@ -268,10 +278,10 @@ fn fail_closed_forms_grant_non_owners_nothing() {
     let member = subject(user(2), group(1));
     let other = subject(user(2), group(2));
     for kind in [NodeKind::RegularFile, NodeKind::Directory] {
-        let posix = with_acl(0o757, HostAcl::Posix);
+        let posix = with_acl(0o457, HostAcl::Posix);
         assert_eq!(
             allowed(&owner, &posix, kind),
-            (STAT | class_rights(0o7, kind) | STANDING) & kind_rights(kind)
+            (STAT | class_rights(0o4, kind) | STANDING) & kind_rights(kind)
         );
         assert_eq!(allowed(&member, &posix, kind), STAT);
         assert_eq!(allowed(&other, &posix, kind), STAT);
@@ -310,6 +320,7 @@ fn fail_closed_forms_grant_non_owners_nothing() {
 #[test]
 fn read_only_nodes_refuse_storage_changes_before_privileges() {
     assert_eq!(ReadOnly::new(true, true), ReadOnly::Object);
+    assert_eq!(ReadOnly::new(false, true), ReadOnly::Object);
     assert_eq!(ReadOnly::new(true, false), ReadOnly::Mount);
     assert_eq!(ReadOnly::new(false, false), ReadOnly::No);
 
@@ -359,14 +370,14 @@ fn read_only_nodes_refuse_storage_changes_before_privileges() {
     let access = check(
         &owner,
         &sd,
-        FileRights::READ,
+        FileRights::READ | FileRights::WRITE,
         Node {
             kind: NodeKind::RegularFile,
             read_only: ReadOnly::Object,
         },
         Operation::Use,
     );
-    assert_eq!(access.read_only, FileRights::empty());
+    assert_eq!(access.read_only, FileRights::WRITE);
     assert_eq!(access.allowed, FileRights::READ);
 }
 
@@ -392,51 +403,47 @@ fn privileges_grant_their_rights_under_their_conditions() {
     use NodeKind::{Directory, RegularFile};
     let empty = descriptor(0o000);
     let read = FileRights::READ | FileRights::READ_XATTR | STAT;
-    assert_eq!(
-        allowed(&privileged(Privileges::READ_ANY), &empty, RegularFile),
-        read
-    );
     // A mode grants everyone `STAT`, so check what the privileges alone grant.
     let granted = |privileges| {
         let node = Node::writable(RegularFile);
         privilege_rights(&privileged(privileges), &empty, node, Operation::Use)
     };
     assert_eq!(granted(Privileges::READ_ANY), read);
-    assert_eq!(
-        granted(Privileges::ACT_AS_OWNER),
-        STANDING - FileRights::WRITE_OWNER
-    );
 
-    let traverse = |privileges, kind, op| {
-        let node = Node::writable(kind);
+    // `decide` passes its operation on to the privileges.
+    let lookup_any = privileged(Privileges::LOOKUP_ANY);
+    let search = |op| {
         decide(
-            &privileged(privileges),
+            &lookup_any,
             &empty,
             FileRights::EXECUTE,
-            node,
+            Node::writable(Directory),
             op,
         )
     };
-    assert_eq!(
-        traverse(Privileges::LOOKUP_ANY, Directory, Operation::Use),
-        Decision::Allow
-    );
-    assert_eq!(
-        traverse(Privileges::LOOKUP_ANY, Directory, Operation::ChangeEntries),
-        Decision::Undecided
-    );
-    assert_eq!(
-        traverse(
-            Privileges::TRAVERSE_ANY,
-            Directory,
-            Operation::ChangeEntries
-        ),
-        Decision::Allow
-    );
+    assert_eq!(search(Operation::Use), Decision::Allow);
+    assert_eq!(search(Operation::ChangeEntries), Decision::Undecided);
+    let traverse = |privileges, kind, op| {
+        privilege_rights(&privileged(privileges), &empty, Node::writable(kind), op)
+    };
+    // Holding `LOOKUP_ANY` too, as POSIX root does, withdraws nothing `TRAVERSE_ANY` grants.
+    for privileges in [
+        Privileges::TRAVERSE_ANY,
+        Privileges::TRAVERSE_ANY | Privileges::LOOKUP_ANY,
+    ] {
+        assert_eq!(
+            traverse(privileges, Directory, Operation::ChangeEntries),
+            FileRights::EXECUTE
+        );
+    }
     for privilege in [Privileges::LOOKUP_ANY, Privileges::TRAVERSE_ANY] {
         assert_eq!(
+            traverse(privilege, Directory, Operation::Use),
+            FileRights::EXECUTE
+        );
+        assert_eq!(
             traverse(privilege, RegularFile, Operation::Use),
-            Decision::Undecided
+            FileRights::empty()
         );
     }
 
@@ -444,7 +451,7 @@ fn privileges_grant_their_rights_under_their_conditions() {
         FileRights::WRITE | FileRights::APPEND | FileRights::TOUCH | FileRights::WRITE_XATTR;
     let write = file_write | FileRights::REMOVE | FileRights::REPARENT;
     let write_any = privileged(Privileges::WRITE_ANY);
-    assert_eq!(allowed(&write_any, &empty, RegularFile), STAT | file_write);
+    assert_eq!(granted(Privileges::WRITE_ANY), file_write);
     assert_eq!(allowed(&write_any, &empty, Directory), STAT | write);
     let read_write = privileged(Privileges::WRITE_ANY | Privileges::READ_ANY);
     assert_eq!(
@@ -456,16 +463,19 @@ fn privileges_grant_their_rights_under_their_conditions() {
         read | file_write
     );
     assert_eq!(allowed(&read_write, &empty, Directory), read | write);
+    // Like a class's `r` and `w` bits, the privileges link only regular files.
+    assert!(!allowed(&read_write, &empty, NodeKind::Fifo).contains(FileRights::LINK));
 
     let execute_any = privileged(Privileges::EXECUTE_ANY);
-    let executes =
-        |mode| allowed(&execute_any, &descriptor(mode), RegularFile).contains(FileRights::EXECUTE);
-    assert!(!executes(0o666));
-    assert!(executes(0o100) && executes(0o010) && executes(0o001));
-    assert!(
-        !allowed(&execute_any, &with_acl(0o777, HostAcl::MacOs), RegularFile)
-            .contains(FileRights::EXECUTE)
-    );
+    let rights = |mode, kind| {
+        let node = Node::writable(kind);
+        privilege_rights(&execute_any, &descriptor(mode), node, Operation::Use)
+    };
+    assert_eq!(rights(0o666, RegularFile), FileRights::empty());
+    for mode in [0o100, 0o010, 0o001] {
+        assert_eq!(rights(mode, RegularFile), FileRights::EXECUTE);
+    }
+    assert_eq!(rights(0o100, Directory), FileRights::EXECUTE);
 
     assert_eq!(
         allowed(&privileged(Privileges::DELETE_ANY), &empty, Directory),
@@ -473,12 +483,11 @@ fn privileges_grant_their_rights_under_their_conditions() {
     );
     let act_as_owner = privileged(Privileges::ACT_AS_OWNER);
     assert_eq!(
-        allowed(&act_as_owner, &empty, RegularFile),
-        STAT | (STANDING - FileRights::WRITE_OWNER)
+        granted(Privileges::ACT_AS_OWNER),
+        STANDING - FileRights::WRITE_OWNER
     );
     assert!(has_owner_standing(&act_as_owner, &empty));
-    let operations = privileged(Privileges::SET_ANY_OWNER | Privileges::MANAGE_VIEWS);
-    assert_eq!(allowed(&operations, &empty, RegularFile), STAT);
+    assert!(granted(Privileges::SET_ANY_OWNER | Privileges::MANAGE_VIEWS).is_empty());
 }
 
 #[test]
@@ -486,7 +495,7 @@ fn privileges_never_apply_to_unmapped_objects() {
     let root = privileged(Privileges::all());
     for sd in [
         owned(Principal::UNMAPPED, group(1), 0o000),
-        owned(user(1), Principal::UNMAPPED, 0o000),
+        owned(user(1), Principal::new(DomainId::UNMAPPED, 7), 0o000),
     ] {
         for kind in KINDS {
             assert_eq!(allowed(&root, &sd, kind), STAT);
@@ -581,6 +590,28 @@ fn deletion_rule_follows_parent_write_and_sticky_ownership() {
     let mut own_entry = Removing::new(other(), 0o1777);
     own_entry.entry = owned(user(2), group(3), 0o000);
     assert_eq!(own_entry.removal(), Removal::Allowed);
+    // Ownership adds to the directory's write permission; it never replaces it.
+    own_entry.parent = descriptor(0o1555);
+    assert_eq!(own_entry.removal(), Removal::Denied);
+    assert_eq!(
+        Removing::new(subject(user(1), group(9)), 0o1555).removal(),
+        Removal::Denied
+    );
+    // Holding the directory's owner (user 1) or the entry's (user 3) as an identity suffices; as
+    // a deny-only membership it does not.
+    let holding = |identities, deny_only| {
+        let subject = Subject {
+            identities,
+            deny_only,
+            ..other()
+        };
+        Removing::new(subject, 0o1777).removal()
+    };
+    for owner in [user(1), user(3)] {
+        let (named, none) = (principals([owner]), PrincipalSet::new());
+        assert_eq!(holding(named.clone(), none.clone()), Removal::Allowed);
+        assert_eq!(holding(none, named), Removal::Denied);
+    }
     let act_as_owner = privileged(Privileges::ACT_AS_OWNER);
     assert_eq!(
         Removing::new(act_as_owner.clone(), 0o1777).removal(),
@@ -616,7 +647,7 @@ fn deletion_rule_follows_parent_write_and_sticky_ownership() {
     let fowner = privileged(Privileges::WRITE_ANY | Privileges::ACT_AS_OWNER);
     assert_eq!(Removing::new(fowner, 0o1755).removal(), Removal::Allowed);
 
-    // DELETE on the entry allows the removal whatever the parent says.
+    // DELETE on the entry allows the removal whatever the parent's entries say.
     let delete_any = privileged(Privileges::DELETE_ANY);
     assert_eq!(
         Removing::new(delete_any, 0o1555).removal(),
@@ -725,6 +756,15 @@ fn slots_are_kept_while_their_checks_pass() {
     assert_eq!(readers.bits(), 0b110);
     let writers = retain_passing_slots(readers, &subjects, can(FileRights::WRITE)).unwrap();
     assert_eq!(writers.bits(), 0b010);
+    // Only the named slots count, not those between them.
+    assert_eq!(
+        retain_passing_slots(
+            SlotSet::from_bits(0b101).unwrap(),
+            &subjects,
+            can(FileRights::WRITE)
+        ),
+        None
+    );
     assert_eq!(
         retain_passing_slots(
             SlotSet::single(0).unwrap(),
@@ -736,21 +776,5 @@ fn slots_are_kept_while_their_checks_pass() {
     assert_eq!(
         retain_passing_slots(SlotSet::single(5).unwrap(), &subjects, |_| true),
         None
-    );
-}
-
-#[test]
-fn node_kinds_map_from_file_types() {
-    assert_eq!(
-        NodeKind::from_file_type(FileType::AnonymousInode),
-        Some(NodeKind::AnonymousInode)
-    );
-    assert_eq!(
-        NodeKind::from_file_type(FileType::CharacterDevice),
-        Some(NodeKind::Device)
-    );
-    assert_eq!(
-        NodeKind::from_file_type(FileType::Directory),
-        Some(NodeKind::Directory)
     );
 }

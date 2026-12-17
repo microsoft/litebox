@@ -408,8 +408,8 @@ impl Pattern {
         merge(set.views(), self.views()).all(|(_, a, b)| View::Listed(a).is_subset(b))
     }
 
-    /// The number of principals the pattern holds, or `None` if it holds all but finitely many
-    /// ids of some domain.
+    /// The number of principals the pattern holds, or `None` if any domain part is
+    /// [`DomainPattern::AllBut`].
     pub fn finite_len(&self) -> Option<usize> {
         self.domains
             .iter()
@@ -420,7 +420,8 @@ impl Pattern {
             .sum()
     }
 
-    /// The principals the pattern holds, if finitely many.
+    /// The principals the pattern holds, or `None` if any domain part is
+    /// [`DomainPattern::AllBut`].
     pub fn to_set(&self) -> Option<PrincipalSet> {
         let domains = self
             .domains

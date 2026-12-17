@@ -720,7 +720,8 @@ fn handle_credential_request<Memory: SharedMemory>(
     }
 }
 
-/// Writes `held`'s credential at the start of `buffer`, which must hold it.
+/// Writes `held`'s credential at the start of `buffer`, failing with `ResourceExhausted` if it
+/// does not fit.
 fn write_credential<Memory: SharedMemory>(
     shared_buffers: &SharedBufferPool<Memory>,
     buffer: SharedBufferSequence,

@@ -80,10 +80,12 @@ fn credential_requests_read_and_commit_through_the_shared_buffer() {
     let launched = read_back(&shared_buffers, buffer, read);
     assert_eq!(launched, broker.launch.clone().into_parts().0);
 
-    let changed = Credential {
+    // The stale proposal below widens this one, which forbids elevation.
+    let mut changed = Credential {
         native: vec![1],
         ..launched.clone()
     };
+    changed.term.no_elevation = true;
     let length = stage(&shared_buffers, buffer, &changed);
     let BrokerResult::Credential(CredentialResponse::Committed(committed)) =
         commit(read.version, length)
@@ -91,7 +93,8 @@ fn credential_requests_read_and_commit_through_the_shared_buffer() {
         panic!("credential commit failed");
     };
 
-    // A stale commit receives the current credential in its buffer.
+    // A stale commit of a proposal valid on its own receives the current
+    // credential in its buffer, even though the change would widen the term.
     let length = stage(&shared_buffers, buffer, &launched);
     let BrokerResult::Credential(CredentialResponse::Conflict(current)) =
         commit(read.version, length)
@@ -101,7 +104,8 @@ fn credential_requests_read_and_commit_through_the_shared_buffer() {
     assert_eq!(current.version, committed);
     assert_eq!(read_back(&shared_buffers, buffer, current), changed);
 
-    // The broker refuses what the model refuses, as a response.
+    // The broker refuses a proposal invalid on its own, as a response,
+    // whatever its version.
     let length = stage(
         &shared_buffers,
         buffer,
@@ -111,16 +115,38 @@ fn credential_requests_read_and_commit_through_the_shared_buffer() {
         },
     );
     assert_eq!(
-        commit(committed, length),
+        commit(read.version, length),
         BrokerResult::Credential(CredentialResponse::Refused(SecurityError::SlotCount))
     );
 
-    // A read into a buffer too small for the credential fails.
-    assert_eq!(
+    // A read or commit fits a buffer exactly the credential's size; a read
+    // into a byte less fails.
+    let exact = single_slot_sequence(2, current.length);
+    let read_into = |buffer| {
         request(CredentialRequest::Read(ReadCredentialRequest {
             holder,
-            buffer: single_slot_sequence(2, 1),
-        })),
+            buffer,
+        }))
+    };
+    let BrokerResult::Credential(CredentialResponse::Read(read)) = read_into(exact) else {
+        panic!("exact-fit credential read failed");
+    };
+    assert_eq!(read_back(&shared_buffers, exact, read), changed);
+    let BrokerResult::Credential(CredentialResponse::Committed(version)) =
+        request(CredentialRequest::Commit(CommitCredentialRequest {
+            holder,
+            version: read.version,
+            scope: CommitScope::Holder,
+            length: read.length,
+            buffer: exact,
+        }))
+    else {
+        panic!("exact-fit credential commit failed");
+    };
+    // Even an unchanged credential commits at a new version.
+    assert_ne!(version, read.version);
+    assert_eq!(
+        read_into(single_slot_sequence(2, current.length - 1)),
         BrokerResult::Error(ErrorCode::ResourceExhausted)
     );
 }

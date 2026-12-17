@@ -59,8 +59,7 @@ fn test_broker() -> TestBroker {
         .expect("a test process may build only one broker core")
 }
 
-/// A test broker whose roots start, as Windows guests do until they have launches of their own,
-/// with the default POSIX launch.
+/// Returns a test broker builder whose roots use the default POSIX launch.
 fn test_broker_builder() -> TestBrokerBuilder {
     TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
         ObjectRights::all(),

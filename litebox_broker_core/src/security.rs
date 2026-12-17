@@ -5,9 +5,9 @@
 //!
 //! A [`SecurityDescriptor`] here is a POSIX mode descriptor: an owner, a group and mode bits,
 //! which evaluate through a fixed array of at most six entries without allocating. [`decide`] and
-//! [`check`] are the access check every file-system decision uses: the node's read-only state
-//! first, then the subject's privileges, then the first matching entry. [`removal`] is the
-//! deletion rule built on it.
+//! [`check`] are the one access check over descriptors: the node's read-only state first, then
+//! the subject's privileges, then the first matching entry. [`removal`] is the deletion rule built
+//! on it.
 
 use core::ops::Deref;
 
@@ -16,14 +16,16 @@ use litebox_broker_protocol::security::{
     FileRights, ModeDescriptor, Principal, Privileges, SlotSet, Subject, Term,
 };
 
-/// The owner's standing rights, which a mode always grants the owner.
+/// The owner's standing rights, which a mode grants the owner unless a host macOS or NFSv4 ACL
+/// governs the object.
 pub const OWNER_STANDING_RIGHTS: FileRights = FileRights::WRITE_SECURITY
     .union(FileRights::WRITE_ATTRIBUTES)
     .union(FileRights::WRITE_OWNER)
     .union(FileRights::TOUCH)
     .union(FileRights::LINK);
 
-/// The rights whose use changes stored state, which a read-only node refuses.
+/// The rights whose use changes stored state, which a read-only node refuses, except as
+/// [`read_only_refused`] allows.
 pub const READ_ONLY_REFUSED_RIGHTS: FileRights = FileRights::WRITE
     .union(FileRights::APPEND)
     .union(FileRights::DELETE)
@@ -71,8 +73,8 @@ impl NodeKind {
         }
     }
 
-    /// The rights that apply to a node of this kind: only directories have the parent rights
-    /// `DELETE_CHILD`, `REMOVE` and `REPARENT`, and directories cannot be linked.
+    /// The rights that apply to a node of this kind: only directories have `DELETE_CHILD`,
+    /// `REMOVE` and `REPARENT`, and directories cannot be linked.
     pub fn rights(self) -> FileRights {
         const DIRECTORY_ONLY: FileRights = FileRights::DELETE_CHILD
             .union(FileRights::REMOVE)
@@ -167,13 +169,14 @@ pub enum HostAcl {
     /// No ACL: the mode decides.
     #[default]
     None,
-    /// A POSIX access ACL: the owner keeps its owner bits and non-owners get nothing through
-    /// entries.
+    /// A POSIX access ACL: the owner keeps its owner bits and standing rights, everyone keeps
+    /// `READ_ATTRIBUTES` and `READ_SECURITY`, and non-owners get nothing else through entries.
     Posix,
-    /// A macOS ACL: the owner keeps only `WRITE_SECURITY` (and owner standing), and no entry
-    /// allows `DELETE`.
+    /// A macOS ACL: the owner keeps owner standing and, through an entry, only `WRITE_SECURITY`,
+    /// and an `Everyone` entry denies `DELETE`.
     MacOs,
-    /// An NFSv4 ACL: the owner keeps only owner standing, and no entry allows `DELETE`.
+    /// An NFSv4 ACL: the owner keeps only owner standing, and an `Everyone` entry denies `DELETE`
+    /// and, on a directory, `DELETE_CHILD`.
     Nfs4 {
         /// The storage's trusted configuration says the server always lets the owner write the
         /// ACL and mode, so the owner also keeps `WRITE_SECURITY`.
@@ -181,12 +184,12 @@ pub enum HostAcl {
     },
 }
 
-/// The group a new entry of a directory gets.
+/// Whether a new entry of a directory may take the directory's group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ChildGroup {
-    /// The creator's group.
+    /// Only the creator's own group choices apply, whatever the directory's group.
     Creator,
-    /// The creator may give a new entry the directory's group.
+    /// The creator may also give a new entry the directory's group.
     Parent,
 }
 
@@ -219,9 +222,9 @@ impl From<ModeDescriptor> for SecurityDescriptor {
 /// Whom an entry names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Who {
-    /// Whoever holds the descriptor's owner.
+    /// Whoever holds the descriptor's owner (for a deny entry, deny-only memberships too).
     Owner,
-    /// Whoever holds the descriptor's group.
+    /// Whoever holds the descriptor's group (for a deny entry, deny-only memberships too).
     Group,
     /// Every subject.
     Everyone,
@@ -313,7 +316,8 @@ impl SecurityDescriptor {
         kind == NodeKind::Directory && self.mode.contains(FileMode::SVTX)
     }
 
-    /// The group a new entry of the directory may get (`Parent` on a set-group-ID directory).
+    /// Whether a new entry of the directory may take its group (`Parent` on a set-group-ID
+    /// directory).
     pub fn child_group(&self, kind: NodeKind) -> ChildGroup {
         if kind == NodeKind::Directory && self.mode.contains(FileMode::SGID) {
             ChildGroup::Parent
@@ -429,7 +433,8 @@ impl SecurityDescriptor {
 pub enum Decision {
     /// The right is allowed.
     Allow,
-    /// The right is denied, by the node's read-only state or by an entry.
+    /// The right is denied: it is not a single right of the node's kind, the node's read-only
+    /// state refuses it, or an entry denies it.
     Deny,
     /// No privilege or entry decides the right; an ordinary check treats it as denied.
     Undecided,
@@ -451,7 +456,8 @@ pub fn read_only_refused(node: Node, op: Operation) -> FileRights {
         ReadOnly::No => return FileRights::empty(),
         ReadOnly::Mount | ReadOnly::Object => READ_ONLY_REFUSED_RIGHTS,
     };
-    // On devices, FIFOs and sockets, writes move data, not storage.
+    // On devices, FIFOs, sockets and anonymous inodes, writes move data, not storage, so a
+    // read-only mount does not refuse them.
     if node.read_only == ReadOnly::Mount && node.kind.moves_data_not_storage() {
         refused -= FileRights::WRITE | FileRights::APPEND;
     }
@@ -530,7 +536,7 @@ pub fn privilege_rights(
     rights & node.kind.rights()
 }
 
-/// One check's inputs, computed once for every right it decides.
+/// One check's inputs, shared by every right it decides.
 struct Evaluation<'a> {
     subject: &'a Subject,
     descriptor: &'a SecurityDescriptor,
@@ -628,9 +634,10 @@ pub enum Removal {
 /// The deletion rule: whether `subject` may remove an entry with `entry` as its descriptor at
 /// `entry_node` from a directory with `parent` at `parent_node`.
 ///
-/// `DELETE` on the entry or `DELETE_CHILD` on the directory allows it even where the other is
-/// denied. When neither is decided, `REMOVE` on the directory decides, and a sticky directory
-/// also needs the subject to hold its owner or to have owner standing on the entry.
+/// Unless the directory or the entry is read-only, `DELETE` on the entry or `DELETE_CHILD` on the
+/// directory allows it even where the other is denied. When neither is decided, `REMOVE` on the
+/// directory decides, and a sticky directory also needs the subject to hold its owner or to have
+/// owner standing on the entry.
 pub fn removal(
     subject: &Subject,
     parent: &SecurityDescriptor,

@@ -127,8 +127,9 @@ impl Term {
         self.groups.difference_set(&self.deny_only_memberships())
     }
 
-    /// Whether `self ⊑ old`: `owners`, `groups`, `grantable` and `privileges` shrink, `binding`
-    /// grows, and `no_elevation` stays set if `old` sets it.
+    /// Whether `self ⊑ old`: `owners`, `groups`, `grantable` and `privileges` are within `old`'s,
+    /// `binding` contains `old`'s, and `no_elevation` stays set if `old` sets it. An equal term
+    /// is a restriction.
     pub fn is_restriction_of(&self, old: &Self) -> bool {
         self.owners.is_subset(&old.owners)
             && self.groups.is_subset(&old.groups)
@@ -190,12 +191,12 @@ impl Term {
         }
     }
 
-    /// Whether the term delegates `grant` to a placer acting as `placer`, a slot it admits, of a
-    /// credential whose user is `user`.
+    /// Whether a placer acting as `placer` under this term, in a credential whose user is `user`,
+    /// may delegate (place) `grant`. `placer` must be a slot the term admits; this is not checked.
     ///
     /// It does iff `grant` is valid and binds nothing, its `owners` are owner choices the term
-    /// offers, its `privileges` are the term's, its `groups` are group choices the term offers or
-    /// the placer's group or identities, and its `grantable` lies in the term's release.
+    /// offers, its `privileges` lie in the term's, its `groups` are group choices the term offers
+    /// or the placer's group or identities, and its `grantable` lies in the term's release.
     /// `no_elevation` is not compared.
     pub fn delegates(&self, placer: &Subject, grant: &Self, user: Option<Principal>) -> bool {
         grant.validate().is_ok()

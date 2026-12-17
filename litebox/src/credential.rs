@@ -15,7 +15,9 @@ impl<Platform: RawSyncPrimitivesProvider> LiteBox<Platform> {
     /// children, holds, with its version.
     ///
     /// Fails with [`ErrorCode::UnknownObject`] if `holder` is not this
-    /// process's, and with [`ErrorCode::PeerClosed`] without a broker.
+    /// process's, and with [`ErrorCode::PeerClosed`] without a broker, once
+    /// this process stops running, or once the pending child `holder` names no
+    /// longer awaits startup.
     pub fn read_credential(
         &self,
         holder: CredentialRef,
@@ -30,9 +32,10 @@ impl<Platform: RawSyncPrimitivesProvider> LiteBox<Platform> {
     /// `holder` still has `version`, and returns the new version.
     ///
     /// Returns [`CommitRejection::Conflict`] with the holder's current
-    /// credential if it has another version, and [`CommitRejection::Refused`]
-    /// if the model refuses the change. Fails as [`Self::read_credential`]
-    /// does.
+    /// credential if it has another version and the proposal is valid on its
+    /// own, and [`CommitRejection::Refused`] if the model refuses the change.
+    /// Fails as [`Self::read_credential`] does, and with
+    /// [`ErrorCode::ResourceExhausted`] once versions run out.
     pub fn commit_credential(
         &self,
         holder: CredentialRef,
