@@ -4,18 +4,18 @@
 //! The guest-neutral security model: principals, rights, privileges, subjects and terms.
 //!
 //! Every guest's credentials and object security are encodings into these concepts, and the
-//! broker's access evaluator reads only them. The pattern and term algebra here is pure, so shims
-//! can compute changes with the same code the broker uses to re-check every commit. The access
-//! evaluator over descriptors lives in broker core.
+//! broker's access evaluator reads only them. The set, list and term algebra here is pure, so
+//! shims can compute changes with the same code the broker uses to re-check every commit. The
+//! access evaluator over descriptors lives in broker core.
 //!
-//! Variable-size values ([`PrincipalSet`], [`Pattern`], [`Subject`] and [`Term`]) can hold tens
-//! of thousands of principals, so they do not cross the control ring. A [`Credential`] holding
+//! Variable-size values ([`PrincipalSet`], [`PrincipalList`], [`Subject`] and [`Term`]) can hold
+//! tens of thousands of principals, so they do not cross the control ring. A [`Credential`] holding
 //! them crosses in a shared-buffer payload instead, through a byte codec (`to_bytes` and
 //! `from_bytes`) that encodes each distinct id list once.
 
 pub(crate) mod credential;
 mod ids;
-mod pattern;
+mod principals;
 mod term;
 #[cfg(test)]
 mod tests;
@@ -61,9 +61,9 @@ pub const MAX_PRESENTATION_SIZE: usize = 4096;
 pub const MAX_CREDENTIAL_SIZE: u32 =
     MAX_SHARED_BUFFER_SEQUENCE_SLOTS as u32 * SHARED_BUFFER_SLOT_SIZE;
 
-/// Most ids a credential's patterns and sets list in total, summed over every domain of each
+/// Most ids a credential's sets and lists hold in total, summed over every domain of each
 /// (an `AllBut` part's excluded ids included): room for [`MAX_BINDING`] in each of the term's
-/// three patterns and its binding, and in each slot's two sets.
+/// three sets and its binding, and in each slot's two lists.
 ///
 /// The encoding stores a shared id list once, so its size does not bound the decoded value;
 /// this does, so that decoding a payload never expands it by more than a few megabytes.
@@ -121,33 +121,41 @@ impl Principal {
     }
 }
 
-/// A finite set of principals.
+/// A finite list of principals, sorted and without repeats.
 ///
-/// The set is kept canonical: domains ascend, and each domain has a non-empty, strictly ascending
-/// list of ids, so equal sets compare equal and set operations are linear merges.
+/// Holds the memberships a credential names one by one: a [`Subject`]'s `identities` and
+/// `deny_only`, and a [`Term`]'s `binding`. A [`PrincipalSet`] may instead hold every id of a
+/// domain but some, as root's choices of owner and group do.
+///
+/// Ids are grouped by domain, as in [`PrincipalSet`], so operations mixing lists and sets proceed
+/// one domain at a time, and the credential encoding stores each id list once however many slots
+/// share it.
+///
+/// The list is kept canonical: domains ascend, and each domain has a non-empty, strictly
+/// ascending list of ids, so equal lists compare equal and their operations are linear merges.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub struct PrincipalSet {
+pub struct PrincipalList {
     domains: Vec<(DomainId, Vec<u32>)>,
 }
 
-/// One domain's part of a [`Pattern`].
+/// The ids a [`PrincipalSet`] holds in one domain.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum DomainPattern {
-    /// Exactly the listed ids, which a canonical pattern keeps non-empty and strictly ascending.
+pub enum IdSet {
+    /// Exactly the listed ids, which a canonical set keeps non-empty and strictly ascending.
     Listed(Vec<u32>),
-    /// Every id of the domain except the listed ones, which a canonical pattern keeps strictly
+    /// Every id of the domain except the listed ones, which a canonical set keeps strictly
     /// ascending. `AllBut` with no ids is the whole domain.
     AllBut(Vec<u32>),
 }
 
 /// A set of principals that is finite or cofinite within each of finitely many domains.
 ///
-/// Patterns are closed under union, intersection and difference. A domain the pattern does not
-/// name contributes no principal. The pattern is kept canonical: domains ascend, ids within each
+/// These sets are closed under union, intersection and difference. A domain the set does not
+/// name contributes no principal. The set is kept canonical: domains ascend, ids within each
 /// domain strictly ascend, and no domain is `Listed` with no ids.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub struct Pattern {
-    domains: Vec<(DomainId, DomainPattern)>,
+pub struct PrincipalSet {
+    domains: Vec<(DomainId, IdSet)>,
 }
 
 bitflags! {
@@ -233,9 +241,9 @@ pub struct Subject {
     /// Default group for new objects; the subject always holds it.
     pub group: Principal,
     /// Enabled memberships, which match allow and deny entries.
-    pub identities: PrincipalSet,
+    pub identities: PrincipalList,
     /// Memberships that match deny entries only.
-    pub deny_only: PrincipalSet,
+    pub deny_only: PrincipalList,
     /// Overrides the subject holds.
     pub privileges: Privileges,
 }
@@ -244,14 +252,14 @@ pub struct Subject {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Term {
     /// Owner choices: each slot acts as one owner at a time.
-    pub owners: Pattern,
+    pub owners: PrincipalSet,
     /// Group choices: each slot acts as one group at a time.
-    pub groups: Pattern,
+    pub groups: PrincipalSet,
     /// Memberships that may grant access.
-    pub grantable: Pattern,
+    pub grantable: PrincipalSet,
     /// Memberships no slot may drop, since deny entries may name them. A binding membership
     /// outside `grantable` is deny-only. Holds at most [`MAX_BINDING`] principals.
-    pub binding: PrincipalSet,
+    pub binding: PrincipalList,
     /// Privileges any slot may hold.
     pub privileges: Privileges,
     /// Forbids elevation at exec (Linux `no_new_privs`).
@@ -296,8 +304,8 @@ wire_enum! {
         /// A launch's presentation map exceeds [`MAX_PRESENTATION_SIZE`].
         #[error("launch presentation exceeds MAX_PRESENTATION_SIZE")]
         PresentationTooLarge,
-        /// A credential's encoding exceeds [`MAX_CREDENTIAL_SIZE`], or its patterns and sets list
-        /// more than [`MAX_CREDENTIAL_IDS`] ids.
+        /// A credential's encoding exceeds [`MAX_CREDENTIAL_SIZE`], or its sets and lists
+        /// hold more than [`MAX_CREDENTIAL_IDS`] ids.
         #[error("credential exceeds MAX_CREDENTIAL_SIZE or MAX_CREDENTIAL_IDS")]
         CredentialTooLarge,
         /// A term holds a privilege bit this protocol does not define.
@@ -327,7 +335,7 @@ pub enum SecurityCodecError {
     #[error("invalid security payload value")]
     InvalidValue,
     /// The model refuses the value decoded or to encode. Decoding refuses a value as soon as it
-    /// lists more than [`MAX_CREDENTIAL_IDS`] ids, before reading the rest of the payload.
+    /// holds more than [`MAX_CREDENTIAL_IDS`] ids, before reading the rest of the payload.
     #[error(transparent)]
     Refused(#[from] SecurityError),
     /// Allocating the encoded or decoded value failed.

@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-use litebox_broker_protocol::security::{DomainId, PrincipalSet};
+use litebox_broker_protocol::security::{DomainId, PrincipalList};
 
 use super::*;
 
@@ -57,7 +57,7 @@ fn group(id: u32) -> Principal {
     Principal::new(GROUPS, id)
 }
 
-fn principals(principals: impl IntoIterator<Item = Principal>) -> PrincipalSet {
+fn principals(principals: impl IntoIterator<Item = Principal>) -> PrincipalList {
     principals.into_iter().collect()
 }
 
@@ -608,7 +608,7 @@ fn deletion_rule_follows_parent_write_and_sticky_ownership() {
         Removing::new(subject, 0o1777).removal()
     };
     for owner in [user(1), user(3)] {
-        let (named, none) = (principals([owner]), PrincipalSet::new());
+        let (named, none) = (principals([owner]), PrincipalList::new());
         assert_eq!(holding(named.clone(), none.clone()), Removal::Allowed);
         assert_eq!(holding(none, named), Removal::Denied);
     }

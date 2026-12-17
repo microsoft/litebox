@@ -164,7 +164,7 @@ mod tests {
     use alloc::vec;
 
     use litebox_broker_protocol::ThreadId;
-    use litebox_broker_protocol::security::{DomainId, Pattern, Principal, Subject, Term};
+    use litebox_broker_protocol::security::{DomainId, Principal, PrincipalSet, Subject, Term};
     use litebox_broker_protocol::shared_buffer::{
         MAX_SHARED_BUFFER_SEQUENCE_SLOTS, SHARED_BUFFER_SLOT_SIZE, SharedBufferSlotIndex,
     };
@@ -179,8 +179,8 @@ mod tests {
         Credential {
             user: None,
             term: Term {
-                owners: Pattern::principal(owner),
-                groups: Pattern::principal(group),
+                owners: PrincipalSet::principal(owner),
+                groups: PrincipalSet::principal(group),
                 ..Term::default()
             },
             slots: vec![Subject::new(owner, group)],

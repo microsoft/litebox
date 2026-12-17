@@ -4,7 +4,7 @@
 use alloc::vec::Vec;
 
 use crate::security::{
-    Credential, DomainId, MAX_CREDENTIAL_SIZE, Pattern, Principal, PrincipalSet, Privileges,
+    Credential, DomainId, MAX_CREDENTIAL_SIZE, Principal, PrincipalList, PrincipalSet, Privileges,
     SecurityCodecError, SecurityError, SlotSet, Subject, Term,
 };
 use crate::wire::{Decoder, Wire, WireError};
@@ -12,7 +12,7 @@ use crate::wire::{Decoder, Wire, WireError};
 const USERS: DomainId = DomainId(0);
 const GROUPS: DomainId = DomainId(1);
 
-fn groups(ids: impl IntoIterator<Item = u32>) -> PrincipalSet {
+fn groups(ids: impl IntoIterator<Item = u32>) -> PrincipalList {
     ids.into_iter()
         .map(|id| Principal::new(GROUPS, id))
         .collect()
@@ -27,9 +27,9 @@ fn wire_decode<T: Wire>(bytes: &[u8]) -> Result<T, WireError> {
 
 fn sample_term() -> Term {
     Term {
-        owners: Pattern::principal(Principal::new(USERS, 1)),
-        groups: Pattern::listed(GROUPS, [1, 2]),
-        grantable: Pattern::all_but(GROUPS, [20]).union(&Pattern::all_of(DomainId(7))),
+        owners: PrincipalSet::principal(Principal::new(USERS, 1)),
+        groups: PrincipalSet::listed(GROUPS, [1, 2]),
+        grantable: PrincipalSet::all_but(GROUPS, [20]).union(&PrincipalSet::all_of(DomainId(7))),
         binding: groups([10, 20]),
         privileges: Privileges::READ_ANY | Privileges::MANAGE_VIEWS,
         no_elevation: true,
@@ -90,8 +90,8 @@ fn minimal_credential() -> Credential {
     Credential {
         user: None,
         term: Term {
-            owners: Pattern::principal(owner),
-            groups: Pattern::principal(group),
+            owners: PrincipalSet::principal(owner),
+            groups: PrincipalSet::principal(group),
             ..Term::default()
         },
         slots: alloc::vec![Subject::new(owner, group)],
@@ -116,7 +116,10 @@ fn credentials_round_trip() {
     let mut with_user = credential;
     let user = Principal::new(USERS, 1);
     with_user.user = Some(user);
-    with_user.term.grantable = with_user.term.grantable.union(&Pattern::principal(user));
+    with_user.term.grantable = with_user
+        .term
+        .grantable
+        .union(&PrincipalSet::principal(user));
     with_user.native.clear();
     let bytes = with_user.to_bytes().unwrap();
     assert_eq!(bytes.len(), with_user.encoded_len());
@@ -134,9 +137,9 @@ fn credentials_round_trip() {
 fn linux_credential(n: u32) -> Credential {
     let supplementary = 1000..1000 + n;
     let term = Term {
-        owners: Pattern::listed(USERS, 0..4),
-        groups: Pattern::listed(GROUPS, 0..4),
-        grantable: Pattern::listed(GROUPS, (0..4).chain(supplementary.clone())),
+        owners: PrincipalSet::listed(USERS, 0..4),
+        groups: PrincipalSet::listed(GROUPS, 0..4),
+        grantable: PrincipalSet::listed(GROUPS, (0..4).chain(supplementary.clone())),
         binding: groups(supplementary.clone()),
         privileges: Privileges::empty(),
         no_elevation: false,
@@ -186,7 +189,7 @@ fn decoding_refuses_non_canonical_tables() {
     // Two used lists, then the same lists repeated or out of order.
     let mut credential = minimal_credential();
     let group = Principal::new(GROUPS, 2);
-    credential.term.groups = Pattern::principal(group);
+    credential.term.groups = PrincipalSet::principal(group);
     credential.slots[0].group = group;
     let bytes = credential.to_bytes().unwrap();
     assert_eq!(bytes[..20], le(&[2, 1, 1, 1, 2]));
@@ -200,12 +203,12 @@ fn decoding_refuses_non_canonical_tables() {
             "{table:?}"
         );
     }
-    // A used list whose ids are not strictly ascending, in a pattern and in a set.
-    let mut in_pattern = minimal_credential();
-    in_pattern.term.grantable = Pattern::listed(GROUPS, [2, 3]);
+    // A used id list whose ids are not strictly ascending, in a set and in a list.
     let mut in_set = minimal_credential();
-    in_set.slots[0].deny_only = groups([2, 3]);
-    for credential in [in_pattern, in_set] {
+    in_set.term.grantable = PrincipalSet::listed(GROUPS, [2, 3]);
+    let mut in_list = minimal_credential();
+    in_list.slots[0].deny_only = groups([2, 3]);
+    for credential in [in_set, in_list] {
         let bytes = credential.to_bytes().unwrap();
         assert_eq!(bytes[12..24], le(&[2, 2, 3]));
         for ids in [[3, 2], [2, 2]] {
@@ -247,7 +250,7 @@ fn decoding_refuses_non_canonical_and_invalid_values() {
     empty_listed[GROUPS_LIST + 4..GROUPS_LIST + 8].copy_from_slice(&le(&[1]));
     empty_listed[OWNERS_LIST + 4..OWNERS_LIST + 8].copy_from_slice(&le(&[0]));
     assert_eq!(decode(&empty_listed), Err(SecurityCodecError::NonCanonical));
-    // Domains repeated within a pattern.
+    // Domains repeated within a set.
     let mut repeated = minimal_bytes();
     let owners = [
         le(&[2, 0]),

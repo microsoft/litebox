@@ -121,8 +121,8 @@ mod tests {
 
     use litebox_broker_protocol::process::AllocateChildRequest;
     use litebox_broker_protocol::security::{
-        CommitScope, Credential, CredentialRef, CredentialVersion, DomainId, Launch, Pattern,
-        Principal, SecurityError, Subject,
+        CommitScope, Credential, CredentialRef, CredentialVersion, DomainId, Launch, Principal,
+        PrincipalSet, SecurityError, Subject,
     };
     use litebox_broker_protocol::{ProcessId, ThreadId};
 
@@ -353,7 +353,7 @@ mod tests {
         let holder = thread(root.initial_thread_id());
         let held = root.read_credential(holder).unwrap();
         let mut broader = Credential::clone(&held.credential);
-        broader.term.owners = Pattern::all_of(DomainId(1));
+        broader.term.owners = PrincipalSet::all_of(DomainId(1));
 
         assert_eq!(
             root.commit_credential(holder, held.version, CommitScope::Holder, broader),

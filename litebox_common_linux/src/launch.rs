@@ -10,7 +10,8 @@
 use alloc::vec::Vec;
 
 use litebox_broker_protocol::security::{
-    DomainId, Launch, Pattern, Principal, PrincipalSet, Privileges, SecurityError, Subject, Term,
+    DomainId, Launch, Principal, PrincipalList, PrincipalSet, Privileges, SecurityError, Subject,
+    Term,
 };
 
 /// The POSIX guest whose encoding a launch follows.
@@ -195,7 +196,7 @@ pub fn posix_launch(
     if let Some(&id) = [uid, gid].iter().chain(groups).find(|&&id| id == u32::MAX) {
         return Err(PosixLaunchError::ReservedId(id));
     }
-    let groups: PrincipalSet = groups
+    let groups: PrincipalList = groups
         .iter()
         .map(|&gid| domains.group_principal(gid))
         .collect();
@@ -210,18 +211,21 @@ pub fn posix_launch(
     };
     let term = if root {
         Term {
-            owners: Pattern::all_of(domains.user),
-            groups: Pattern::all_of(domains.group),
-            grantable: Pattern::all_of(domains.group),
-            binding: PrincipalSet::new(),
+            owners: PrincipalSet::all_of(domains.user),
+            groups: PrincipalSet::all_of(domains.group),
+            grantable: PrincipalSet::all_of(domains.group),
+            binding: PrincipalList::new(),
             privileges,
             no_elevation: false,
         }
     } else {
         Term {
-            owners: Pattern::principal(domains.user_principal(uid)),
-            groups: Pattern::principal(domains.group_principal(gid)),
-            grantable: Pattern::listed(domains.group, groups.ids(domains.group).iter().copied()),
+            owners: PrincipalSet::principal(domains.user_principal(uid)),
+            groups: PrincipalSet::principal(domains.group_principal(gid)),
+            grantable: PrincipalSet::listed(
+                domains.group,
+                groups.ids(domains.group).iter().copied(),
+            ),
             binding: groups.clone(),
             privileges,
             no_elevation: false,
@@ -233,7 +237,7 @@ pub fn posix_launch(
             owner: domains.user_principal(uid),
             group: domains.group_principal(gid),
             identities: groups,
-            deny_only: PrincipalSet::new(),
+            deny_only: PrincipalList::new(),
             privileges,
         },
         user: None,
@@ -262,7 +266,7 @@ mod tests {
     use alloc::vec::Vec;
 
     use litebox_broker_protocol::security::{
-        DomainId, MAX_BINDING, Pattern, PrincipalSet, Privileges,
+        DomainId, MAX_BINDING, PrincipalList, PrincipalSet, Privileges,
     };
 
     use super::{
@@ -272,7 +276,7 @@ mod tests {
 
     const DOMAINS: PosixDomains = PosixDomains::DEFAULT;
 
-    fn group_set(ids: &[u32]) -> PrincipalSet {
+    fn group_list(ids: &[u32]) -> PrincipalList {
         ids.iter().map(|&id| DOMAINS.group_principal(id)).collect()
     }
 
@@ -280,7 +284,7 @@ mod tests {
     fn non_root_term_offers_only_its_ids() {
         // Group 0 makes no root.
         let launch = posix_launch(GuestFlavor::Linux, DOMAINS, 1000, 0, &[20, 10, 20]).unwrap();
-        let groups = group_set(&[10, 20]);
+        let groups = group_list(&[10, 20]);
         assert_eq!(launch.subject.owner, DOMAINS.user_principal(1000));
         assert_eq!(launch.subject.group, DOMAINS.group_principal(0));
         assert_eq!(launch.subject.identities, groups);
@@ -288,15 +292,15 @@ mod tests {
         assert_eq!(launch.subject.privileges, Privileges::empty());
         assert_eq!(
             launch.term.owners,
-            Pattern::principal(DOMAINS.user_principal(1000))
+            PrincipalSet::principal(DOMAINS.user_principal(1000))
         );
         assert_eq!(
             launch.term.groups,
-            Pattern::principal(DOMAINS.group_principal(0))
+            PrincipalSet::principal(DOMAINS.group_principal(0))
         );
         assert_eq!(
             launch.term.grantable,
-            Pattern::listed(DOMAINS.group(), [10, 20])
+            PrincipalSet::listed(DOMAINS.group(), [10, 20])
         );
         assert_eq!(launch.term.binding, groups);
         assert_eq!(launch.term.privileges, Privileges::empty());
@@ -311,11 +315,11 @@ mod tests {
         let linux_root = GuestFlavor::Linux.root_privileges();
         assert_eq!(launch.subject.owner, DOMAINS.user_principal(0));
         assert_eq!(launch.subject.group, DOMAINS.group_principal(5));
-        assert_eq!(launch.subject.identities, group_set(&[4]));
+        assert_eq!(launch.subject.identities, group_list(&[4]));
         assert_eq!(launch.subject.privileges, linux_root);
-        assert_eq!(launch.term.owners, Pattern::all_of(DOMAINS.user()));
-        assert_eq!(launch.term.groups, Pattern::all_of(DOMAINS.group()));
-        assert_eq!(launch.term.grantable, Pattern::all_of(DOMAINS.group()));
+        assert_eq!(launch.term.owners, PrincipalSet::all_of(DOMAINS.user()));
+        assert_eq!(launch.term.groups, PrincipalSet::all_of(DOMAINS.group()));
+        assert_eq!(launch.term.grantable, PrincipalSet::all_of(DOMAINS.group()));
         assert!(launch.term.binding.is_empty());
         assert_eq!(launch.term.privileges, linux_root);
         assert!(!launch.term.no_elevation);
@@ -381,9 +385,9 @@ mod tests {
         let root = posix_launch(GuestFlavor::Linux, domains, 0, 0, &[])
             .unwrap()
             .term;
-        assert_eq!(root.owners, Pattern::all_of(DomainId(7)));
-        assert_eq!(root.groups, Pattern::all_of(DomainId(3)));
-        assert_eq!(root.grantable, Pattern::all_of(DomainId(3)));
+        assert_eq!(root.owners, PrincipalSet::all_of(DomainId(7)));
+        assert_eq!(root.groups, PrincipalSet::all_of(DomainId(3)));
+        assert_eq!(root.grantable, PrincipalSet::all_of(DomainId(3)));
     }
 
     #[test]

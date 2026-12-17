@@ -1,17 +1,17 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! Principal sets and patterns, and their algebra.
+//! Principal sets and lists, and their algebra.
 //!
-//! Both keep domains ascending, so every binary operation is one merge over the two domain lists
-//! and, within a shared domain, one merge over their ids.
+//! Both keep domains ascending, so every binary operation is one merge over the two sequences of
+//! domains and, within a shared domain, one merge over their ids.
 
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::iter::Peekable;
 
 use super::ids;
-use super::{DomainId, DomainPattern, Pattern, Principal, PrincipalSet};
+use super::{DomainId, IdSet, Principal, PrincipalList, PrincipalSet};
 
 /// One domain's ids as seen by the merges: absent domains are `Listed` with no ids.
 #[derive(Clone, Copy)]
@@ -34,42 +34,42 @@ impl View<'_> {
         }
     }
 
-    fn union(self, other: View<'_>) -> DomainPattern {
+    fn union(self, other: View<'_>) -> IdSet {
         match (self, other) {
-            (View::Listed(a), View::Listed(b)) => DomainPattern::Listed(ids::union(a, b)),
+            (View::Listed(a), View::Listed(b)) => IdSet::Listed(ids::union(a, b)),
             (View::Listed(listed), View::AllBut(excluded))
             | (View::AllBut(excluded), View::Listed(listed)) => {
-                DomainPattern::AllBut(ids::difference(excluded, listed))
+                IdSet::AllBut(ids::difference(excluded, listed))
             }
-            (View::AllBut(a), View::AllBut(b)) => DomainPattern::AllBut(ids::intersection(a, b)),
+            (View::AllBut(a), View::AllBut(b)) => IdSet::AllBut(ids::intersection(a, b)),
         }
     }
 
-    fn intersection(self, other: View<'_>) -> DomainPattern {
+    fn intersection(self, other: View<'_>) -> IdSet {
         match (self, other) {
-            (View::Listed(a), View::Listed(b)) => DomainPattern::Listed(ids::intersection(a, b)),
+            (View::Listed(a), View::Listed(b)) => IdSet::Listed(ids::intersection(a, b)),
             (View::Listed(listed), View::AllBut(excluded))
             | (View::AllBut(excluded), View::Listed(listed)) => {
-                DomainPattern::Listed(ids::difference(listed, excluded))
+                IdSet::Listed(ids::difference(listed, excluded))
             }
-            (View::AllBut(a), View::AllBut(b)) => DomainPattern::AllBut(ids::union(a, b)),
+            (View::AllBut(a), View::AllBut(b)) => IdSet::AllBut(ids::union(a, b)),
         }
     }
 
-    fn difference(self, other: View<'_>) -> DomainPattern {
+    fn difference(self, other: View<'_>) -> IdSet {
         match (self, other) {
-            (View::Listed(a), View::Listed(b)) => DomainPattern::Listed(ids::difference(a, b)),
+            (View::Listed(a), View::Listed(b)) => IdSet::Listed(ids::difference(a, b)),
             (View::Listed(listed), View::AllBut(excluded)) => {
-                DomainPattern::Listed(ids::intersection(listed, excluded))
+                IdSet::Listed(ids::intersection(listed, excluded))
             }
             (View::AllBut(excluded), View::Listed(listed)) => {
-                DomainPattern::AllBut(ids::union(excluded, listed))
+                IdSet::AllBut(ids::union(excluded, listed))
             }
-            (View::AllBut(a), View::AllBut(b)) => DomainPattern::Listed(ids::difference(b, a)),
+            (View::AllBut(a), View::AllBut(b)) => IdSet::Listed(ids::difference(b, a)),
         }
     }
 
-    // A listed domain is never a superset of a cofinite one: no list holds 2^32 ids.
+    // A listed domain is never a superset of a cofinite one: no id list holds 2^32 ids.
     fn is_subset(self, other: View<'_>) -> bool {
         match (self, other) {
             (View::Listed(a), View::Listed(b)) => ids::is_subset(a, b),
@@ -80,7 +80,7 @@ impl View<'_> {
     }
 }
 
-impl DomainPattern {
+impl IdSet {
     fn view(&self) -> View<'_> {
         match self {
             Self::Listed(listed) => View::Listed(listed),
@@ -103,7 +103,7 @@ impl DomainPattern {
     }
 }
 
-/// Merges two ascending domain lists, yielding each domain either names with both parts
+/// Merges two ascending domain sequences, yielding each domain either names with both parts
 /// (the part type's default where one does not name it).
 struct Merge<A: Iterator, B: Iterator> {
     a: Peekable<A>,
@@ -157,31 +157,31 @@ where
     }
 }
 
-/// Collects domain parts into a canonical pattern, dropping empty `Listed` parts.
-fn collect_pattern(parts: impl Iterator<Item = (DomainId, DomainPattern)>) -> Pattern {
-    Pattern {
+/// Collects domain parts into a canonical set, dropping empty `Listed` parts.
+fn collect_set(parts: impl Iterator<Item = (DomainId, IdSet)>) -> PrincipalSet {
+    PrincipalSet {
         domains: parts
-            .filter(|(_, part)| !matches!(part, DomainPattern::Listed(listed) if listed.is_empty()))
+            .filter(|(_, part)| !matches!(part, IdSet::Listed(listed) if listed.is_empty()))
             .collect(),
     }
 }
 
-/// Collects domain ids into a canonical set, dropping empty domains.
-fn collect_set(parts: impl Iterator<Item = (DomainId, Vec<u32>)>) -> PrincipalSet {
-    PrincipalSet {
+/// Collects domain ids into a canonical list, dropping empty domains.
+fn collect_list(parts: impl Iterator<Item = (DomainId, Vec<u32>)>) -> PrincipalList {
+    PrincipalList {
         domains: parts.filter(|(_, listed)| !listed.is_empty()).collect(),
     }
 }
 
-impl PrincipalSet {
-    /// The empty set.
+impl PrincipalList {
+    /// The empty list.
     pub const fn new() -> Self {
         Self {
             domains: Vec::new(),
         }
     }
 
-    /// Builds a set from canonical domain parts.
+    /// Builds a list from canonical domain parts.
     ///
     /// Returns `None` unless domains strictly ascend and each has a non-empty, strictly ascending
     /// id list.
@@ -223,12 +223,12 @@ impl PrincipalSet {
         }
     }
 
-    /// Whether the set holds `principal`.
+    /// Whether the list holds `principal`.
     pub fn contains(&self, principal: Principal) -> bool {
         ids::contains(self.ids(principal.domain), principal.id)
     }
 
-    /// The ids the set holds in `domain`, ascending.
+    /// The ids the list holds in `domain`, ascending.
     pub fn ids(&self, domain: DomainId) -> &[u32] {
         match self
             .domains
@@ -239,27 +239,27 @@ impl PrincipalSet {
         }
     }
 
-    /// The domains the set names, ascending, each with its non-empty ascending ids.
+    /// The domains the list names, ascending, each with its non-empty ascending ids.
     pub fn domains(&self) -> impl Iterator<Item = (DomainId, &[u32])> {
         self.views()
     }
 
-    /// Whether the set holds some principal of `domain`.
+    /// Whether the list holds some principal of `domain`.
     pub fn names_domain(&self, domain: DomainId) -> bool {
         !self.ids(domain).is_empty()
     }
 
-    /// The number of principals in the set.
+    /// The number of principals in the list.
     pub fn len(&self) -> usize {
         self.domains.iter().map(|(_, listed)| listed.len()).sum()
     }
 
-    /// Whether the set is empty.
+    /// Whether the list is empty.
     pub fn is_empty(&self) -> bool {
         self.domains.is_empty()
     }
 
-    /// The principals in the set, ascending.
+    /// The principals in the list, ascending.
     pub fn iter(&self) -> impl Iterator<Item = Principal> {
         self.domains
             .iter()
@@ -279,13 +279,13 @@ impl PrincipalSet {
     /// `self ∪ other`.
     #[must_use]
     pub fn union(&self, other: &Self) -> Self {
-        collect_set(merge(self.views(), other.views()).map(|(d, a, b)| (d, ids::union(a, b))))
+        collect_list(merge(self.views(), other.views()).map(|(d, a, b)| (d, ids::union(a, b))))
     }
 
     /// `self ∩ other`.
     #[must_use]
     pub fn intersection(&self, other: &Self) -> Self {
-        collect_set(
+        collect_list(
             merge(self.views(), other.views()).map(|(d, a, b)| (d, ids::intersection(a, b))),
         )
     }
@@ -293,14 +293,14 @@ impl PrincipalSet {
     /// `self \ other`.
     #[must_use]
     pub fn difference(&self, other: &Self) -> Self {
-        collect_set(merge(self.views(), other.views()).map(|(d, a, b)| (d, ids::difference(a, b))))
+        collect_list(merge(self.views(), other.views()).map(|(d, a, b)| (d, ids::difference(a, b))))
     }
 
-    /// The principals of `self` outside `pattern`.
+    /// The principals of `self` outside `set`.
     #[must_use]
-    pub fn difference_pattern(&self, pattern: &Pattern) -> Self {
-        collect_set(
-            merge(self.views(), pattern.views()).map(|(domain, listed, part)| {
+    pub fn difference_set(&self, set: &PrincipalSet) -> Self {
+        collect_list(
+            merge(self.views(), set.views()).map(|(domain, listed, part)| {
                 let kept = match part {
                     View::Listed(other) => ids::difference(listed, other),
                     View::AllBut(excluded) => ids::intersection(listed, excluded),
@@ -311,7 +311,7 @@ impl PrincipalSet {
     }
 }
 
-impl FromIterator<Principal> for PrincipalSet {
+impl FromIterator<Principal> for PrincipalList {
     fn from_iter<I: IntoIterator<Item = Principal>>(iter: I) -> Self {
         let mut principals: Vec<Principal> = iter.into_iter().collect();
         principals.sort_unstable();
@@ -327,43 +327,43 @@ impl FromIterator<Principal> for PrincipalSet {
     }
 }
 
-impl Pattern {
-    /// The empty pattern.
+impl PrincipalSet {
+    /// The empty set.
     pub const fn new() -> Self {
         Self {
             domains: Vec::new(),
         }
     }
 
-    /// Builds a pattern from canonical domain parts.
+    /// Builds a set from canonical domain parts.
     ///
     /// Returns `None` unless domains strictly ascend and each part is canonical.
-    pub(crate) fn from_canonical(domains: Vec<(DomainId, DomainPattern)>) -> Option<Self> {
+    pub(crate) fn from_canonical(domains: Vec<(DomainId, IdSet)>) -> Option<Self> {
         let canonical = domains.windows(2).all(|pair| pair[0].0 < pair[1].0)
             && domains.iter().all(|(_, part)| part.is_canonical());
         canonical.then_some(Self { domains })
     }
 
-    /// The pattern holding exactly the ids `listed` of `domain`.
+    /// The set holding exactly the ids `listed` of `domain`.
     pub fn listed(domain: DomainId, listed: impl IntoIterator<Item = u32>) -> Self {
         let listed = ids::canonicalize(listed.into_iter().collect());
-        collect_pattern(core::iter::once((domain, DomainPattern::Listed(listed))))
+        collect_set(core::iter::once((domain, IdSet::Listed(listed))))
     }
 
-    /// The pattern holding every id of `domain` except `excluded`.
+    /// The set holding every id of `domain` except `excluded`.
     pub fn all_but(domain: DomainId, excluded: impl IntoIterator<Item = u32>) -> Self {
         let excluded = ids::canonicalize(excluded.into_iter().collect());
         Self {
-            domains: alloc::vec![(domain, DomainPattern::AllBut(excluded))],
+            domains: alloc::vec![(domain, IdSet::AllBut(excluded))],
         }
     }
 
-    /// The pattern holding every id of `domain`.
+    /// The set holding every id of `domain`.
     pub fn all_of(domain: DomainId) -> Self {
         Self::all_but(domain, [])
     }
 
-    /// The pattern holding only `principal`.
+    /// The set holding only `principal`.
     pub fn principal(principal: Principal) -> Self {
         Self::listed(principal.domain, [principal.id])
     }
@@ -374,64 +374,64 @@ impl Pattern {
             .map(|(domain, part)| (*domain, part.view()))
     }
 
-    /// The domains the pattern names, ascending, each with its canonical part.
-    pub fn domains(&self) -> impl Iterator<Item = (DomainId, &DomainPattern)> {
+    /// The domains the set names, ascending, each with its canonical part.
+    pub fn domains(&self) -> impl Iterator<Item = (DomainId, &IdSet)> {
         self.domains.iter().map(|(domain, part)| (*domain, part))
     }
 
-    /// The part of `domain`, if the pattern names it.
-    pub fn domain(&self, domain: DomainId) -> Option<&DomainPattern> {
+    /// The part of `domain`, if the set names it.
+    pub fn domain(&self, domain: DomainId) -> Option<&IdSet> {
         self.domains
             .binary_search_by_key(&domain, |(domain, _)| *domain)
             .ok()
             .map(|index| &self.domains[index].1)
     }
 
-    /// Whether the pattern has a part for `domain`.
+    /// Whether the set has a part for `domain`.
     pub fn names_domain(&self, domain: DomainId) -> bool {
         self.domain(domain).is_some()
     }
 
-    /// Whether the pattern holds no principal.
+    /// Whether the set holds no principal.
     pub fn is_empty(&self) -> bool {
         self.domains.is_empty()
     }
 
-    /// Whether the pattern holds `principal`.
+    /// Whether the set holds `principal`.
     pub fn contains(&self, principal: Principal) -> bool {
         self.domain(principal.domain)
             .is_some_and(|part| part.contains(principal.id))
     }
 
-    /// Whether the pattern holds every principal of `set`.
-    pub fn contains_set(&self, set: &PrincipalSet) -> bool {
-        merge(set.views(), self.views()).all(|(_, a, b)| View::Listed(a).is_subset(b))
+    /// Whether the set holds every principal of `list`.
+    pub fn contains_list(&self, list: &PrincipalList) -> bool {
+        merge(list.views(), self.views()).all(|(_, a, b)| View::Listed(a).is_subset(b))
     }
 
-    /// The number of principals the pattern holds, or `None` if any domain part is
-    /// [`DomainPattern::AllBut`].
+    /// The number of principals the set holds, or `None` if any domain part is
+    /// [`IdSet::AllBut`].
     pub fn finite_len(&self) -> Option<usize> {
         self.domains
             .iter()
             .map(|(_, part)| match part {
-                DomainPattern::Listed(listed) => Some(listed.len()),
-                DomainPattern::AllBut(_) => None,
+                IdSet::Listed(listed) => Some(listed.len()),
+                IdSet::AllBut(_) => None,
             })
             .sum()
     }
 
-    /// The principals the pattern holds, or `None` if any domain part is
-    /// [`DomainPattern::AllBut`].
-    pub fn to_set(&self) -> Option<PrincipalSet> {
+    /// The principals the set holds, or `None` if any domain part is
+    /// [`IdSet::AllBut`].
+    pub fn to_list(&self) -> Option<PrincipalList> {
         let domains = self
             .domains
             .iter()
             .map(|(domain, part)| match part {
-                DomainPattern::Listed(listed) => Some((*domain, listed.clone())),
-                DomainPattern::AllBut(_) => None,
+                IdSet::Listed(listed) => Some((*domain, listed.clone())),
+                IdSet::AllBut(_) => None,
             })
             .collect::<Option<Vec<_>>>()?;
-        Some(PrincipalSet { domains })
+        Some(PrincipalList { domains })
     }
 
     /// Whether every principal of `self` is in `other`.
@@ -442,49 +442,49 @@ impl Pattern {
     /// `self ∪ other`.
     #[must_use]
     pub fn union(&self, other: &Self) -> Self {
-        collect_pattern(merge(self.views(), other.views()).map(|(d, a, b)| (d, a.union(b))))
+        collect_set(merge(self.views(), other.views()).map(|(d, a, b)| (d, a.union(b))))
     }
 
     /// `self ∩ other`.
     #[must_use]
     pub fn intersection(&self, other: &Self) -> Self {
-        collect_pattern(merge(self.views(), other.views()).map(|(d, a, b)| (d, a.intersection(b))))
+        collect_set(merge(self.views(), other.views()).map(|(d, a, b)| (d, a.intersection(b))))
     }
 
     /// `self \ other`.
     #[must_use]
     pub fn difference(&self, other: &Self) -> Self {
-        collect_pattern(merge(self.views(), other.views()).map(|(d, a, b)| (d, a.difference(b))))
+        collect_set(merge(self.views(), other.views()).map(|(d, a, b)| (d, a.difference(b))))
     }
 
-    /// The principals of `self` outside `set`.
+    /// The principals of `self` outside `list`.
     #[must_use]
-    pub fn difference_set(&self, set: &PrincipalSet) -> Self {
-        collect_pattern(
-            merge(self.views(), set.views()).map(|(d, a, b)| (d, a.difference(View::Listed(b)))),
+    pub fn difference_list(&self, list: &PrincipalList) -> Self {
+        collect_set(
+            merge(self.views(), list.views()).map(|(d, a, b)| (d, a.difference(View::Listed(b)))),
         )
     }
 }
 
-impl From<&PrincipalSet> for Pattern {
-    fn from(set: &PrincipalSet) -> Self {
+impl From<&PrincipalList> for PrincipalSet {
+    fn from(list: &PrincipalList) -> Self {
         Self {
-            domains: set
+            domains: list
                 .domains
                 .iter()
-                .map(|(domain, listed)| (*domain, DomainPattern::Listed(listed.clone())))
+                .map(|(domain, listed)| (*domain, IdSet::Listed(listed.clone())))
                 .collect(),
         }
     }
 }
 
-impl From<PrincipalSet> for Pattern {
-    fn from(set: PrincipalSet) -> Self {
+impl From<PrincipalList> for PrincipalSet {
+    fn from(list: PrincipalList) -> Self {
         Self {
-            domains: set
+            domains: list
                 .domains
                 .into_iter()
-                .map(|(domain, listed)| (domain, DomainPattern::Listed(listed)))
+                .map(|(domain, listed)| (domain, IdSet::Listed(listed)))
                 .collect(),
         }
     }
