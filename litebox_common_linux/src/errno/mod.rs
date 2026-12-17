@@ -387,6 +387,7 @@ impl From<litebox::fs::errors::CreateNodeError> for Errno {
             litebox::fs::errors::CreateNodeError::ReadOnlyFileSystem => Errno::EROFS,
             litebox::fs::errors::CreateNodeError::NotSupported => Errno::EPERM,
             litebox::fs::errors::CreateNodeError::NoWritePerms => Errno::EACCES,
+            litebox::fs::errors::CreateNodeError::NoSpace => Errno::ENOSPC,
             litebox::fs::errors::CreateNodeError::Io => Errno::EIO,
             _ => unimplemented!(),
         }
@@ -759,6 +760,20 @@ impl From<litebox::platform::ArchSpecificError> for Errno {
 mod tests {
     use super::Errno;
     use litebox::process::ProcessError;
+
+    #[test]
+    fn node_creation_preserves_broker_errors() {
+        use litebox::fs::errors::CreateNodeError;
+        use litebox_broker_protocol::fs::FileError;
+
+        for (error, expected) in [
+            (FileError::NoWritePermissions, Errno::EACCES),
+            (FileError::AccessNotAllowed, Errno::EACCES),
+            (FileError::NoSpace, Errno::ENOSPC),
+        ] {
+            assert_eq!(Errno::from(CreateNodeError::from(error)), expected);
+        }
+    }
 
     #[test]
     fn process_errors_map_to_linux_errno() {

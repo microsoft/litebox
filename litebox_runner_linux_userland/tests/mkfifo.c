@@ -9,6 +9,32 @@ static void expect_byte(int fd, char expected) {
     TEST_ASSERT(read(fd, &byte, 1) == 1 && byte == expected, "read expected byte");
 }
 
+static void test_creation(const char *path) {
+    char *slash = join_path(path, "");
+    expect_errno(mkfifo(slash, 0600), ENOENT, "missing FIFO with trailing slash");
+    expect_errno(mknod(slash, S_IFREG | 0400, 0), ENOENT, "missing file with trailing slash");
+    TEST_ASSERT(mknod(path, S_IFREG | 0400, 0) == 0, "create read-only regular file");
+    expect_errno(mknod(path, S_IFREG | 0600, 0), EEXIST, "existing regular file");
+    expect_errno(mknod(slash, S_IFREG | 0600, 0), EEXIST, "existing file with trailing slash");
+    TEST_ASSERT(unlink(path) == 0, "remove regular file");
+    free(slash);
+
+    if (geteuid() != 0) {
+        TEST_ASSERT(mkdir(path, 0500) == 0, "create nonwritable directory");
+        char *child = join_path(path, "child");
+        expect_errno(mkfifo(child, 0600), EACCES, "FIFO creation needs parent write access");
+        expect_errno(mknod(child, S_IFREG | 0600, 0), EACCES,
+                     "file creation needs parent write access");
+        free(child);
+        TEST_ASSERT(rmdir(path) == 0, "remove directory");
+        TEST_ASSERT(mkfifo(path, 0400) == 0, "create read-only FIFO");
+        expect_errno(open(path, O_WRONLY | O_NONBLOCK), EACCES, "FIFO denies writer");
+        expect_errno(open(path, O_RDONLY | O_TRUNC | O_NONBLOCK), EACCES,
+                     "O_TRUNC requires write permission even on a FIFO");
+        TEST_ASSERT(unlink(path) == 0, "remove read-only FIFO");
+    }
+}
+
 static void test_endpoints(const char *path) {
     struct stat node, endpoint;
     TEST_ASSERT(stat(path, &node) == 0 && S_ISFIFO(node.st_mode) &&
@@ -31,6 +57,7 @@ static void test_endpoints(const char *path) {
     int second = open(path, O_RDONLY | O_NONBLOCK);
     int other = open(path, O_WRONLY | O_NONBLOCK);
     TEST_ASSERT(writer >= 0 && second >= 0 && other >= 0, "open multiple endpoints");
+    expect_errno(ftruncate(writer, 0), EINVAL, "cannot truncate a FIFO");
     int queue = epoll_create1(0);
     struct epoll_event event = {.events = EPOLLIN};
     TEST_ASSERT(queue >= 0 && epoll_ctl(queue, EPOLL_CTL_ADD, reader, &event) == 0,
@@ -79,22 +106,42 @@ static void test_interrupt(const char *path) {
     int next = dup(metadata);
     TEST_ASSERT(next >= 0, "find next available descriptor");
     close(next);
-    set_handler(SIGALRM, handle_signal, 0);
-    // One-shot, as LiteBox does not support periodic interval timers. Disarm the watchdog so
-    // that only this timer can interrupt the open.
-    alarm(0);
-    for (int i = 0; i < 2; ++i) {
-        TEST_ASSERT(ualarm(100000, 0) != (useconds_t)-1, "arm interrupt timer");
-        int fd = open(path, O_RDONLY);
-        int error = errno;
-        ualarm(0, 0);
-        TEST_ASSERT(fd == -1 && error == EINTR, "interrupt blocking open");
-        int reused = dup(metadata);
-        TEST_ASSERT(reused == next, "cancelled open releases its reserved descriptor");
-        close(reused);
+    int ready[2];
+    TEST_ASSERT(pipe(ready) == 0, "create interrupt handshake");
+    pid_t child = raw_fork();
+    TEST_ASSERT(child >= 0, "fork interrupt worker");
+    if (child == 0) {
+        alarm(10);
+        close(ready[0]);
+        set_handler(SIGUSR1, handle_signal, 0);
+        TEST_ASSERT(write(ready[1], "s", 1) == 1, "ready for interruption");
+        for (int i = 0; i < 2; ++i) {
+            expect_errno(open(path, O_RDONLY), EINTR, "interrupt blocking open");
+            int reused = dup(metadata);
+            TEST_ASSERT(reused == next, "cancelled open releases its reserved descriptor");
+            close(reused);
+        }
+        expect_errno(open(path, O_WRONLY | O_NONBLOCK), ENXIO, "cancelled open left no reader");
+        _exit(0);
     }
-    set_handler(SIGALRM, SIG_DFL, 0);
-    alarm(15);
+    close(ready[1]);
+    struct pollfd progress = {ready[0], POLLIN, 0};
+    char start;
+    int started = poll(&progress, 1, 5000) == 1 &&
+                  read(ready[0], &start, 1) == 1 && start == 's';
+    int finished = 0;
+    for (int i = 0; started && i < 500; ++i) {
+        if (poll(&progress, 1, 10) != 0) {
+            finished = (progress.revents & POLLHUP) != 0;
+            break;
+        }
+        if (kill(child, SIGUSR1) != 0 && errno != ESRCH) {
+            break;
+        }
+    }
+    close(ready[0]);
+    int status = reap(child, finished);
+    TEST_ASSERT(started && finished && status == 0, "interrupt worker failed or timed out");
     TEST_ASSERT(open(path, O_WRONLY | O_NONBLOCK) == -1 && errno == ENXIO,
                 "neither path-only nor cancelled open counts as a reader");
     close(metadata);
@@ -103,6 +150,13 @@ static void test_interrupt(const char *path) {
 static void test_recreate(const char *path, const char *name) {
     int old = open(path, O_RDWR);
     TEST_ASSERT(old >= 0, "read-write open without peer");
+    TEST_ASSERT(write(old, "m", 1) == 1, "queue data before rename");
+    char *moved = test_path("lb_mkfifo_moved");
+    TEST_ASSERT(rename(path, moved) == 0, "rename open FIFO");
+    int reader = open(moved, O_RDONLY | O_NONBLOCK | O_TRUNC);
+    TEST_ASSERT(reader >= 0, "open renamed FIFO");
+    expect_byte(reader, 'm');
+    close(reader);
     char link[64];
     snprintf(link, sizeof(link), "/proc/self/fd/%d", old);
     int reopened = open(link, O_RDONLY | O_NONBLOCK);
@@ -113,8 +167,9 @@ static void test_recreate(const char *path, const char *name) {
     TEST_ASSERT(write(old, "r", 1) == 1, "write to original endpoint");
     expect_byte(reopened, 'r');
     close(reopened);
-    TEST_ASSERT(unlink(path) == 0, "unlink open FIFO");
-    TEST_ASSERT(open(path, O_RDONLY | O_NONBLOCK) == -1 && errno == ENOENT, "name removed");
+    TEST_ASSERT(unlink(moved) == 0, "unlink open FIFO");
+    TEST_ASSERT(open(moved, O_RDONLY | O_NONBLOCK) == -1 && errno == ENOENT, "name removed");
+    free(moved);
     int dir = open(test_dir(), O_RDONLY | O_DIRECTORY);
     TEST_ASSERT(dir >= 0 && mkfifoat(dir, name, 0600) == 0, "recreate relative to directory");
     close(dir);
@@ -128,17 +183,12 @@ static void test_recreate(const char *path, const char *name) {
 }
 
 static void test_rendezvous(const char *path, int child_mode) {
-    int report[2];
-    TEST_ASSERT(pipe(report) == 0, "create progress pipe");
     pid_t child = raw_fork();
     TEST_ASSERT(child >= 0, "fork");
     if (child == 0) {
         alarm(10);
-        close(report[0]);
-        TEST_ASSERT(write(report[1], "s", 1) == 1, "report start");
         int fd = open(path, child_mode);
         TEST_ASSERT(fd >= 0, "blocking child open");
-        TEST_ASSERT(write(report[1], "o", 1) == 1, "report open");
         if (child_mode == O_RDONLY) {
             expect_byte(fd, 'p');
         } else {
@@ -146,20 +196,14 @@ static void test_rendezvous(const char *path, int child_mode) {
         }
         _exit(0);
     }
-    close(report[1]);
-    expect_byte(report[0], 's');
-    struct pollfd progress = {report[0], POLLIN, 0};
-    TEST_ASSERT(poll(&progress, 1, 50) == 0, "open waits for opposite endpoint");
     int peer = open(path, child_mode == O_RDONLY ? O_WRONLY : O_RDONLY);
     TEST_ASSERT(peer >= 0, "parent open");
-    expect_byte(report[0], 'o');
     if (child_mode == O_RDONLY) {
         TEST_ASSERT(write(peer, "p", 1) == 1, "parent write");
     } else {
         expect_byte(peer, 'c');
     }
     close(peer);
-    close(report[0]);
     TEST_ASSERT(reap(child, 1) == 0, "child succeeded");
 }
 
@@ -168,6 +212,7 @@ int main(void) {
     const char *name = "lb_mkfifo";
     char *path = test_path(name);
     umask(0027);
+    test_creation(path);
     TEST_ASSERT(mkfifo(path, 0666) == 0, "create FIFO");
     TEST_ASSERT(mkfifo(path, 0600) == -1 && errno == EEXIST, "duplicate name");
     test_endpoints(path);

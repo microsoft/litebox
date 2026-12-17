@@ -4082,11 +4082,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         mut argv: alloc::vec::Vec<alloc::ffi::CString>,
     ) -> Result<(alloc::string::String, alloc::vec::Vec<alloc::ffi::CString>), Errno> {
         for _ in 0..SHEBANG_MAX_RECURSION {
-            let file = self.do_open(
-                &path,
-                litebox_common_linux::OFlags::RDONLY | litebox_common_linux::OFlags::NOCTTY,
-                litebox_broker_protocol::fs::FileMode::empty(),
-            )?;
+            let file = self.open_program_file(&path)?;
             let mut header = [0u8; SHEBANG_MAX_LINE];
             let n = file.read(&mut header, Some(0), None)?;
             drop(file);

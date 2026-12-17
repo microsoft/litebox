@@ -328,6 +328,8 @@ pub enum RenameError {
 pub enum CreateNodeError {
     #[error("the parent directory does not allow write permission")]
     NoWritePerms,
+    #[error("no space is left for a new object")]
+    NoSpace,
     #[error("pathname already exists, not necessarily a directory")]
     AlreadyExists,
     #[error("the named file resides on a read-only filesystem")]

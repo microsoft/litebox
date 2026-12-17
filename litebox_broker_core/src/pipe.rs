@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use litebox_broker_protocol::ObjectHandle;
 use litebox_broker_protocol::fd::{
-    DEFAULT_PIPE_ATOMIC_WRITE_SIZE, DEFAULT_PIPE_CAPACITY, MAX_FD_IO_SIZE,
+    DEFAULT_PIPE_ATOMIC_WRITE_SIZE, DEFAULT_PIPE_CAPACITY, MAX_FD_IO_SIZE, OpenAction,
 };
 use litebox_broker_protocol::fs::{FileAccessMode, FileError, FileOpenFlags, FileStatusFlags};
 use litebox_broker_protocol::readiness::ReadinessFlags;
@@ -131,6 +131,12 @@ impl ObjectEntry {
     }
 }
 
+pub(crate) enum OpenOutcome {
+    Pending,
+    Install,
+    Canceled,
+}
+
 /// One endpoint of a pipe, whose references share its status flags.
 pub(crate) struct PipeObject {
     state: Arc<RwLock<PipeState>>,
@@ -156,9 +162,6 @@ impl PipeObject {
     ) -> Result<Self> {
         inner
             .endpoints
-            .retain(|endpoint| endpoint.strong_count() != 0);
-        inner
-            .endpoints
             .try_reserve(1)
             .map_err(|_| BrokerError::OutOfMemory)?;
         if access != FileAccessMode::WriteOnly {
@@ -177,7 +180,7 @@ impl PipeObject {
             opening: AtomicBool::new(false),
         });
         inner.publish(access);
-        inner.endpoints.push(Arc::downgrade(&endpoint));
+        inner.endpoints.push(Arc::clone(&endpoint));
         Ok(Self {
             state: Arc::clone(state),
             endpoint,
@@ -185,13 +188,8 @@ impl PipeObject {
         })
     }
 
-    /// Whether a blocking open still waits for its first peer.
-    pub(crate) fn waiting_for_peer(&self) -> bool {
-        !self.nonblocking() && !self.endpoint.met_peer(&self.state.read())
-    }
-
     /// Starts a blocking open's wait for a peer, returning `false` if it need not wait. Until
-    /// [`Self::end_open_wait`], the endpoint reports readable once a peer has opened.
+    /// [`Self::resume_open`] completes it, the endpoint reports readable once a peer has opened.
     pub(crate) fn begin_open_wait(&self) -> bool {
         // Under the state lock, so a peer arriving later publishes the open's readiness.
         let state = self.state.read();
@@ -200,9 +198,20 @@ impl PipeObject {
         waiting
     }
 
-    /// Ends a blocking open's wait, so the endpoint reports its I/O readiness.
-    pub(crate) fn end_open_wait(&self) {
+    /// Check for a peer and withdraw a canceled endpoint under the same lock as attach.
+    pub(crate) fn resume_open(&self, action: OpenAction) -> OpenOutcome {
+        let mut state = self.state.write();
+        let met_peer = self.endpoint.met_peer(&state);
+        if !met_peer && action == OpenAction::Retry {
+            return OpenOutcome::Pending;
+        }
         self.endpoint.opening.store(false, Ordering::Relaxed);
+        if !met_peer || action == OpenAction::Abandon {
+            state.detach(&self.endpoint);
+            OpenOutcome::Canceled
+        } else {
+            OpenOutcome::Install
+        }
     }
 
     /// Returns whether this is the read end.
@@ -293,17 +302,7 @@ impl ReadinessSource for PipeObject {
 
 impl Drop for PipeObject {
     fn drop(&mut self) {
-        let mut state = self.state.write();
-        if self.endpoint.access != FileAccessMode::WriteOnly {
-            state.readers -= 1;
-        }
-        if self.endpoint.access != FileAccessMode::ReadOnly {
-            state.writers -= 1;
-        }
-        if state.readers == 0 && state.writers == 0 {
-            state.data.clear();
-        }
-        state.publish(self.endpoint.access);
+        self.state.write().detach(&self.endpoint);
     }
 }
 
@@ -416,11 +415,33 @@ struct PipeState {
     /// How many read and write endpoints have ever opened.
     reader_opens: u64,
     writer_opens: u64,
-    endpoints: Vec<Weak<Endpoint>>,
+    endpoints: Vec<Arc<Endpoint>>,
     _capacity_reservation: PipeCapacityReservation,
 }
 
 impl PipeState {
+    fn detach(&mut self, endpoint: &Arc<Endpoint>) {
+        let Some(index) = self
+            .endpoints
+            .iter()
+            .position(|entry| Arc::ptr_eq(entry, endpoint))
+        else {
+            // A canceled open detached before its last reference was dropped.
+            return;
+        };
+        self.endpoints.swap_remove(index);
+        if endpoint.access != FileAccessMode::WriteOnly {
+            self.readers -= 1;
+        }
+        if endpoint.access != FileAccessMode::ReadOnly {
+            self.writers -= 1;
+        }
+        if self.readers == 0 && self.writers == 0 {
+            self.data.clear();
+        }
+        self.publish(endpoint.access);
+    }
+
     fn new(
         process: &BrokerProcess,
         capacity: usize,
@@ -455,7 +476,7 @@ impl PipeState {
 
     /// Wake only the opposite direction, including duplex endpoints.
     fn publish(&self, changed: FileAccessMode) {
-        for endpoint in self.endpoints.iter().filter_map(Weak::upgrade) {
+        for endpoint in &self.endpoints {
             if endpoint.access == changed && changed != FileAccessMode::ReadWrite {
                 continue;
             }

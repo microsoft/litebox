@@ -444,56 +444,20 @@ impl<Platform: ShimPlatform> Task<Platform> {
         }
     }
 
-    pub(super) fn do_open(
-        &self,
-        path: &str,
-        flags: OFlags,
-        mode: Mode,
-    ) -> Result<litebox::fs::File<Platform>, Errno> {
-        self.do_openat(litebox_common_linux::AT_FDCWD, path, flags, mode)
-    }
-
-    fn open_from(
-        &self,
-        dir: DirectoryAnchor<'_, Platform>,
-        path: &str,
-        flags: OFlags,
-        mode: Mode,
-    ) -> Result<litebox::fs::File<Platform>, Errno> {
-        let mode = mode & !self.get_umask();
-        let context = self.fs_context();
-        // The broker opens on behalf of a `vfork` child's parent, so the open must not give the
-        // parent's session a controlling terminal. The child can still acquire one with
-        // `TIOCSCTTY`.
-        let flags = if self.vfork.borrow().is_some() {
-            flags | OFlags::NOCTTY
-        } else {
-            flags
-        };
-        let (access, open_flags) = file_open_options(flags - OFlags::CLOEXEC)?;
-        Ok(self
-            .global
-            .litebox
-            .open_file(&context, dir, path, access, open_flags, mode)?)
-    }
-
-    fn do_openat(
-        &self,
-        dirfd: i32,
-        pathname: &str,
-        flags: OFlags,
-        mode: Mode,
-    ) -> Result<litebox::fs::File<Platform>, Errno> {
-        let path = self.lookup_path_at(dirfd, pathname)?;
-        self.open_from(path.anchor(self), &path.path, flags, mode)
-    }
-
-    /// Opens the executable without allocating a guest descriptor.
+    /// Opens a regular executable or interpreter without allocating a guest descriptor.
     pub(crate) fn open_program_file(
         &self,
         path: &str,
     ) -> Result<litebox::fs::File<Platform>, Errno> {
-        self.do_open(path, OFlags::RDONLY | OFlags::NOCTTY, Mode::empty())
+        let path = self.lookup_path_at(litebox_common_linux::AT_FDCWD, path)?;
+        Ok(self.global.litebox.open_file(
+            &self.fs_context(),
+            path.anchor(self),
+            &path.path,
+            FileAccessMode::ReadOnly,
+            FileOpenFlags::REGULAR | FileOpenFlags::NO_CONTROLLING_TERMINAL,
+            Mode::empty(),
+        )?)
     }
 
     /// Handle syscall `umask`

@@ -184,6 +184,19 @@ wire_enum! {
 }
 
 wire_enum! {
+    /// How to resolve a blocking FIFO open.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum OpenAction {
+        /// Keep waiting if no peer has opened.
+        Retry,
+        /// Release the reservation even if a peer has opened.
+        Abandon,
+        /// Install if a peer has opened, otherwise cancel the open.
+        Interrupt,
+    }
+}
+
+wire_enum! {
     /// Operations on a shared signal mask.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum SignalMaskOperation {
@@ -584,8 +597,8 @@ wire_enum! {
         /// Takes events without waiting. A retry must still address the original queue.
         EpollTake { queue: GuestFd, expected: Option<ObjectHandle>, buffer: SharedBufferSequence },
         Socket { socket: SocketTarget, operation: FdSocketOperation },
-        /// Finish or abandon an open waiting for a peer.
-        ResumeOpen { object: ObjectHandle, cancel: bool },
+        /// Resolve an open waiting for a peer. Cancellation returns `FdResponse::Done`.
+        ResumeOpen { object: ObjectHandle, action: OpenAction },
     }
 }
 

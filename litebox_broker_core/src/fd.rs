@@ -11,7 +11,7 @@ use core::sync::atomic::Ordering;
 use hashbrown::hash_map::Entry;
 use litebox_broker_protocol::fd::{
     DupTarget, EpollControl, FdIoMode, FdIoTarget, FdKind, FdPollEvent, FdPollState, FdResponse,
-    GuestFd, MAX_FD_IO_SIZE, PidfdWaitTarget, SignalMaskOperation,
+    GuestFd, MAX_FD_IO_SIZE, OpenAction, PidfdWaitTarget, SignalMaskOperation,
 };
 use litebox_broker_protocol::fs::{
     FileError, FileOpenFlags, FileSeekWhence, FileType, MAX_FILE_TRANSFER_SIZE,
@@ -26,6 +26,7 @@ use litebox_platform::buffer::{Buffer, ReadBuffer, WriteBuffer};
 use spin::{Mutex, RwLock};
 
 use crate::object::{self, ObjectEntry, ObjectRights};
+use crate::pipe::OpenOutcome;
 use crate::readiness::{ReadinessRegistration, ReadinessSink};
 use crate::{BrokerError, BrokerProcess, Result};
 
@@ -262,7 +263,7 @@ impl BrokerProcess {
             let mut opens = self.pending_opens.lock();
             if opens.try_reserve(1).is_err() {
                 drop(opens);
-                pipe.end_open_wait();
+                pipe.resume_open(OpenAction::Abandon);
                 self.close_object_reference(handle)?;
                 return Err(BrokerError::OutOfMemory);
             }
@@ -277,11 +278,11 @@ impl BrokerProcess {
         &self,
         target: &BrokerProcess,
         handle: ObjectHandle,
-        cancel: bool,
+        action: OpenAction,
         readiness: &Arc<dyn ReadinessSink>,
     ) -> Result<FdResponse> {
         let pipe = self.fifo_endpoint(handle);
-        let (pipe, pending) = {
+        let (outcome, pending) = {
             let mut opens = self.pending_opens.lock();
             let Entry::Occupied(entry) = opens.entry(handle) else {
                 return Err(BrokerError::UnknownObject);
@@ -290,13 +291,13 @@ impl BrokerProcess {
                 return Err(BrokerError::UnknownObject);
             }
             let pipe = pipe?.ok_or(BrokerError::InvalidArgument)?;
-            if !cancel && pipe.waiting_for_peer() {
+            let outcome = pipe.resume_open(action);
+            if matches!(outcome, OpenOutcome::Pending) {
                 return Ok(FdResponse::OpenPending(handle));
             }
-            (pipe, entry.remove())
+            (outcome, entry.remove())
         };
-        pipe.end_open_wait();
-        if cancel {
+        if matches!(outcome, OpenOutcome::Canceled) {
             drop(pending);
             self.close_object_reference(handle)?;
             return Ok(FdResponse::Done);
@@ -1329,5 +1330,120 @@ impl BrokerProcess {
             file.require(ObjectRights::WAIT)?;
             timer.get()
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::{self, in_mem::InMem, inode_allocator::InodeAllocators, resolver::Resolver};
+    use crate::readiness::tests::TestReadinessSink;
+    use crate::test_platform::TestPlatform;
+    use crate::test_support::TestBrokerBuilder;
+    use crate::{CallerCredential, PolicyEngine};
+    use litebox_broker_protocol::fs::{FileAccessMode, FileMode, FileUser, PathAnchor};
+
+    #[test]
+    fn fifo_pending_open_rendezvous() {
+        let fs = Resolver::<TestPlatform, _>::new(InMem::<TestPlatform>::new(
+            InodeAllocators::new().next(),
+        ));
+        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
+            ObjectRights::all(),
+        ))
+        .with_file_service(Arc::new(fs))
+        .build()
+        .unwrap();
+        let process = broker
+            .create_process(CallerCredential::Unauthenticated)
+            .unwrap();
+        let sink = Arc::new(TestReadinessSink::default());
+        let readiness: Arc<dyn ReadinessSink> = sink.clone();
+        fs::create_node(
+            &process,
+            PathAnchor::None,
+            "/fifo",
+            FileUser::ROOT,
+            FileMode::RWXU,
+            FileType::Fifo,
+        )
+        .unwrap()
+        .unwrap();
+        let open = |access, flags| {
+            fs::open(
+                &process,
+                PathAnchor::None,
+                "/fifo",
+                FileUser::ROOT,
+                access,
+                flags,
+                FileMode::empty(),
+                &readiness,
+            )
+            .unwrap()
+        };
+        let writer = || open(FileAccessMode::WriteOnly, FileOpenFlags::NONBLOCKING);
+        let resume = |handle, action| {
+            process
+                .resume_open(&process, handle, action, &readiness)
+                .unwrap()
+        };
+        let pending_open = |access| {
+            let pending = process.reserve_fds::<1>(false).unwrap();
+            let handle = open(access, FileOpenFlags::NONE).unwrap();
+            assert_eq!(
+                process
+                    .install_open_file(&process, handle, pending, &readiness)
+                    .unwrap(),
+                FdResponse::OpenPending(handle)
+            );
+            assert_eq!(
+                resume(handle, OpenAction::Retry),
+                FdResponse::OpenPending(handle)
+            );
+            assert_eq!(process.open_fds(), []);
+            handle
+        };
+
+        let pending_writer = pending_open(FileAccessMode::WriteOnly);
+        let held_writer = process.fifo_endpoint(pending_writer).unwrap().unwrap();
+        assert_eq!(
+            resume(pending_writer, OpenAction::Interrupt),
+            FdResponse::Done
+        );
+        let reader = pending_open(FileAccessMode::ReadOnly);
+        drop(held_writer);
+        let retained = process.fifo_endpoint(reader).unwrap().unwrap();
+        assert_eq!(resume(reader, OpenAction::Interrupt), FdResponse::Done);
+        assert_eq!(writer(), Err(FileError::NoSuchDevice));
+        drop(retained);
+
+        for action in [
+            OpenAction::Retry,
+            OpenAction::Interrupt,
+            OpenAction::Abandon,
+        ] {
+            let reader = pending_open(FileAccessMode::ReadOnly);
+            let peer = writer().unwrap();
+            assert!(
+                sink.republished
+                    .lock()
+                    .unwrap()
+                    .contains(&(reader, ReadinessFlags::READ))
+            );
+            process.close_object_reference(peer).unwrap();
+            let response = resume(reader, action);
+            if action == OpenAction::Abandon {
+                assert_eq!(response, FdResponse::Done);
+                assert_eq!(writer(), Err(FileError::NoSuchDevice));
+            } else {
+                let FdResponse::Installed { first, .. } = response else {
+                    panic!("expected installed reader, got {response:?}");
+                };
+                assert_eq!(first, GuestFd(0));
+                assert_eq!(process.fd_handle(first).unwrap(), reader);
+                process.close_fd(first).unwrap();
+            }
+        }
     }
 }

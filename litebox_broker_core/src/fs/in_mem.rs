@@ -1333,7 +1333,6 @@ mod tests {
                 .unwrap();
             let open = |name, flags| fs.open(root, anchor(), name, flags, ALL).unwrap();
             let first = open("pipe", OFlags::RDWR | OFlags::TRUNC);
-            let fifo = fs.fifo(&first).unwrap();
             assert!(matches!(
                 fs.truncate_without_position_update(&first, 0, None),
                 Err(TruncateError::NotRegularFile)
@@ -1352,19 +1351,31 @@ mod tests {
             fs.rename(root, anchor(), "pipe", anchor(), "moved")
                 .unwrap();
             let moved = open("moved", OFlags::PATH);
-            assert!(fs.fifo(&moved).is_none());
             let reopened = fs
                 .reopen(root.into(), &moved, OFlags::RDWR | OFlags::TRUNC)
                 .unwrap();
-            assert!(Arc::ptr_eq(&fifo, &fs.fifo(&reopened).unwrap()));
+            assert_eq!(
+                fs.handle_status(Caller::default(), &reopened)
+                    .unwrap()
+                    .node_info,
+                status.node_info
+            );
             fs.unlink(root, anchor(), "moved").unwrap();
             fs.create_node(root, anchor(), "moved", ALL, FileType::Fifo)
                 .unwrap();
-            assert!(!Arc::ptr_eq(
-                &fifo,
-                &fs.fifo(&open("moved", OFlags::RDONLY)).unwrap()
-            ));
-            assert!(Arc::ptr_eq(&fifo, &fs.fifo(&first).unwrap()));
+            let replacement = open("moved", OFlags::RDONLY);
+            assert_ne!(
+                fs.handle_status(Caller::default(), &replacement)
+                    .unwrap()
+                    .node_info,
+                status.node_info
+            );
+            assert_eq!(
+                fs.handle_status(Caller::default(), &first)
+                    .unwrap()
+                    .node_info,
+                status.node_info
+            );
         }
     }
 
@@ -1397,8 +1408,16 @@ mod tests {
             fs.open(OWNER, None, path, OFlags::WRONLY, ALL),
             Err(OpenError::AccessNotAllowed)
         ));
-        fs.open(OWNER, None, path, OFlags::RDONLY | OFlags::TRUNC, ALL)
-            .unwrap();
+        let flags = OFlags::RDONLY | OFlags::TRUNC;
+        assert!(matches!(
+            fs.open(OWNER, None, path, flags, ALL),
+            Err(OpenError::AccessNotAllowed)
+        ));
+        let held = fs.open(OWNER, None, path, OFlags::PATH, ALL).unwrap();
+        assert!(matches!(
+            fs.reopen(OWNER.into(), &held, flags),
+            Err(OpenError::AccessNotAllowed)
+        ));
     }
 
     #[test]
@@ -1427,12 +1446,6 @@ mod tests {
             (status.owner, status.mode, status.size),
             (OWNER, Mode::RUSR, 0)
         );
-        for file_type in [FileType::Socket, FileType::CharacterDevice] {
-            assert!(matches!(
-                fs.create_node(OWNER, None, "/dir/other", ALL, file_type),
-                Err(MkdirError::NotSupported)
-            ));
-        }
         fs.create_node(OWNER, None, "/dir/sub/", ALL, FileType::Directory)
             .unwrap();
         let status = fs.file_status(OWNER, None, "/dir/sub", false).unwrap();

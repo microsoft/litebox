@@ -820,26 +820,42 @@ where
         let oflags = open_flags(access, flags)?;
         let caller = context.caller();
         let context = context.with_service(&*self);
-        match self.open_entry(
+        let outcome = match self.open_entry(
             context,
             self.directory_anchor(directory)?,
             path,
             oflags,
             mode & FileMode::SUPPORTED,
         ) {
-            Ok(PathOutcome::Value(entry)) => Ok(self
+            Ok(outcome) => outcome,
+            Err(error) => return Ok(Err(file_open_error(error))),
+        };
+        if flags.contains(FileOpenFlags::REGULAR) {
+            let status = match &outcome {
+                PathOutcome::Value(entry) => {
+                    self.handle_status(caller, entry).map_err(file_status_error)
+                }
+                PathOutcome::Object(object) => object.status(caller)?,
+            };
+            match status {
+                Ok(status) if status.file_type == super::FileType::RegularFile => {}
+                Ok(_) => return Ok(Err(FileError::AccessNotAllowed)),
+                Err(error) => return Ok(Err(error)),
+            }
+        }
+        match outcome {
+            PathOutcome::Value(entry) => Ok(self
                 .opened_file(entry, caller, controlling_terminal)?
                 .map(|file| HeldFile {
                     file,
                     rights: ObjectRights::all(),
                 })),
-            Ok(PathOutcome::Object(object)) => object.reopen(
+            PathOutcome::Object(object) => object.reopen(
                 context,
                 oflags,
                 open_required_rights(access, flags)?,
                 controlling_terminal,
             ),
-            Err(error) => Ok(Err(file_open_error(error))),
         }
     }
 
@@ -2702,6 +2718,7 @@ fn file_rename_error(error: RenameError) -> FileError {
 fn file_mkdir_error(error: MkdirError) -> FileError {
     match error {
         MkdirError::NoWritePerms => FileError::NoWritePermissions,
+        MkdirError::NoSpace => FileError::NoSpace,
         MkdirError::AlreadyExists => FileError::AlreadyExists,
         MkdirError::ReadOnlyFileSystem => FileError::ReadOnlyFs,
         MkdirError::PathError(error) => file_path_error(error),

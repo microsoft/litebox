@@ -303,6 +303,8 @@ pub enum RenameError {
 pub enum MkdirError {
     #[error("the parent directory does not allow write permission")]
     NoWritePerms,
+    #[error("no space is left for a new object")]
+    NoSpace,
     #[error("pathname already exists, not necessarily a directory")]
     AlreadyExists,
     #[error("the named file resides on a read-only filesystem")]
@@ -321,9 +323,22 @@ pub(super) fn open_to_mkdir_error(error: OpenError) -> MkdirError {
         OpenError::PathError(error) => MkdirError::PathError(error),
         OpenError::AlreadyExists => MkdirError::AlreadyExists,
         OpenError::ReadOnlyFileSystem => MkdirError::ReadOnlyFileSystem,
-        OpenError::NoWritePerms => MkdirError::NoWritePerms,
+        OpenError::AccessNotAllowed | OpenError::NoWritePerms => MkdirError::NoWritePerms,
+        OpenError::NoSpace => MkdirError::NoSpace,
         _ => MkdirError::Io,
     }
+}
+
+#[test]
+fn regular_node_creation_preserves_backend_failures() {
+    assert!(matches!(
+        open_to_mkdir_error(OpenError::AccessNotAllowed),
+        MkdirError::NoWritePerms
+    ));
+    assert!(matches!(
+        open_to_mkdir_error(OpenError::NoSpace),
+        MkdirError::NoSpace
+    ));
 }
 
 /// Possible errors from [`super::resolver::Resolver::rmdir`]

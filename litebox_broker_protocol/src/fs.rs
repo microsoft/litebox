@@ -371,6 +371,8 @@ impl FileOpenFlags {
     pub const APPEND: Self = Self(1 << 8);
     /// Open only for path-based operations.
     pub const PATH: Self = Self(1 << 9);
+    /// Require a regular file, rejecting other types before joining a FIFO.
+    pub const REGULAR: Self = Self(1 << 10);
     /// Every open flag this protocol version defines.
     pub const SUPPORTED: Self = Self(
         Self::CREATE.0
@@ -382,7 +384,8 @@ impl FileOpenFlags {
             | Self::LARGE_FILE.0
             | Self::NO_FOLLOW.0
             | Self::APPEND.0
-            | Self::PATH.0,
+            | Self::PATH.0
+            | Self::REGULAR.0,
     );
     /// Status flags that [`SetStatusFlagsRequest`] can change after open.
     pub const STATUS: Self = Self(Self::NONBLOCKING.0 | Self::APPEND.0);

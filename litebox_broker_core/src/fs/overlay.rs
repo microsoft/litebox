@@ -876,6 +876,7 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
                 MkdirError::AlreadyExists => OpenError::AlreadyExists,
                 MkdirError::ReadOnlyFileSystem => OpenError::ReadOnlyFileSystem,
                 MkdirError::NoWritePerms => OpenError::NoWritePerms,
+                MkdirError::NoSpace => OpenError::NoSpace,
                 MkdirError::Io => OpenError::Io,
                 MkdirError::NotSupported => OpenError::NotSupported,
             })?;

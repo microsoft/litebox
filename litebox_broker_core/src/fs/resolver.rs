@@ -1098,10 +1098,12 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                 if flags.contains(OFlags::DIRECTORY) {
                     return Err(PathError::ComponentNotADirectory.into());
                 }
-                let flags = without_fifo_truncation(flags, file.file_type() == FileType::Fifo);
                 let wants_write = write_allowed || flags.contains(OFlags::TRUNC);
+                let flags = without_fifo_truncation(flags, file.file_type() == FileType::Fifo);
                 if !path_only && let PermissionCheck::ByResolver(permissions) = &file.permissions {
-                    if wants_write && permissions.on_read_only_fs {
+                    if permissions.on_read_only_fs
+                        && (write_allowed || flags.contains(OFlags::TRUNC))
+                    {
                         return Err(OpenError::ReadOnlyFileSystem);
                     }
                     if (read_allowed && !context.can_read(permissions))
@@ -1163,21 +1165,24 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         entry: &ResolverEntry<Backend>,
         flags: OFlags,
     ) -> Result<ResolverEntry<Backend>, OpenError> {
+        let flags = path_open_flags(flags);
+        let (read, write) = open_access(flags);
+        let wants_write = write || flags.contains(OFlags::TRUNC);
         let flags = without_fifo_truncation(
-            path_open_flags(flags),
+            flags,
             matches!(&entry.handle, Handle::File(file) if self.backend.fifo(file).is_some()),
         );
-        let (read, write) = open_access(flags);
-        let write = write || flags.contains(OFlags::TRUNC);
         if entry.is_directory() {
-            if write || flags.contains(OFlags::CREAT) {
+            if wants_write || flags.contains(OFlags::CREAT) {
                 return Err(OpenError::IsDirectory);
             }
         } else if flags.contains(OFlags::DIRECTORY) {
             return Err(PathError::ComponentNotADirectory.into());
         }
         if !flags.contains(OFlags::PATH) {
-            if write && matches!(entry.permission_check, OpenPermissionCheck::ReadOnlyFs) {
+            if (write || flags.contains(OFlags::TRUNC))
+                && matches!(entry.permission_check, OpenPermissionCheck::ReadOnlyFs)
+            {
                 return Err(OpenError::ReadOnlyFileSystem);
             }
             let check_mode = !matches!(entry.permission_check, OpenPermissionCheck::ByBackend)
@@ -1196,7 +1201,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                 };
                 if check_mode
                     && ((read && !context.can_read(&permissions))
-                        || (write && !context.can_write(&permissions)))
+                        || (wants_write && !context.can_write(&permissions)))
                 {
                     return Err(OpenError::AccessNotAllowed);
                 }
@@ -2429,7 +2434,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
 
     /// The shared FIFO inode state for I/O. Path-only opens do not join the pipe.
     #[must_use]
-    pub fn fifo(&self, entry: &ResolverEntry<Backend>) -> Option<Arc<crate::pipe::Fifo>> {
+    pub(super) fn fifo(&self, entry: &ResolverEntry<Backend>) -> Option<Arc<crate::pipe::Fifo>> {
         match &entry.handle {
             Handle::File(file) if !entry.path_only => self.backend.fifo(file),
             Handle::File(_) | Handle::Dir(_) => None,
@@ -2479,7 +2484,6 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
     }
 }
 
-/// FIFOs ignore `O_TRUNC`, so it needs no write permission and never reaches the backend.
 fn without_fifo_truncation(flags: OFlags, fifo: bool) -> OFlags {
     if fifo { flags - OFlags::TRUNC } else { flags }
 }

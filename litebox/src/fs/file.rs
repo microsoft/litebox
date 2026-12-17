@@ -1132,7 +1132,8 @@ impl From<FileError> for CreateNodeError {
             return error.into();
         }
         match error {
-            FileError::NoWritePermissions => Self::NoWritePerms,
+            FileError::AccessNotAllowed | FileError::NoWritePermissions => Self::NoWritePerms,
+            FileError::NoSpace => Self::NoSpace,
             FileError::AlreadyExists => Self::AlreadyExists,
             FileError::ReadOnlyFs => Self::ReadOnlyFileSystem,
             FileError::NotSupported => Self::NotSupported,

@@ -18,6 +18,27 @@
 #include <pthread.h>
 #include <sys/types.h>
 
+static void test_fifo_exec(char **argv, char **envp) {
+    char *fifo = test_path("execve_fifo");
+    char *script = test_path("execve_script");
+    TEST_ASSERT(mkfifo(fifo, 0700) == 0, "create executable FIFO");
+    TEST_ASSERT(execve(fifo, argv, envp) == -1 && errno == EACCES, "reject FIFO executable");
+
+    int metadata = open(fifo, O_PATH);
+    TEST_ASSERT(metadata >= 0, "open FIFO for metadata");
+    char link[64];
+    snprintf(link, sizeof link, "/proc/self/fd/%d", metadata);
+    TEST_ASSERT(execve(link, argv, envp) == -1 && errno == EACCES, "reject FIFO via proc fd");
+    close(metadata);
+
+    int fd = open(script, O_WRONLY | O_CREAT | O_EXCL, 0700);
+    TEST_ASSERT(fd >= 0 && dprintf(fd, "#!%s\n", fifo) > 0 && close(fd) == 0, "write script");
+    TEST_ASSERT(execve(script, argv, envp) == -1 && errno == EACCES, "reject FIFO interpreter");
+    TEST_ASSERT(unlink(script) == 0 && unlink(fifo) == 0, "remove script and FIFO");
+    free(script);
+    free(fifo);
+}
+
 void* spin_thread(void* arg) {
     for (;;) {
         SPIN_HINT();
@@ -61,6 +82,7 @@ int main(int argc, char *argv[], char *envp[]) {
     char *keep_path = test_path("execve_keep");
 
     if (!phase) {
+        test_fifo_exec(argv, envp);
         // Phase 1: set up descriptors and exec self.
         int fd_clo = open(clo_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
         if (fd_clo < 0) die("open cloexec");
