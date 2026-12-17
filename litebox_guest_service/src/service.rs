@@ -1072,12 +1072,10 @@ mod tests {
 
     /// Waits for the process `pid`, which the test started, to exit with a code.
     fn wait_exit(pid: libc::pid_t) -> ExitStatus {
-        let mut status = 0;
-        // SAFETY: `status` is a valid, writable int.
-        assert_eq!(unsafe { libc::waitpid(pid, &raw mut status, 0) }, pid);
-        assert!(libc::WIFEXITED(status), "{status:#x}");
-        let code = libc::WEXITSTATUS(status).cast_unsigned();
-        ExitStatus::Exited { code }
+        let (reaped, status) = crate::process::wait(pid, true).unwrap().unwrap();
+        assert_eq!(reaped, pid);
+        assert!(matches!(status, ExitStatus::Exited { .. }), "{status:?}");
+        status
     }
 
     /// Reaps `pid` as the reaper does.

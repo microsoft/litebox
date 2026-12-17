@@ -15,6 +15,16 @@ async-trait = "0.1.89"
 filetime = { version = "0.2.27", default-features = false }
 libc = { version = "0.2.177", default-features = false }
 protobuf = "3.7.2"
+rustix = { version = "1.1.2", default-features = false, features = [
+    "fs",
+    "mount",
+    "net",
+    "process",
+    "pty",
+    "std",
+    "termios",
+    "thread",
+] }
 tar = { version = "0.4", default-features = false }
 litebox_guest_service_protocol = { version = "0.1.0", path = "../litebox_guest_service_protocol", features = ["async"] }
 tokio = { version = "1.50", default-features = false, features = [
