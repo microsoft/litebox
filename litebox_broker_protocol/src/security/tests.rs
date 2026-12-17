@@ -16,16 +16,16 @@ fn group(id: u32) -> Principal {
     Principal::new(GROUPS, id)
 }
 
-fn set(principals: impl IntoIterator<Item = Principal>) -> PrincipalSet {
+fn list(principals: impl IntoIterator<Item = Principal>) -> PrincipalList {
     principals.into_iter().collect()
 }
 
-fn groups(ids: impl IntoIterator<Item = u32>) -> PrincipalSet {
-    set(ids.into_iter().map(group))
+fn groups(ids: impl IntoIterator<Item = u32>) -> PrincipalList {
+    list(ids.into_iter().map(group))
 }
 
-fn listed_groups(ids: impl IntoIterator<Item = u32>) -> Pattern {
-    Pattern::listed(GROUPS, ids)
+fn listed_groups(ids: impl IntoIterator<Item = u32>) -> PrincipalSet {
+    PrincipalSet::listed(GROUPS, ids)
 }
 
 /// Deterministic xorshift generator for randomized model checks.
@@ -44,7 +44,7 @@ impl Rng {
     }
 }
 
-// Model of a pattern over `MODEL_DOMAINS` domains: per domain, bit `i < MODEL_IDS` says whether id
+// Model of a set over `MODEL_DOMAINS` domains: per domain, bit `i < MODEL_IDS` says whether id
 // `i` is held and bit `MODEL_IDS` whether every larger id is.
 const MODEL_DOMAINS: u32 = 3;
 const MODEL_IDS: u32 = 6;
@@ -57,36 +57,36 @@ fn ids_of(mask: u32) -> Vec<u32> {
     (0..MODEL_IDS).filter(|id| mask & (1 << id) != 0).collect()
 }
 
-/// The canonical pattern for a model, built without the algebra under test.
-fn pattern_of(model: &Model) -> Pattern {
+/// The canonical set for a model, built without the algebra under test.
+fn set_of(model: &Model) -> PrincipalSet {
     let domains = (0..MODEL_DOMAINS)
         .zip(model)
         .filter_map(|(domain, &mask)| {
             let part = if mask & TAIL != 0 {
-                DomainPattern::AllBut(ids_of(!mask & (TAIL - 1)))
+                IdSet::AllBut(ids_of(!mask & (TAIL - 1)))
             } else if mask == 0 {
                 return None;
             } else {
-                DomainPattern::Listed(ids_of(mask))
+                IdSet::Listed(ids_of(mask))
             };
             Some((DomainId(domain), part))
         })
         .collect();
-    Pattern::from_canonical(domains).unwrap()
+    PrincipalSet::from_canonical(domains).unwrap()
 }
 
-fn model_of(pattern: &Pattern) -> Model {
+fn model_of(set: &PrincipalSet) -> Model {
     let mut model = [0; MODEL_DOMAINS as usize];
     for (domain, mask) in (0..MODEL_DOMAINS).zip(&mut model) {
-        let held = |id| pattern.contains(Principal::new(DomainId(domain), id));
+        let held = |id| set.contains(Principal::new(DomainId(domain), id));
         for id in (0..MODEL_IDS).filter(|&id| held(id)) {
             *mask |= 1 << id;
         }
-        // Every tail id must agree, so a pattern wrong about one of them doesn't match the model.
+        // Every tail id must agree, so a set wrong about one of them doesn't match the model.
         let tail = TAIL_PROBES.map(held);
         assert!(
             tail.iter().all(|&h| h == tail[0]),
-            "{pattern:?} splits the tail"
+            "{set:?} splits the tail"
         );
         if tail[0] {
             *mask |= TAIL;
@@ -95,8 +95,8 @@ fn model_of(pattern: &Pattern) -> Model {
     model
 }
 
-fn check_pattern_pair(a: &Model, b: &Model) {
-    let (pa, pb) = (pattern_of(a), pattern_of(b));
+fn check_set_pair(a: &Model, b: &Model) {
+    let (pa, pb) = (set_of(a), set_of(b));
     let zip = |op: fn(u32, u32) -> u32| -> Model { core::array::from_fn(|i| op(a[i], b[i])) };
     let cases = [
         (pa.union(&pb), zip(|x, y| x | y)),
@@ -104,35 +104,35 @@ fn check_pattern_pair(a: &Model, b: &Model) {
         (pa.difference(&pb), zip(|x, y| x & !y)),
     ];
     for (result, expected) in cases {
-        // Canonical forms are unique, so the result equals the pattern built from its model.
-        assert_eq!(result, pattern_of(&expected), "{pa:?} {pb:?}");
+        // Canonical forms are unique, so the result equals the set built from its model.
+        assert_eq!(result, set_of(&expected), "{pa:?} {pb:?}");
     }
     let subset = a.iter().zip(b).all(|(x, y)| x & !y == 0);
     assert_eq!(pa.is_subset(&pb), subset, "{pa:?} ⊆ {pb:?}");
 }
 
-fn check_pattern(model: &Model) {
-    let pattern = pattern_of(model);
-    assert_eq!(model_of(&pattern), *model);
+fn check_set(model: &Model) {
+    let set = set_of(model);
+    assert_eq!(model_of(&set), *model);
     let finite = model.iter().all(|mask| mask & TAIL == 0);
     let len = model.iter().map(|mask| mask.count_ones() as usize).sum();
-    assert_eq!(pattern.finite_len(), finite.then_some(len));
-    assert_eq!(pattern.to_set().map(|set| set.len()), finite.then_some(len));
+    assert_eq!(set.finite_len(), finite.then_some(len));
+    assert_eq!(set.to_list().map(|list| list.len()), finite.then_some(len));
 }
 
 #[test]
-fn pattern_algebra_matches_model_exhaustively_in_one_domain() {
+fn principal_set_algebra_matches_model_exhaustively_in_one_domain() {
     let models: Vec<Model> = (0..2 * TAIL).map(|mask| [mask, 0, 0]).collect();
     for a in &models {
-        check_pattern(a);
+        check_set(a);
         for b in &models {
-            check_pattern_pair(a, b);
+            check_set_pair(a, b);
         }
     }
 }
 
 #[test]
-fn pattern_algebra_matches_model_across_domains() {
+fn principal_set_algebra_matches_model_across_domains() {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let mut random_model = || -> Model {
         core::array::from_fn(|_| match rng.below(3) {
@@ -143,48 +143,42 @@ fn pattern_algebra_matches_model_across_domains() {
     };
     for _ in 0..4000 {
         let (a, b) = (random_model(), random_model());
-        check_pattern(&a);
-        check_pattern_pair(&a, &b);
-        check_pattern_pair(&a, &a);
+        check_set(&a);
+        check_set_pair(&a, &b);
+        check_set_pair(&a, &a);
     }
 }
 
 #[test]
-fn pattern_constructors_are_canonical() {
-    assert!(Pattern::listed(GROUPS, []).is_empty());
+fn principal_set_constructors_are_canonical() {
+    assert!(PrincipalSet::listed(GROUPS, []).is_empty());
     assert_eq!(
-        Pattern::listed(GROUPS, [3, 1, 3]),
-        Pattern::from_canonical(alloc::vec![(
-            GROUPS,
-            DomainPattern::Listed(alloc::vec![1, 3])
-        )])
-        .unwrap()
+        PrincipalSet::listed(GROUPS, [3, 1, 3]),
+        PrincipalSet::from_canonical(alloc::vec![(GROUPS, IdSet::Listed(alloc::vec![1, 3]))])
+            .unwrap()
     );
-    let all_but = Pattern::all_but(GROUPS, [5, 2, 5]);
+    let all_but = PrincipalSet::all_but(GROUPS, [5, 2, 5]);
     assert_eq!(
         all_but.domain(GROUPS),
-        Some(&DomainPattern::AllBut(alloc::vec![2, 5]))
+        Some(&IdSet::AllBut(alloc::vec![2, 5]))
     );
     assert!(
-        Pattern::from_canonical(alloc::vec![(GROUPS, DomainPattern::Listed(Vec::new()))]).is_none()
+        PrincipalSet::from_canonical(alloc::vec![(GROUPS, IdSet::Listed(Vec::new()))]).is_none()
     );
     assert!(
-        Pattern::from_canonical(alloc::vec![(
-            GROUPS,
-            DomainPattern::AllBut(alloc::vec![2, 1])
-        )])
-        .is_none()
+        PrincipalSet::from_canonical(alloc::vec![(GROUPS, IdSet::AllBut(alloc::vec![2, 1]))])
+            .is_none()
     );
     assert!(
-        Pattern::from_canonical(alloc::vec![
-            (GROUPS, DomainPattern::AllBut(Vec::new())),
-            (USERS, DomainPattern::AllBut(Vec::new())),
+        PrincipalSet::from_canonical(alloc::vec![
+            (GROUPS, IdSet::AllBut(Vec::new())),
+            (USERS, IdSet::AllBut(Vec::new())),
         ])
         .is_none()
     );
 }
 
-fn set_of_model(model: &Model) -> PrincipalSet {
+fn list_of_model(model: &Model) -> PrincipalList {
     (0..MODEL_DOMAINS)
         .zip(model)
         .flat_map(|(domain, &mask)| {
@@ -196,18 +190,18 @@ fn set_of_model(model: &Model) -> PrincipalSet {
 }
 
 #[test]
-fn principal_set_algebra_matches_model() {
+fn principal_list_algebra_matches_model() {
     let mut rng = Rng(0x2545_f491_4f6c_dd1d);
-    let random_set = |rng: &mut Rng| -> Model {
+    let random_list = |rng: &mut Rng| -> Model {
         core::array::from_fn(|_| u32::try_from(rng.below(u64::from(TAIL))).unwrap())
     };
     for _ in 0..4000 {
-        let (a, b) = (random_set(&mut rng), random_set(&mut rng));
-        let (sa, sb) = (set_of_model(&a), set_of_model(&b));
+        let (a, b) = (random_list(&mut rng), random_list(&mut rng));
+        let (sa, sb) = (list_of_model(&a), list_of_model(&b));
         let zip = |op: fn(u32, u32) -> u32| -> Model { core::array::from_fn(|i| op(a[i], b[i])) };
-        assert_eq!(sa.union(&sb), set_of_model(&zip(|x, y| x | y)));
-        assert_eq!(sa.intersection(&sb), set_of_model(&zip(|x, y| x & y)));
-        assert_eq!(sa.difference(&sb), set_of_model(&zip(|x, y| x & !y)));
+        assert_eq!(sa.union(&sb), list_of_model(&zip(|x, y| x | y)));
+        assert_eq!(sa.intersection(&sb), list_of_model(&zip(|x, y| x & y)));
+        assert_eq!(sa.difference(&sb), list_of_model(&zip(|x, y| x & !y)));
         assert_eq!(
             sa.is_subset(&sb),
             a.iter().zip(&b).all(|(x, y)| x & !y == 0)
@@ -220,48 +214,48 @@ fn principal_set_algebra_matches_model() {
             sa.len(),
             a.iter().map(|mask| mask.count_ones() as usize).sum()
         );
-        assert_eq!(Pattern::from(&sa), pattern_of(&a));
-        assert_eq!(pattern_of(&a).to_set().as_ref(), Some(&sa));
+        assert_eq!(PrincipalSet::from(&sa), set_of(&a));
+        assert_eq!(set_of(&a).to_list().as_ref(), Some(&sa));
 
-        let pattern = random_pattern_model(&mut rng);
-        let pb = pattern_of(&pattern);
-        let minus: Model = core::array::from_fn(|i| a[i] & !pattern[i]);
-        assert_eq!(sa.difference_pattern(&pb), set_of_model(&minus));
-        assert_eq!(pb.contains_set(&sa), minus.iter().all(|&mask| mask == 0));
-        let pattern_minus: Model = core::array::from_fn(|i| pattern[i] & !a[i]);
-        assert_eq!(pb.difference_set(&sa), pattern_of(&pattern_minus));
+        let set = random_set_model(&mut rng);
+        let pb = set_of(&set);
+        let minus: Model = core::array::from_fn(|i| a[i] & !set[i]);
+        assert_eq!(sa.difference_set(&pb), list_of_model(&minus));
+        assert_eq!(pb.contains_list(&sa), minus.iter().all(|&mask| mask == 0));
+        let set_minus: Model = core::array::from_fn(|i| set[i] & !a[i]);
+        assert_eq!(pb.difference_list(&sa), set_of(&set_minus));
     }
 }
 
-fn random_pattern_model(rng: &mut Rng) -> Model {
+fn random_set_model(rng: &mut Rng) -> Model {
     core::array::from_fn(|_| u32::try_from(rng.below(u64::from(2 * TAIL))).unwrap())
 }
 
 #[test]
-fn principal_set_insert_iter_and_lookup() {
-    let mut principals = PrincipalSet::new();
+fn principal_list_insert_iter_and_lookup() {
+    let mut principals = PrincipalList::new();
     assert!(principals.insert(group(7)));
     assert!(principals.insert(user(9)));
     assert!(principals.insert(group(2)));
     assert!(!principals.insert(group(7)));
-    assert_eq!(principals, set([group(2), user(9), group(7), group(2)]));
+    assert_eq!(principals, list([group(2), user(9), group(7), group(2)]));
     assert_eq!(
         principals.iter().collect::<Vec<_>>(),
         [user(9), group(2), group(7)]
     );
     assert_eq!(principals.ids(GROUPS), [2, 7]);
     assert!(principals.contains(group(2)) && !principals.contains(user(2)));
-    assert!(PrincipalSet::from_canonical(alloc::vec![(GROUPS, Vec::new())]).is_none());
-    assert!(PrincipalSet::from_canonical(alloc::vec![(GROUPS, alloc::vec![1, 1])]).is_none());
+    assert!(PrincipalList::from_canonical(alloc::vec![(GROUPS, Vec::new())]).is_none());
+    assert!(PrincipalList::from_canonical(alloc::vec![(GROUPS, alloc::vec![1, 1])]).is_none());
     assert!(
-        PrincipalSet::from_canonical(alloc::vec![
+        PrincipalList::from_canonical(alloc::vec![
             (GROUPS, alloc::vec![1]),
             (GROUPS, alloc::vec![2])
         ])
         .is_none()
     );
     assert!(
-        PrincipalSet::from_canonical(alloc::vec![
+        PrincipalList::from_canonical(alloc::vec![
             (GROUPS, alloc::vec![1]),
             (USERS, alloc::vec![1])
         ])
@@ -304,13 +298,13 @@ fn subject_holds_owner_group_and_identities_but_never_unmapped() {
         subject.deny_only = deny_only;
         subject.validate()
     };
-    let unmapped_set = set([Principal::new(DomainId::UNMAPPED, 3)]);
+    let unmapped_list = list([Principal::new(DomainId::UNMAPPED, 3)]);
     assert_eq!(
-        subject_with(unmapped_set.clone(), PrincipalSet::new()),
+        subject_with(unmapped_list.clone(), PrincipalList::new()),
         Err(SecurityError::NamesUnmapped)
     );
     assert_eq!(
-        subject_with(PrincipalSet::new(), unmapped_set),
+        subject_with(PrincipalList::new(), unmapped_list),
         Err(SecurityError::NamesUnmapped)
     );
 }
@@ -319,7 +313,7 @@ fn subject_holds_owner_group_and_identities_but_never_unmapped() {
 /// POSIX launch's term, its `grantable` also lists gid 1.
 fn posix_term() -> Term {
     Term {
-        owners: Pattern::principal(user(1)),
+        owners: PrincipalSet::principal(user(1)),
         groups: listed_groups([1]),
         grantable: listed_groups([1, 10, 11]),
         binding: groups([10, 11]),
@@ -338,10 +332,10 @@ fn posix_subject() -> Subject {
 /// Root's term: every owner and group choice, the group domain grantable and nothing bound.
 fn root_term() -> Term {
     Term {
-        owners: Pattern::all_of(USERS),
-        groups: Pattern::all_of(GROUPS),
-        grantable: Pattern::all_of(GROUPS),
-        binding: PrincipalSet::new(),
+        owners: PrincipalSet::all_of(USERS),
+        groups: PrincipalSet::all_of(GROUPS),
+        grantable: PrincipalSet::all_of(GROUPS),
+        binding: PrincipalList::new(),
         privileges: Privileges::all(),
         no_elevation: false,
     }
@@ -370,7 +364,7 @@ fn admits_checks_each_conjunct() {
         s.deny_only = groups([11]);
     }));
     assert!(changed(|s| {
-        s.identities = PrincipalSet::new();
+        s.identities = PrincipalList::new();
         s.deny_only = groups([10, 11]);
     }));
     assert!(!changed(|s| s.privileges = Privileges::READ_ANY));
@@ -420,12 +414,14 @@ fn admits_checks_each_conjunct() {
     assert!(!keeps_audit.admits(&posix_subject()));
     // Nor can it be a slot's owner.
     let binds_owner = Term {
-        binding: set([user(1), group(10), group(11)]),
+        binding: list([user(1), group(10), group(11)]),
         ..posix_term()
     };
     assert!(!binds_owner.admits(&subject));
     let grants_owner = Term {
-        grantable: binds_owner.grantable.union(&Pattern::principal(user(1))),
+        grantable: binds_owner
+            .grantable
+            .union(&PrincipalSet::principal(user(1))),
         ..binds_owner.clone()
     };
     assert!(grants_owner.admits(&subject));
@@ -451,8 +447,8 @@ fn restriction_shrinks_choices_and_grows_binding() {
     };
     assert!(restricted(|t| t.grantable = listed_groups([1, 10])));
     assert!(!restricted(|t| t.grantable = listed_groups([1, 10, 11, 12])));
-    assert!(!restricted(|t| t.owners = Pattern::all_of(USERS)));
-    assert!(restricted(|t| t.groups = Pattern::new()));
+    assert!(!restricted(|t| t.owners = PrincipalSet::all_of(USERS)));
+    assert!(restricted(|t| t.groups = PrincipalSet::new()));
     assert!(!restricted(|t| t.groups = listed_groups([1, 2])));
     assert!(restricted(|t| t.binding = groups([1, 10, 11])));
     assert!(!restricted(|t| t.binding = groups([10])));
@@ -485,9 +481,9 @@ fn meet_is_the_greatest_restriction_and_bounds_binding() {
         ..posix_term()
     };
     let b = Term {
-        owners: Pattern::all_of(USERS),
+        owners: PrincipalSet::all_of(USERS),
         groups: listed_groups([1, 2]),
-        grantable: Pattern::all_but(GROUPS, [11]),
+        grantable: PrincipalSet::all_but(GROUPS, [11]),
         binding: groups([12]),
         privileges: Privileges::READ_ANY | Privileges::EXECUTE_ANY,
         no_elevation: true,
@@ -496,7 +492,7 @@ fn meet_is_the_greatest_restriction_and_bounds_binding() {
     assert_eq!(
         meet,
         Term {
-            owners: Pattern::principal(user(1)),
+            owners: PrincipalSet::principal(user(1)),
             groups: listed_groups([1]),
             grantable: listed_groups([1, 10]),
             binding: groups([10, 11, 12]),
@@ -528,15 +524,18 @@ fn meet_is_the_greatest_restriction_and_bounds_binding() {
 #[test]
 fn offered_choices_leave_out_deny_only_memberships() {
     let term = Term {
-        owners: listed_groups([20]).union(&Pattern::principal(user(1))),
-        groups: Pattern::all_of(GROUPS),
-        grantable: Pattern::all_but(GROUPS, [20, 21]),
+        owners: listed_groups([20]).union(&PrincipalSet::principal(user(1))),
+        groups: PrincipalSet::all_of(GROUPS),
+        grantable: PrincipalSet::all_but(GROUPS, [20, 21]),
         binding: groups([10, 20, 21]),
         ..Term::default()
     };
     assert_eq!(term.deny_only_memberships(), groups([20, 21]));
-    assert_eq!(term.offered_owners(), Pattern::principal(user(1)));
-    assert_eq!(term.offered_groups(), Pattern::all_but(GROUPS, [20, 21]));
+    assert_eq!(term.offered_owners(), PrincipalSet::principal(user(1)));
+    assert_eq!(
+        term.offered_groups(),
+        PrincipalSet::all_but(GROUPS, [20, 21])
+    );
     assert_eq!(posix_term().offered_groups(), listed_groups([1]));
 }
 
@@ -545,7 +544,7 @@ fn release_leaves_out_binding_user_and_few_choices() {
     // The supplementary groups are bound and gid 1 is the only group choice, so none is released.
     assert!(posix_term().release(None).is_empty());
     // Root offers more than MAX_BINDING choices, so it releases every membership.
-    assert_eq!(root_term().release(None), Pattern::all_of(GROUPS));
+    assert_eq!(root_term().release(None), PrincipalSet::all_of(GROUPS));
 
     // A term offering only gids 1 and 2 as group choices releases neither, only grantable gid 3.
     let two_groups = Term {
@@ -556,17 +555,17 @@ fn release_leaves_out_binding_user_and_few_choices() {
     assert_eq!(two_groups.release(None), listed_groups([3]));
     // Likewise for owner choices.
     let two_owners = Term {
-        owners: Pattern::listed(USERS, [1, 2]),
-        grantable: Pattern::listed(USERS, [1, 2, 3]),
+        owners: PrincipalSet::listed(USERS, [1, 2]),
+        grantable: PrincipalSet::listed(USERS, [1, 2, 3]),
         ..Term::default()
     };
-    assert_eq!(two_owners.release(None), Pattern::listed(USERS, [3]));
+    assert_eq!(two_owners.release(None), PrincipalSet::listed(USERS, [3]));
 
     // An NT-like term whose user is also grantable: every slot holds the user.
     let nt = Term {
-        owners: Pattern::all_of(USERS),
-        groups: Pattern::all_of(GROUPS),
-        grantable: listed_groups([5, 6, 7]).union(&Pattern::principal(user(1))),
+        owners: PrincipalSet::all_of(USERS),
+        groups: PrincipalSet::all_of(GROUPS),
+        grantable: listed_groups([5, 6, 7]).union(&PrincipalSet::principal(user(1))),
         binding: groups([7]),
         ..Term::default()
     };
@@ -574,7 +573,7 @@ fn release_leaves_out_binding_user_and_few_choices() {
     assert_eq!(nt.release(Some(user(1))), released);
     assert_eq!(
         nt.release(None),
-        released.union(&Pattern::principal(user(1)))
+        released.union(&PrincipalSet::principal(user(1)))
     );
 
     // Owner (or group) choices count against the bound only while there are at most
@@ -582,30 +581,30 @@ fn release_leaves_out_binding_user_and_few_choices() {
     let bound = u32::try_from(MAX_BINDING).unwrap();
     let wide = |groups_offered: u32, deny_only: bool| Term {
         groups: listed_groups(0..groups_offered),
-        grantable: Pattern::all_of(GROUPS).difference(&if deny_only {
+        grantable: PrincipalSet::all_of(GROUPS).difference(&if deny_only {
             listed_groups([0])
         } else {
-            Pattern::new()
+            PrincipalSet::new()
         }),
         binding: if deny_only {
             groups([0])
         } else {
-            PrincipalSet::new()
+            PrincipalList::new()
         },
         ..Term::default()
     };
     assert_eq!(
         wide(bound, false).release(None),
-        Pattern::all_but(GROUPS, 0..bound)
+        PrincipalSet::all_but(GROUPS, 0..bound)
     );
     assert_eq!(
         wide(bound + 1, false).release(None),
-        Pattern::all_of(GROUPS)
+        PrincipalSet::all_of(GROUPS)
     );
     // One of `bound + 1` listed groups is deny-only, leaving exactly MAX_BINDING offered.
     assert_eq!(
         wide(bound + 1, true).release(None),
-        Pattern::all_but(GROUPS, 0..=bound)
+        PrincipalSet::all_but(GROUPS, 0..=bound)
     );
 }
 
@@ -621,10 +620,10 @@ fn delegable_part_offers_choices_and_release() {
     assert_eq!(
         term.delegable_part(None),
         Term {
-            owners: Pattern::principal(user(1)),
+            owners: PrincipalSet::principal(user(1)),
             groups: listed_groups([1]),
-            grantable: Pattern::new(),
-            binding: PrincipalSet::new(),
+            grantable: PrincipalSet::new(),
+            binding: PrincipalList::new(),
             privileges: Privileges::READ_ANY,
             no_elevation: false,
         }
@@ -656,7 +655,7 @@ fn delegation_bounds_grants_by_offers_privileges_and_release() {
     assert!(!root.delegates(&root_subject, &Term::run_as_group(user(5)), None));
 
     let term = Term {
-        owners: Pattern::principal(user(1)).union(&listed_groups([20])),
+        owners: PrincipalSet::principal(user(1)).union(&listed_groups([20])),
         groups: listed_groups([1, 20]),
         grantable: listed_groups([1, 10, 11]),
         binding: groups([10, 11, 20]),
@@ -707,7 +706,7 @@ fn delegation_bounds_grants_by_offers_privileges_and_release() {
     assert!(!delegates(&Term::run_as_owner(group(20))));
     assert!(!delegates(&Term::run_as_group(group(20))));
     assert!(!delegates(&Term {
-        groups: Pattern::all_of(GROUPS),
+        groups: PrincipalSet::all_of(GROUPS),
         ..Term::default()
     }));
     assert!(delegates(&Term {
@@ -761,12 +760,12 @@ fn validation_bounds_binding_and_refuses_unmapped() {
         Err(SecurityError::BindingTooLarge)
     );
     let unmapped = Principal::new(DomainId::UNMAPPED, 7);
-    let all_unmapped = Pattern::all_of(DomainId::UNMAPPED);
+    let all_unmapped = PrincipalSet::all_of(DomainId::UNMAPPED);
     let refused: [&dyn Fn(&mut Term); 4] = [
-        &|t| t.owners = Pattern::principal(unmapped),
+        &|t| t.owners = PrincipalSet::principal(unmapped),
         &|t| t.groups = all_unmapped.clone(),
-        &|t| t.grantable = Pattern::all_but(DomainId::UNMAPPED, [7]),
-        &|t| t.binding = set([unmapped]),
+        &|t| t.grantable = PrincipalSet::all_but(DomainId::UNMAPPED, [7]),
+        &|t| t.binding = list([unmapped]),
     ];
     for change in refused {
         assert_eq!(with(change), Err(SecurityError::NamesUnmapped));
@@ -820,7 +819,7 @@ fn credential_validation_checks_slots_term_and_bounds() {
             SecurityError::NativeTooLarge,
         ),
         (
-            &|c| c.slots[2].deny_only = set([Principal::new(DomainId::UNMAPPED, 1)]),
+            &|c| c.slots[2].deny_only = list([Principal::new(DomainId::UNMAPPED, 1)]),
             SecurityError::NamesUnmapped,
         ),
         (
@@ -844,13 +843,13 @@ fn credential_validation_bounds_encoded_size_and_ids() {
     let mut credential = Credential {
         user: None,
         term: Term {
-            grantable: Pattern::all_of(GROUPS),
+            grantable: PrincipalSet::all_of(GROUPS),
             ..posix_term()
         },
         slots: Vec::new(),
         native: Vec::new(),
     };
-    credential.term.binding = PrincipalSet::new();
+    credential.term.binding = PrincipalList::new();
     for slot in 0..u32::try_from(MAX_SLOTS).unwrap() {
         credential.slots.push(Subject {
             identities: wide(slot),
@@ -868,8 +867,8 @@ fn credential_validation_bounds_encoded_size_and_ids() {
     }
     assert!(credential.encoded_len() < MAX_CREDENTIAL_SIZE as usize);
     assert_eq!(credential.validate(), Ok(()));
-    // A 160,000-id list is encoded once but counted eight times: seven identity sets and one
-    // deny-only set. The term's owner pattern, group pattern and binding count one id each,
+    // A 160,000-id list is encoded once but counted eight times: seven identity lists and one
+    // deny-only list. The term's owner set, group set and binding count one id each,
     // leaving room for exactly 30,717 `AllBut` exclusions, which decoding accepts too.
     for slot in &mut credential.slots {
         slot.identities = groups(0..160_000);
@@ -877,7 +876,7 @@ fn credential_validation_bounds_encoded_size_and_ids() {
     let last = credential.slots.last_mut().unwrap();
     last.deny_only = core::mem::take(&mut last.identities);
     credential.term.binding = groups([1]);
-    credential.term.grantable = Pattern::all_but(GROUPS, 200_000..230_717);
+    credential.term.grantable = PrincipalSet::all_but(GROUPS, 200_000..230_717);
     assert_eq!(credential.validate(), Ok(()));
     assert_eq!(
         Credential::from_bytes(&credential.to_bytes().unwrap()).as_ref(),
@@ -887,7 +886,7 @@ fn credential_validation_bounds_encoded_size_and_ids() {
     credential.term.grantable = credential
         .term
         .grantable
-        .union(&Pattern::listed(DomainId(2), [0]));
+        .union(&PrincipalSet::listed(DomainId(2), [0]));
     assert!(credential.encoded_len() < MAX_CREDENTIAL_SIZE as usize);
     assert_eq!(
         credential.validate(),
@@ -903,7 +902,7 @@ fn credential_validation_bounds_encoded_size_and_ids() {
         ))
     );
     // One slot's long list, padded by `native`, fills the encoding exactly; one more byte is over.
-    credential.term.grantable = Pattern::all_of(GROUPS);
+    credential.term.grantable = PrincipalSet::all_of(GROUPS);
     credential.slots.truncate(1);
     credential.slots[0].identities = groups(0..1);
     let room = MAX_CREDENTIAL_SIZE as usize - credential.encoded_len();
@@ -928,12 +927,12 @@ fn credential_user_is_held_offered_and_fixed() {
     credential.term.grantable = credential
         .term
         .grantable
-        .union(&Pattern::principal(user(1)));
+        .union(&PrincipalSet::principal(user(1)));
     assert_eq!(credential.validate_change(&credential), Ok(()));
 
     let mut not_held = credential.clone();
     not_held.slots[3].owner = user(2);
-    not_held.term.owners = Pattern::listed(USERS, [1, 2]);
+    not_held.term.owners = PrincipalSet::listed(USERS, [1, 2]);
     // A deny-only membership is not held.
     not_held.slots[3].deny_only.insert(user(1));
     assert_eq!(not_held.validate(), Err(SecurityError::UserNotHeld));
@@ -945,7 +944,10 @@ fn credential_user_is_held_offered_and_fixed() {
     // Every slot holds user 5 as an identity, but the term does not offer it as an owner.
     let mut not_owner = posix_credential();
     not_owner.user = Some(user(5));
-    not_owner.term.grantable = not_owner.term.grantable.union(&Pattern::principal(user(5)));
+    not_owner.term.grantable = not_owner
+        .term
+        .grantable
+        .union(&PrincipalSet::principal(user(5)));
     for slot in &mut not_owner.slots {
         slot.identities.insert(user(5));
     }

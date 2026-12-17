@@ -7,9 +7,9 @@
 use alloc::vec::Vec;
 
 use super::{
-    Credential, DomainPattern, Launch, MAX_CREDENTIAL_IDS, MAX_CREDENTIAL_SIZE, MAX_NATIVE_SIZE,
-    MAX_PRESENTATION_SIZE, MAX_SLOTS, Pattern, Principal, PrincipalSet, SecurityError, Subject,
-    Term,
+    Credential, IdSet, Launch, MAX_CREDENTIAL_IDS, MAX_CREDENTIAL_SIZE, MAX_NATIVE_SIZE,
+    MAX_PRESENTATION_SIZE, MAX_SLOTS, Principal, PrincipalList, PrincipalSet, SecurityError,
+    Subject, Term,
 };
 
 /// The parts of a credential, borrowed from a credential or a launch.
@@ -21,21 +21,20 @@ pub(crate) struct CredentialParts<'a> {
     pub(crate) native: &'a [u8],
 }
 
-/// Counts the ids one pattern lists, an `AllBut` part's excluded ids included.
-fn pattern_ids(pattern: &Pattern) -> usize {
-    pattern
-        .domains()
+/// Counts the ids one set names, an `AllBut` part's excluded ids included.
+fn set_ids(set: &PrincipalSet) -> usize {
+    set.domains()
         .map(|(_, part)| {
-            let (DomainPattern::Listed(ids) | DomainPattern::AllBut(ids)) = part;
+            let (IdSet::Listed(ids) | IdSet::AllBut(ids)) = part;
             ids.len()
         })
         .sum()
 }
 
 impl<'a> CredentialParts<'a> {
-    /// The sets, other than patterns, that the credential holds: its term's binding, then each
-    /// slot's identities and deny-only memberships.
-    pub(crate) fn sets(self) -> impl Iterator<Item = &'a PrincipalSet> {
+    /// The principal lists the credential holds: its term's binding, then each slot's
+    /// identities and deny-only memberships.
+    pub(crate) fn principal_lists(self) -> impl Iterator<Item = &'a PrincipalList> {
         core::iter::once(&self.term.binding).chain(
             self.slots
                 .iter()
@@ -43,13 +42,13 @@ impl<'a> CredentialParts<'a> {
         )
     }
 
-    /// The ids the credential's patterns and sets list in total (see [`MAX_CREDENTIAL_IDS`]).
+    /// The ids the credential's sets and lists hold in total (see [`MAX_CREDENTIAL_IDS`]).
     /// Slot owners and groups are not counted.
     pub(crate) fn id_count(self) -> usize {
         [&self.term.owners, &self.term.groups, &self.term.grantable]
             .into_iter()
-            .map(pattern_ids)
-            .chain(self.sets().map(PrincipalSet::len))
+            .map(set_ids)
+            .chain(self.principal_lists().map(PrincipalList::len))
             .sum()
     }
 
@@ -100,8 +99,8 @@ impl Credential {
     ///
     /// The credential holds between one and [`MAX_SLOTS`] slots and at most [`MAX_NATIVE_SIZE`]
     /// bytes of native data; its term is valid (see [`Term::validate`]), names no `UNMAPPED`
-    /// principal and admits every slot, and no slot names an `UNMAPPED` principal; its patterns
-    /// and sets list at most [`MAX_CREDENTIAL_IDS`] ids, and it encodes in at most
+    /// principal and admits every slot, and no slot names an `UNMAPPED` principal; its sets
+    /// and lists hold at most [`MAX_CREDENTIAL_IDS`] ids, and it encodes in at most
     /// [`MAX_CREDENTIAL_SIZE`] bytes; and if it has a user, every slot holds the user, which the
     /// term offers as an owner choice and holds in `grantable`.
     pub fn validate(&self) -> Result<(), SecurityError> {
