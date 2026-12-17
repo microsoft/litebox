@@ -35,6 +35,10 @@ impl DmaRegion {
         Some(Self { va, pa, len, hal })
     }
 
+    pub(crate) fn capacity(&self) -> usize {
+        self.len
+    }
+
     pub fn pa(&self) -> u64 {
         self.pa
     }

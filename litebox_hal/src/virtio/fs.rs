@@ -136,8 +136,9 @@ struct Reply {
 /// it is in flight.
 struct Regions {
     request: DmaRegion,
-    /// A request's payload, or a large reply's body.
-    payload: DmaRegion,
+    hal: &'static dyn Hal,
+    /// High-water mark for writes and large replies. Never resized while posted.
+    payload: Option<DmaRegion>,
     /// A reply's header, then a small body in the next page.
     reply: DmaRegion,
     oneway: DmaRegion,
@@ -148,16 +149,35 @@ impl Regions {
         let region = |len| DmaRegion::new(hal, len).ok_or(Error::OutOfMemory);
         Ok(Self {
             request: region(MAX_REQUEST_SIZE)?,
-            payload: region(MAX_PAYLOAD_SIZE)?,
+            hal,
+            payload: None,
             reply: region(PAGE_SIZE + MAX_SMALL_REPLY_SIZE)?,
             oneway: region(MAX_ONEWAY_SIZE)?,
         })
     }
 
+    fn reserve_payload(&mut self, required: usize) -> Option<&DmaRegion> {
+        if self
+            .payload
+            .as_ref()
+            .is_none_or(|buf| buf.capacity() < required)
+        {
+            // No outstanding request or valid reply. Release the old block
+            // first so the buddy allocator can coalesce it for the larger one.
+            self.payload = None;
+            self.payload = DmaRegion::new(self.hal, required.next_power_of_two());
+        }
+        self.payload.as_ref()
+    }
+
+    fn reserved_payload(&self) -> &DmaRegion {
+        self.payload.as_ref().expect("reserved before posting")
+    }
+
     fn body(&self, at: BodyAt) -> (&DmaRegion, usize) {
         match at {
             BodyAt::Small => (&self.reply, PAGE_SIZE),
-            BodyAt::Payload => (&self.payload, 0),
+            BodyAt::Payload => (self.reserved_payload(), 0),
         }
     }
 }
@@ -187,33 +207,47 @@ impl VirtioFs {
         hal: &'static dyn Hal,
         interrupt: Option<MsiMessage>,
     ) -> Vec<Result<Self, Error>> {
-        super::find_pci_devices(DEVICE_TYPE)
-            .map(|function| {
+        Self::probe_matching(hal, interrupt, &mut super::Discovery::default(), |_| true)
+    }
+
+    pub(crate) fn probe_matching(
+        hal: &'static dyn Hal,
+        interrupt: Option<MsiMessage>,
+        discovery: &mut super::Discovery,
+        wanted: impl Fn(&[u8]) -> bool,
+    ) -> Vec<Result<Self, Error>> {
+        core::iter::from_fn(|| discovery.take(DEVICE_TYPE))
+            .filter_map(|function| {
                 PciTransport::new(hal, function, interrupt)
-                    .and_then(|transport| Self::bring_up(hal, transport))
+                    .and_then(|transport| Self::bring_up(hal, transport, &wanted))
+                    .transpose()
             })
             .collect()
     }
 
-    /// Does the fallible work that gives the device no memory first, then
-    /// sets up the queues (see [`setup_queues`]).
-    fn bring_up(hal: &'static dyn Hal, transport: PciTransport) -> Result<Self, Error> {
+    /// Check the same tag that will be used for mounting, before allocating
+    /// DMA buffers or giving the device any queues.
+    fn bring_up(
+        hal: &'static dyn Hal,
+        transport: PciTransport,
+        wanted: impl FnOnce(&[u8]) -> bool,
+    ) -> Result<Option<Self>, Error> {
         let event_index = transport.init(F_RING_EVENT_IDX)? & F_RING_EVENT_IDX != 0;
-        let setup = || -> Result<_, Error> {
-            let tag = read_tag(&transport)?;
-            let regions = Regions::new(hal)?;
-            let (hiprio, requests) = setup_queues(hal, &transport)?;
-            Ok((tag, hiprio, requests, regions))
-        };
-        let (tag, hiprio, requests, regions) = setup().inspect_err(|_| transport.fail())?;
-        Ok(Self::start(
+        let tag = read_tag(&transport).inspect_err(|_| transport.fail())?;
+        if !wanted(&tag) {
+            transport.reset()?;
+            return Ok(None);
+        }
+        let regions = Regions::new(hal).inspect_err(|_| transport.fail())?;
+        let (hiprio, requests) = setup_queues(hal, &transport).inspect_err(|_| transport.fail())?;
+        Ok(Some(Self::start(
             transport,
             tag,
             hiprio,
             requests,
             regions,
             event_index,
-        ))
+        )))
     }
 
     fn start(
@@ -259,19 +293,24 @@ impl VirtioFs {
         Some(Shared::new(&self.regions.request, 0, MAX_REQUEST_SIZE))
     }
 
-    /// For the next request's payload; `None` while a request is in flight.
+    /// For the next request's payload; `None` while a request is in flight
+    /// or if the payload allocation fails.
     pub fn payload(&mut self) -> Option<Shared<'_>> {
         if self.in_flight.is_some() {
             return None;
         }
         self.reply = None;
-        Some(Shared::new(&self.regions.payload, 0, MAX_PAYLOAD_SIZE))
+        // Callers stage writes before reporting their length, so they need
+        // the full negotiated window. Reads know their exact limit up front.
+        let buffer = self.regions.reserve_payload(MAX_PAYLOAD_SIZE)?;
+        Some(Shared::new(buffer, 0, MAX_PAYLOAD_SIZE))
     }
 
     /// Queues the first `request` bytes of [`Self::request`], then the first
     /// `payload` bytes of [`Self::payload`], with room for a reply body of
     /// `room` bytes (at most [`MAX_PAYLOAD_SIZE`], or, with a payload,
-    /// [`MAX_SMALL_REPLY_SIZE`]); false if a request is in flight.
+    /// [`MAX_SMALL_REPLY_SIZE`]); false if a request is in flight or a
+    /// required payload buffer could not be allocated. Neither posts a chain.
     ///
     /// Offer no more room than the largest valid reply: devices may fill all
     /// of it.
@@ -303,6 +342,13 @@ impl VirtioFs {
             BodyAt::Payload => MAX_PAYLOAD_SIZE,
         };
         assert!(room <= max_room, "a reply's body fits");
+        // A write may already have staged its bytes through `payload()`.
+        // Reserve before touching the queue, including for large reads.
+        if (payload > 0 || room > MAX_SMALL_REPLY_SIZE)
+            && self.regions.reserve_payload(payload.max(room)).is_none()
+        {
+            return false;
+        }
         let regions = &*self.regions;
         let mut chain = [Buffer {
             pa: 0,
@@ -320,7 +366,7 @@ impl VirtioFs {
         };
         push(regions.request.pa(), request, false);
         if payload > 0 {
-            push(regions.payload.pa(), payload, false);
+            push(regions.reserved_payload().pa(), payload, false);
         }
         // Not cleared: a stale header the device claims to have written is
         // the last request's, which the caller tells apart (FUSE's `unique`).
@@ -503,9 +549,13 @@ fn read_tag(transport: &PciTransport) -> Result<Vec<u8>, Error> {
         .device_config()
         .filter(|config| config.len() >= CONFIG_LEN)
         .ok_or(bad)?;
+    // Reuse the tag buffer across generation retries.
+    let mut tag = alloc::vec![0; TAG_LEN];
     for _ in 0..CONFIG_READS {
         let generation = transport.config_generation();
-        let mut tag: Vec<u8> = (0..TAG_LEN).map(|i| config.read_u8(i)).collect();
+        for (i, byte) in tag.iter_mut().enumerate() {
+            *byte = config.read_u8(i);
+        }
         let queues = config.read_u32(NUM_REQUEST_QUEUES);
         if transport.config_generation() != generation {
             continue;
@@ -562,7 +612,7 @@ mod tests {
         );
         assert_eq!(
             (data.pa, data.len, data.device_writes),
-            (device.regions.payload.pa(), 3, false)
+            (device.regions.payload.as_ref().unwrap().pa(), 3, false)
         );
         assert_eq!(
             (header.pa, header.len, header.device_writes),
@@ -583,6 +633,66 @@ mod tests {
         assert!(device.request().is_some());
     }
 
+    #[test]
+    fn read_window_grows_only_between_requests_and_is_reused() {
+        let registers = Registers::new();
+        let mut device = device(&registers);
+        let mut previous = None;
+        for (slot, room, capacity) in [(0, 4097, 8192), (1, 65536, 65536), (2, 8192, 65536)] {
+            assert!(device.transmit(4, 0, room, true));
+            assert!(device.payload().is_none());
+            assert!(!device.transmit(4, 0, MAX_PAYLOAD_SIZE, true));
+            let chain = device.requests.device_chain(slot).unwrap();
+            let buffer = device.regions.reserved_payload();
+            assert_eq!(buffer.capacity(), capacity);
+            assert_eq!(chain[2].pa, buffer.pa());
+            assert_eq!(chain[2].len, u32_of(room));
+            if slot == 2 {
+                assert_eq!(previous, Some(buffer.pa()));
+            }
+            previous = Some(buffer.pa());
+            device_returns(&device.requests, slot, chain_head(&device, slot), 16);
+            assert_eq!(device.receive(), Some(16));
+        }
+        assert_eq!(device.payload().unwrap().len(), MAX_PAYLOAD_SIZE);
+    }
+
+    #[test]
+    fn failed_payload_allocation_posts_nothing() {
+        use crate::virtio::queue::testing::Exhausted;
+        let registers = Registers::new();
+        let mut device = device(&registers);
+        device.regions.hal = &Exhausted;
+        assert!(device.payload().is_none());
+        assert!(!device.transmit(4, 3, 0, true));
+        assert!(!device.transmit(4, 0, MAX_SMALL_REPLY_SIZE + 1, true));
+        assert!(device.requests.device_chain(0).is_none());
+        assert!(device.transmit(4, 0, MAX_SMALL_REPLY_SIZE, true));
+        assert!(device.requests.device_chain(0).is_some());
+    }
+
+    #[test]
+    fn small_replies_skip_bulk_dma_and_first_write_reuses_staged_bytes() {
+        let registers = Registers::new();
+        let mut device = device(&registers);
+        assert!(device.transmit(4, 0, MAX_SMALL_REPLY_SIZE, true));
+        assert!(device.payload().is_none());
+        device_returns(&device.requests, 0, chain_head(&device, 0), 16);
+        assert_eq!(device.receive(), Some(16));
+        assert!(device.regions.payload.is_none());
+
+        let buffer = device.payload().unwrap();
+        assert_eq!(buffer.len(), MAX_PAYLOAD_SIZE);
+        let pa = buffer.as_ptr() as u64;
+        device_writes(pa, b"abc");
+        assert!(device.transmit(4, 3, 0, true));
+        let chain = device.requests.device_chain(1).unwrap();
+        assert_eq!(chain[1].pa, pa);
+        device_returns(&device.requests, 1, chain_head(&device, 1), 16);
+        assert_eq!(device.receive(), Some(16));
+        assert_eq!(&copy_out(device.payload().unwrap())[..3], b"abc");
+    }
+
     /// A reply shorter than a header has as much of one as the device
     /// reports, and no body.
     #[test]
@@ -595,7 +705,7 @@ mod tests {
             panic!("a chain of 3 buffers: {chain:?}");
         };
         assert_eq!(request.len, 4);
-        assert_eq!(body.pa, device.regions.payload.pa());
+        assert_eq!(body.pa, device.regions.payload.as_ref().unwrap().pa());
         assert_eq!(body.len, u32_of(MAX_PAYLOAD_SIZE));
         assert!(body.device_writes);
         device_writes(header.pa, &[9; 16]);
@@ -678,6 +788,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_unbound_export_never_sets_up_queues() {
+        let registers = Registers::new();
+        configure(&registers, b"unused", 1);
+        // The fake device cannot provide a usable request queue. Filtering
+        // its tag must succeed without even attempting to configure one.
+        assert!(
+            VirtioFs::bring_up(&HeapHal, registers.transport(), |tag| tag == b"selected")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(registers.status(), 0);
+    }
+
     /// The device may access the high-priority queue once it is set up, so
     /// it is reset before that is freed.
     #[test]
@@ -687,7 +811,7 @@ mod tests {
         // The fake device's one queue size register is left at 1 by the
         // high-priority queue: too small for the request queue.
         assert_eq!(
-            VirtioFs::bring_up(&HeapHal, registers.transport()).err(),
+            VirtioFs::bring_up(&HeapHal, registers.transport(), |_| true).err(),
             Some(Error::QueueUnavailable(REQUEST_QUEUE))
         );
         assert_eq!(registers.status(), FAILED, "reset, then failed");

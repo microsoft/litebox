@@ -8,9 +8,10 @@
 
 use crate::dma::Hal;
 use crate::interrupt::InterruptTarget;
+use crate::virtio::Discovery;
 use crate::virtio::console::VirtioConsole;
 use crate::virtio::fs::{Shared, VirtioFs};
-use crate::virtio::net::VirtioNet;
+use crate::virtio::net::{VirtioNet, mediated::MediatedNet};
 use crate::virtio::vsock::VirtioVsock;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -40,6 +41,27 @@ impl ConsoleDevice {
         // Virtio over PCI.
         let device = VirtioConsole::probe(hal, interrupt.msi_message()).transpose()?;
         Ok(device.map(|device| Self(Backend::Virtio(Box::new(device)))))
+    }
+
+    /// Probe a console with both queues left empty for a sandboxed driver.
+    ///
+    /// # Errors
+    ///
+    /// The device cannot be driven.
+    pub fn probe_mediated(
+        hal: &'static dyn Hal,
+        interrupt: InterruptTarget,
+        discovery: &mut Discovery,
+    ) -> Result<Option<crate::virtio::console::mediated::MediatedConsole>, crate::virtio::Error>
+    {
+        let device = VirtioConsole::probe_empty(
+            hal,
+            interrupt.msi_message(),
+            discovery,
+            crate::virtio::Tx::OnDemand,
+        )
+        .transpose()?;
+        Ok(device.map(crate::virtio::console::mediated::MediatedConsole::new))
     }
 
     /// Output to the kernel's UART; receives nothing.
@@ -143,9 +165,27 @@ impl NetworkDevice {
         hal: &'static dyn Hal,
         interrupt: InterruptTarget,
     ) -> Result<Option<Self>, crate::virtio::Error> {
-        // Virtio over PCI.
         let device = VirtioNet::probe(hal, interrupt.msi_message()).transpose()?;
         Ok(device.map(|device| Self(Box::new(device))))
+    }
+
+    /// Arm RX for first input, deferring TX DMA until the first approved output.
+    ///
+    /// # Errors
+    /// The selected network device cannot be driven.
+    pub fn probe_mediated(
+        hal: &'static dyn Hal,
+        interrupt: InterruptTarget,
+        discovery: &mut Discovery,
+    ) -> Result<Option<MediatedNet>, crate::virtio::Error> {
+        let device = VirtioNet::probe_on(
+            hal,
+            interrupt.msi_message(),
+            discovery,
+            crate::virtio::Tx::OnDemand,
+        )
+        .transpose()?;
+        Ok(device.map(MediatedNet::new))
     }
 
     /// Whether the device raises its interrupt; else it must be polled.
@@ -223,8 +263,17 @@ impl FuseDevice {
         hal: &'static dyn Hal,
         interrupt: InterruptTarget,
     ) -> Vec<Result<Self, crate::virtio::Error>> {
-        // Virtio over PCI.
-        VirtioFs::probe_all(hal, interrupt.msi_message())
+        Self::probe_matching(hal, interrupt, &mut Discovery::default(), |_| true)
+    }
+
+    /// Only configure queues and DMA buffers for the requested export tags.
+    pub fn probe_matching(
+        hal: &'static dyn Hal,
+        interrupt: InterruptTarget,
+        discovery: &mut Discovery,
+        wanted: impl Fn(&[u8]) -> bool,
+    ) -> Vec<Result<Self, crate::virtio::Error>> {
+        VirtioFs::probe_matching(hal, interrupt.msi_message(), discovery, wanted)
             .into_iter()
             .map(|device| device.map(|device| Self(Box::new(device))))
             .collect()
@@ -388,6 +437,27 @@ impl VsockDevice {
     /// Whether the device raises its interrupt; else it must be polled.
     pub fn interrupts(&self) -> bool {
         self.0.transport().interrupts()
+    }
+
+    /// Bring up just the hardware queues for an isolated stream driver.
+    ///
+    /// # Errors
+    /// The device cannot be driven.
+    pub fn probe_mediated(
+        hal: &'static dyn Hal,
+        interrupt: InterruptTarget,
+        discovery: &mut Discovery,
+    ) -> Result<Option<crate::virtio::vsock::mediated::queues::MediatedVsock>, crate::virtio::Error>
+    {
+        use crate::virtio::vsock::{Hardware, mediated::queues::MediatedVsock};
+        let device = Hardware::probe(
+            hal,
+            interrupt.msi_message(),
+            discovery,
+            crate::virtio::Tx::OnDemand,
+        )
+        .transpose()?;
+        Ok(device.map(|hw| MediatedVsock::new(Box::new(hw))))
     }
 
     /// See [`VirtioVsock::take_request`].

@@ -285,6 +285,20 @@ pub(crate) mod testing {
     use alloc::boxed::Box;
     use core::ptr::NonNull;
 
+    pub(in crate::virtio) struct Exhausted;
+    // Safety: never returns memory or mappings.
+    unsafe impl Hal for Exhausted {
+        fn dma_alloc(&self, _: usize) -> Option<(NonNull<u8>, u64)> {
+            None
+        }
+        unsafe fn dma_dealloc(&self, _: NonNull<u8>, _: usize) {
+            unreachable!()
+        }
+        unsafe fn map_mmio(&self, _: u64, _: usize) -> Option<Mmio> {
+            None
+        }
+    }
+
     /// Heap memory, with physical = virtual addresses.
     pub(in crate::virtio) struct HeapHal;
 

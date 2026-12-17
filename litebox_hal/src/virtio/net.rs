@@ -12,6 +12,8 @@
 //! frame fits one buffer. Nothing blocks; the device interrupts as it
 //! returns buffers in either direction.
 
+pub mod mediated;
+
 use super::Error;
 use super::buffers::Buffers;
 use super::pci::PciTransport;
@@ -65,14 +67,32 @@ impl VirtioNet {
         hal: &'static dyn Hal,
         interrupt: Option<MsiMessage>,
     ) -> Option<Result<Self, Error>> {
-        let function = super::find_pci_devices(DEVICE_TYPE).next()?;
-        Some(
-            PciTransport::new(hal, function, interrupt)
-                .and_then(|transport| Self::bring_up(hal, transport)),
+        Self::probe_on(
+            hal,
+            interrupt,
+            &mut super::Discovery::default(),
+            super::Tx::Eager,
         )
     }
 
-    fn bring_up(hal: &'static dyn Hal, transport: PciTransport) -> Result<Self, Error> {
+    pub(crate) fn probe_on(
+        hal: &'static dyn Hal,
+        interrupt: Option<MsiMessage>,
+        discovery: &mut super::Discovery,
+        tx: super::Tx,
+    ) -> Option<Result<Self, Error>> {
+        let function = discovery.take(DEVICE_TYPE)?;
+        Some(
+            PciTransport::new(hal, function, interrupt)
+                .and_then(|transport| Self::bring_up(hal, transport, tx)),
+        )
+    }
+
+    fn bring_up(
+        hal: &'static dyn Hal,
+        transport: PciTransport,
+        tx: super::Tx,
+    ) -> Result<Self, Error> {
         let features = transport.init(F_MAC)?;
         let mac = match transport.device_config() {
             Some(config) if features & F_MAC != 0 && config.len() >= 6 => {
@@ -84,26 +104,37 @@ impl VirtioNet {
             let receive = transport.setup_queue(hal, RECEIVE_QUEUE, RECEIVE_BUFFERS)?;
             let transmit = transport.setup_queue(hal, TRANSMIT_QUEUE, TRANSMIT_BUFFERS)?;
             let receive_buffers = Buffers::new(hal, &receive, RECEIVE_BUFFERS, BUFFER_SIZE)?;
-            let transmit_buffers = Buffers::new(hal, &transmit, TRANSMIT_BUFFERS, BUFFER_SIZE)?;
+            let transmit_buffers =
+                Buffers::allocate(hal, &transmit, TRANSMIT_BUFFERS, BUFFER_SIZE, tx)?;
             Ok((receive, receive_buffers, transmit, transmit_buffers))
         };
-        let (mut receive, mut receive_buffers, transmit, transmit_buffers) =
+        let (receive, receive_buffers, transmit, transmit_buffers) =
             setup().inspect_err(|_| transport.fail())?;
-        // After DRIVER_OK: Cloud Hypervisor starts a vhost-user queue at its available index, past
-        // the buffers posted before.
+        // Post only after DRIVER_OK: Cloud Hypervisor starts a vhost-user
+        // queue at its available index, past the buffers posted before.
         transport.start();
-        while let Some(buffer) = receive_buffers.free.pop() {
-            receive_buffers.post(&mut receive, buffer, BUFFER_SIZE, true);
-        }
-        transport.notify(&receive);
-        Ok(Self {
+        let mut device = Self {
             transport,
             mac,
             receive,
             receive_buffers,
             transmit,
             transmit_buffers,
-        })
+        };
+        device.post_receive(device.receive_buffers.free.len());
+        Ok(device)
+    }
+
+    fn post_receive(&mut self, count: usize) {
+        let size = self.receive_buffers.size();
+        for _ in 0..count {
+            let slot = self.receive_buffers.free.pop().expect("reserved RX slot");
+            self.receive_buffers
+                .post(&mut self.receive, slot, size, true);
+        }
+        if count != 0 {
+            self.transport.notify(&self.receive);
+        }
     }
 
     pub fn transport(&self) -> &PciTransport {
@@ -132,11 +163,20 @@ impl VirtioNet {
     ///
     /// If `frame` is longer than [`MAX_FRAME_SIZE`].
     pub fn transmit(&mut self, frame: &[u8]) -> bool {
-        assert!(frame.len() <= MAX_FRAME_SIZE, "oversized frame");
-        self.reclaim_transmitted();
-        let Some(buffer) = self.transmit_buffers.free.pop() else {
+        let Some(buffer) = self.stage(frame) else {
             return false;
         };
+        self.transmit_buffers
+            .post(&mut self.transmit, buffer, HEADER_SIZE + frame.len(), false);
+        self.transport.notify(&self.transmit);
+        true
+    }
+
+    /// Reserves and fills a slot without making it available to the device.
+    fn stage(&mut self, frame: &[u8]) -> Option<u16> {
+        assert!(frame.len() <= MAX_FRAME_SIZE, "oversized frame");
+        self.reclaim_transmitted();
+        let buffer = self.transmit_buffers.free.pop()?;
         let len = HEADER_SIZE + frame.len();
         let destination = self.transmit_buffers.ptr(buffer, 0, len);
         // Safety: a free buffer, which the device does not access; `len`
@@ -149,10 +189,7 @@ impl VirtioNet {
                 frame.len(),
             );
         }
-        self.transmit_buffers
-            .post(&mut self.transmit, buffer, len, false);
-        self.transport.notify(&self.transmit);
-        true
+        Some(buffer)
     }
 
     /// The next frame's length, its bytes copied into `frame` (truncated);
@@ -164,15 +201,18 @@ impl VirtioNet {
             .checked_sub(HEADER_SIZE)
             .filter(|len| (1..=MAX_FRAME_SIZE).contains(len))
             .unwrap_or(0);
+        self.deliver(buffer, HEADER_SIZE, len, frame);
+        self.post_receive(1);
+        Some(len)
+    }
+
+    /// Copies the selected range of a completed slot, then releases it.
+    fn deliver(&mut self, buffer: u16, offset: usize, len: usize, frame: &mut [u8]) {
         let n = len.min(frame.len());
-        let source = self.receive_buffers.ptr(buffer, HEADER_SIZE, n);
+        let source = self.receive_buffers.ptr(buffer, offset, n);
         // Safety: the device returned the buffer; `len` bytes of frame
         // follow the header in it.
         unsafe { core::ptr::copy_nonoverlapping(source, frame.as_mut_ptr(), n) };
-        let size = self.receive_buffers.size();
-        self.receive_buffers
-            .post(&mut self.receive, buffer, size, true);
-        self.transport.notify(&self.receive);
-        Some(len)
+        self.receive_buffers.free.push(buffer);
     }
 }

@@ -14,6 +14,7 @@
 //! by the driver before use.
 
 mod buffers;
+pub(crate) use buffers::Tx;
 pub mod console;
 pub mod fs;
 pub mod net;
@@ -21,19 +22,125 @@ pub mod pci;
 pub mod queue;
 pub mod vsock;
 
+use crate::pci::{Bus0, Function};
+
 const PCI_VENDOR: u16 = 0x1af4;
+
+fn device_type(id: u32, subsystem: impl FnOnce() -> u16) -> Option<u16> {
+    let [a, b, c, d] = id.to_le_bytes();
+    if u16::from_le_bytes([a, b]) != PCI_VENDOR {
+        return None;
+    }
+    match u16::from_le_bytes([c, d]) {
+        0x1000..=0x103f => Some(subsystem()),
+        modern => modern.checked_sub(0x1040),
+    }
+}
+
+/// A boot-local scan of virtio PCI identities. Only walk as far as the
+/// requested function, retaining earlier matches for the other probes.
+/// No BARs or capabilities are touched until the caller selects a device.
+pub struct Discovery {
+    bus: Bus0,
+    // One entry per bus-0 device/function. Virtio type zero is reserved.
+    pending: [u16; 256],
+}
+
+impl Default for Discovery {
+    fn default() -> Self {
+        Self {
+            bus: Bus0::default(),
+            pending: [0; 256],
+        }
+    }
+}
+
+impl Discovery {
+    pub(crate) fn take(&mut self, wanted: u16) -> Option<Function> {
+        let devices = self.bus.by_ref().filter_map(|(function, id)| {
+            device_type(id, || function.subsystem_id()).map(|kind| (kind, function))
+        });
+        Self::take_from(&mut self.pending, devices, wanted)
+    }
+
+    fn take_from(
+        pending: &mut [u16; 256],
+        devices: impl Iterator<Item = (u16, Function)>,
+        wanted: u16,
+    ) -> Option<Function> {
+        assert_ne!(wanted, 0);
+        if let Some(i) = pending.iter().position(|&kind| kind == wanted) {
+            pending[i] = 0;
+            return Some(Function::from_slot(u8::try_from(i).unwrap()));
+        }
+        for (kind, function) in devices {
+            if kind == wanted {
+                return Some(function);
+            }
+            pending[usize::from(function.slot())] = kind;
+        }
+        None
+    }
+}
 
 /// The virtio functions of type `device_type` on bus 0. Modern-only device
 /// IDs are 0x1040 + type; transitional ones (0x1000..=0x103f) give the type
 /// in the subsystem ID.
 pub fn find_pci_devices(device_type: u16) -> impl Iterator<Item = crate::pci::Function> {
-    crate::pci::functions().filter(move |function| {
-        let device_id = function.device_id();
-        function.vendor_id() == PCI_VENDOR
-            && (device_id == 0x1040 + device_type
-                || ((0x1000..=0x103f).contains(&device_id)
-                    && function.subsystem_id() == device_type))
+    Bus0::default().filter_map(move |(function, id)| {
+        (self::device_type(id, || function.subsystem_id()) == Some(device_type)).then_some(function)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_transitional_virtio_reads_the_subsystem_id() {
+        let unexpected = || panic!("unexpected subsystem read");
+        assert_eq!(device_type(0x1041_1af4, unexpected), Some(1));
+        assert_eq!(device_type(0x1040_1af4, unexpected), Some(0));
+        assert_eq!(device_type(0x1000_1af4, || 19), Some(19));
+        assert_eq!(device_type(0x103f_1af4, || 26), Some(26));
+        assert_eq!(device_type(0x1000_8086, unexpected), None);
+        assert_eq!(device_type(0x0fff_1af4, unexpected), None);
+    }
+
+    #[test]
+    fn probe_order_does_not_change_bus_order_or_lose_shares() {
+        let at = |device| Function {
+            device,
+            function: 0,
+        };
+        let mut devices = [
+            (26, at(0)),
+            (1, at(1)),
+            (26, at(2)),
+            (3, at(3)),
+            (26, at(4)),
+        ]
+        .into_iter();
+        let mut pending = [0; 256];
+        assert_eq!(
+            Discovery::take_from(&mut pending, &mut devices, 3),
+            Some(at(3))
+        );
+        assert_eq!(devices.len(), 1);
+        assert_eq!(
+            Discovery::take_from(&mut pending, &mut devices, 1),
+            Some(at(1))
+        );
+        assert_eq!(devices.len(), 1);
+        assert_eq!(Discovery::take_from(&mut pending, &mut devices, 19), None);
+        for index in [0, 2, 4] {
+            assert_eq!(
+                Discovery::take_from(&mut pending, &mut devices, 26),
+                Some(at(index))
+            );
+        }
+        assert_eq!(Discovery::take_from(&mut pending, &mut devices, 26), None);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

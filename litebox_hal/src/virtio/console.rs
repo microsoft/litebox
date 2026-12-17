@@ -30,6 +30,8 @@ use crate::dma::Hal;
 use crate::interrupt::MsiMessage;
 use alloc::collections::VecDeque;
 
+pub mod mediated;
+
 const DEVICE_TYPE: u16 = 3;
 const RECEIVE_QUEUE: u16 = 0;
 const TRANSMIT_QUEUE: u16 = 1;
@@ -71,14 +73,38 @@ impl VirtioConsole {
         hal: &'static dyn Hal,
         interrupt: Option<MsiMessage>,
     ) -> Option<Result<Self, Error>> {
-        let function = super::find_pci_devices(DEVICE_TYPE).next()?;
+        Self::probe_empty(
+            hal,
+            interrupt,
+            &mut super::Discovery::default(),
+            super::Tx::Eager,
+        )
+        .map(|result| {
+            result.map(|mut device| {
+                device.post_receive(device.receive_buffers.free.len());
+                device
+            })
+        })
+    }
+
+    pub(crate) fn probe_empty(
+        hal: &'static dyn Hal,
+        interrupt: Option<MsiMessage>,
+        discovery: &mut super::Discovery,
+        tx: super::Tx,
+    ) -> Option<Result<Self, Error>> {
+        let function = discovery.take(DEVICE_TYPE)?;
         Some(
             PciTransport::new(hal, function, interrupt)
-                .and_then(|transport| Self::bring_up(hal, transport)),
+                .and_then(|transport| Self::bring_up(hal, transport, tx)),
         )
     }
 
-    fn bring_up(hal: &'static dyn Hal, transport: PciTransport) -> Result<Self, Error> {
+    fn bring_up(
+        hal: &'static dyn Hal,
+        transport: PciTransport,
+        tx: super::Tx,
+    ) -> Result<Self, Error> {
         transport.init(0)?;
         let setup = || -> Result<_, Error> {
             let receive = transport.setup_queue(hal, RECEIVE_QUEUE, RECEIVE_BUFFERS)?;
@@ -86,7 +112,7 @@ impl VirtioConsole {
             let receive_buffers =
                 Buffers::new(hal, &receive, RECEIVE_BUFFERS, RECEIVE_BUFFER_SIZE)?;
             let transmit_buffers =
-                Buffers::new(hal, &transmit, TRANSMIT_BUFFERS, TRANSMIT_BUFFER_SIZE)?;
+                Buffers::allocate(hal, &transmit, TRANSMIT_BUFFERS, TRANSMIT_BUFFER_SIZE, tx)?;
             Ok((receive, receive_buffers, transmit, transmit_buffers))
         };
         let (receive, receive_buffers, transmit, transmit_buffers) =
@@ -98,19 +124,14 @@ impl VirtioConsole {
         ))
     }
 
-    /// Turns the transmit interrupt off, lends the device every receive
-    /// buffer, and starts it.
+    /// Starts with empty queues and transmit interrupts off.
     fn start(
         transport: PciTransport,
-        (mut receive, mut receive_buffers): (VirtQueue, Buffers),
+        (receive, receive_buffers): (VirtQueue, Buffers),
         (mut transmit, transmit_buffers): (VirtQueue, Buffers),
     ) -> Self {
         transmit.disable_interrupts();
-        while let Some(buffer) = receive_buffers.free.pop() {
-            receive_buffers.post(&mut receive, buffer, RECEIVE_BUFFER_SIZE, true);
-        }
         transport.start();
-        transport.notify(&receive);
         Self {
             transport,
             receive,
@@ -122,12 +143,24 @@ impl VirtioConsole {
         }
     }
 
+    fn post_receive(&mut self, count: usize) {
+        for _ in 0..count {
+            let buffer = self.receive_buffers.free.pop().expect("free RX slot");
+            self.receive_buffers
+                .post(&mut self.receive, buffer, RECEIVE_BUFFER_SIZE, true);
+        }
+        if count != 0 {
+            self.transport.notify(&self.receive);
+        }
+    }
+
     pub fn transport(&self) -> &PciTransport {
         &self.transport
     }
 
     /// Takes back the transmit buffers the device returned: whether one is
     /// free, and if so, turns the transmit interrupt off.
+    #[inline(never)] // Shared by readiness, staging, and shutdown draining.
     fn reclaim_transmitted(&mut self) -> bool {
         while let Some((buffer, _)) = self.transmit_buffers.take_used(&mut self.transmit) {
             self.transmit_buffers.free.push(buffer);
@@ -160,20 +193,10 @@ impl VirtioConsole {
     pub fn write(&mut self, bytes: &[u8]) -> usize {
         self.reclaim_transmitted();
         let mut written = 0;
-        while written < bytes.len() {
-            let Some(buffer) = self.transmit_buffers.free.pop() else {
-                // Arms the interrupt; goes on if the device returned a buffer
-                // meanwhile.
-                if self.arm_room_interrupt() {
-                    continue;
-                }
+        for chunk in bytes.chunks(TRANSMIT_BUFFER_SIZE) {
+            let Some(buffer) = self.stage(chunk) else {
                 break;
             };
-            let chunk = &bytes[written..];
-            let chunk = &chunk[..chunk.len().min(TRANSMIT_BUFFER_SIZE)];
-            let destination = self.transmit_buffers.ptr(buffer, 0, chunk.len());
-            // Safety: a free buffer, which the device does not access.
-            unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), destination, chunk.len()) };
             self.transmit_buffers
                 .post(&mut self.transmit, buffer, chunk.len(), false);
             written += chunk.len();
@@ -182,6 +205,18 @@ impl VirtioConsole {
             self.transport.notify(&self.transmit);
         }
         written
+    }
+
+    /// Reserve one buffer, arming and rechecking for completions if full.
+    fn stage(&mut self, chunk: &[u8]) -> Option<u16> {
+        if self.transmit_buffers.free.is_empty() && !self.arm_room_interrupt() {
+            return None;
+        }
+        let buffer = self.transmit_buffers.free.pop()?;
+        let destination = self.transmit_buffers.ptr(buffer, 0, chunk.len());
+        // Safety: a free buffer, which the device does not access.
+        unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), destination, chunk.len()) };
+        Some(buffer)
     }
 
     /// Whether the device took all output queued so far: it returned every transmit buffer.
@@ -199,8 +234,13 @@ impl VirtioConsole {
     /// Copies received bytes into `output`; returns how many.
     pub fn read(&mut self, output: &mut [u8]) -> usize {
         self.collect_received();
+        let read = self.read_ready(output);
+        self.post_receive(self.receive_buffers.free.len());
+        read
+    }
+
+    fn read_ready(&mut self, output: &mut [u8]) -> usize {
         let mut read = 0;
-        let mut reposted = false;
         while read < output.len() {
             let Some(&(buffer, len)) = self.received.front() else {
                 break;
@@ -214,13 +254,8 @@ impl VirtioConsole {
             if self.received_offset == len {
                 self.received.pop_front();
                 self.received_offset = 0;
-                self.receive_buffers
-                    .post(&mut self.receive, buffer, RECEIVE_BUFFER_SIZE, true);
-                reposted = true;
+                self.receive_buffers.free.push(buffer);
             }
-        }
-        if reposted {
-            self.transport.notify(&self.receive);
         }
         read
     }
@@ -248,16 +283,20 @@ mod tests {
     use crate::virtio::queue::testing::{HeapHal, Registers, device_returns};
 
     /// A console on `registers` with 4 transmit buffers, started.
-    fn console(registers: &Registers) -> VirtioConsole {
-        let queue = |index, size| {
+    pub(super) fn console(registers: &Registers) -> VirtioConsole {
+        console_with_tx(registers, crate::virtio::Tx::Eager)
+    }
+
+    pub(super) fn console_with_tx(registers: &Registers, mode: crate::virtio::Tx) -> VirtioConsole {
+        let queue = |index, size, backing| {
             let queue = VirtQueue::new(&HeapHal, index, 4, 0).unwrap();
-            let buffers = Buffers::new(&HeapHal, &queue, 4, size).unwrap();
+            let buffers = Buffers::allocate(&HeapHal, &queue, 4, size, backing).unwrap();
             (queue, buffers)
         };
         VirtioConsole::start(
             registers.transport(),
-            queue(RECEIVE_QUEUE, RECEIVE_BUFFER_SIZE),
-            queue(TRANSMIT_QUEUE, TRANSMIT_BUFFER_SIZE),
+            queue(RECEIVE_QUEUE, RECEIVE_BUFFER_SIZE, crate::virtio::Tx::Eager),
+            queue(TRANSMIT_QUEUE, TRANSMIT_BUFFER_SIZE, mode),
         )
     }
 

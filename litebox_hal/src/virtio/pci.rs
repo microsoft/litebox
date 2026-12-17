@@ -8,7 +8,7 @@ use super::Error;
 use super::queue::VirtQueue;
 use crate::dma::{Hal, Mmio};
 use crate::interrupt::MsiMessage;
-use crate::pci::{self, Function, MemoryBar};
+use crate::pci::{self, Function};
 
 const CAP_VENDOR_SPECIFIC: u8 = 0x09;
 
@@ -17,7 +17,6 @@ const F_VERSION_1: u64 = 1 << 32;
 
 /// `virtio_pci_cap` fields, from the capability's offset.
 mod cap {
-    pub const CFG_TYPE: u8 = 3;
     pub const BAR: u8 = 4;
     pub const OFFSET: u8 = 8;
     pub const LENGTH: u8 = 12;
@@ -75,36 +74,39 @@ struct Locations {
     common: Option<Location>,
     notify: Option<(Location, u32)>,
     device: Option<Location>,
+    msix: Option<pci::Msix>,
 }
 
 impl Locations {
     fn read(function: Function) -> Self {
         let mut found = Self::default();
-        function.for_each_capability(|offset, id| {
-            // Every field read must be inside configuration space.
-            if id != CAP_VENDOR_SPECIFIC || offset.checked_add(cap::LEN).is_none() {
-                return;
-            }
-            let location = Location {
-                bar: function.read_u8(offset + cap::BAR),
-                offset: function.read_u32(offset + cap::OFFSET),
-                length: function.read_u32(offset + cap::LENGTH),
-            };
-            match function.read_u8(offset + cap::CFG_TYPE) {
-                cap::COMMON => {
-                    found.common.get_or_insert(location);
-                }
-                cap::NOTIFY => {
-                    let multiplier = function.read_u32(offset + cap::NOTIFY_OFF_MULTIPLIER);
-                    found.notify.get_or_insert((location, multiplier));
-                }
-                cap::DEVICE => {
-                    found.device.get_or_insert(location);
-                }
-                _ => {}
+        found.msix = function.capabilities(|offset, id, [_, cfg_type]| {
+            if id == CAP_VENDOR_SPECIFIC {
+                found.record(offset, cfg_type, |at| function.read_u32(at));
             }
         });
         found
+    }
+
+    fn record(&mut self, offset: u8, cfg_type: u8, read: impl Fn(u8) -> u32) {
+        // Every field read must be inside configuration space. Only read
+        // bodies of structures we use, and only the first of each kind.
+        if offset.checked_add(cap::LEN).is_none() {
+            return;
+        }
+        let location = || Location {
+            bar: read(offset + cap::BAR).to_le_bytes()[0],
+            offset: read(offset + cap::OFFSET),
+            length: read(offset + cap::LENGTH),
+        };
+        match cfg_type {
+            cap::COMMON if self.common.is_none() => self.common = Some(location()),
+            cap::NOTIFY if self.notify.is_none() => {
+                self.notify = Some((location(), read(offset + cap::NOTIFY_OFF_MULTIPLIER)));
+            }
+            cap::DEVICE if self.device.is_none() => self.device = Some(location()),
+            _ => {}
+        }
     }
 }
 
@@ -132,15 +134,15 @@ impl PciTransport {
         interrupt: Option<MsiMessage>,
     ) -> Result<Self, Error> {
         let locations = Locations::read(function);
-        let mut bars = [None::<MemoryBar>; 6];
+        let mut bars = pci::Bars::default();
         let mut map = |location: Location, what, min_len: usize| -> Result<Mmio, Error> {
             let bad = Error::BadStructure(what);
-            let slot = bars.get_mut(usize::from(location.bar)).ok_or(bad)?;
-            let bar = match *slot {
-                Some(bar) => bar,
-                // Safety: the driver does not access the BARs yet.
-                None => *slot.insert(unsafe { function.memory_bar(location.bar) }.ok_or(bad)?),
-            };
+            // Safety: the driver does not access the BARs yet.
+            let bar = bars
+                .get(location.bar, || unsafe {
+                    function.memory_bar(location.bar)
+                })
+                .ok_or(bad)?;
             let (offset, length) = (u64::from(location.offset), u64::from(location.length));
             // Fields are up to 4 bytes, naturally aligned; BARs are aligned
             // to their size, so this aligns the addresses too.
@@ -161,9 +163,12 @@ impl PciTransport {
             .map(|device| map(device, "device", 0))
             .transpose()?;
         // Safety: the driver does not access the BARs yet; the message is the
-        // caller's interrupt.
-        let interrupts =
-            interrupt.is_some_and(|message| unsafe { function.enable_msix(hal, message) });
+        // caller's interrupt. Both the capability and BARs are from this function.
+        let interrupts = interrupt
+            .zip(locations.msix)
+            .is_some_and(|(message, msix)| unsafe {
+                function.enable_msix_at(hal, message, msix, &mut bars)
+            });
         let command = (function.command() | pci::COMMAND_MEMORY_SPACE | pci::COMMAND_BUS_MASTER)
             | pci::COMMAND_INTX_DISABLE;
         // Safety: decodes the BARs firmware assigned; DMA only goes where the
@@ -331,6 +336,27 @@ impl PciTransport {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    #[test]
+    fn only_selected_capability_bodies_are_read() {
+        let mut locations = super::Locations::default();
+        let skip = |_| panic!("unused capability body");
+        locations.record(0x40, 3, skip);
+        locations.record(0xfc, super::cap::NOTIFY, skip);
+        locations.record(0x60, super::cap::NOTIFY, |at| match at {
+            0x64 => 0x1234_0002,
+            0x68 => 512,
+            0x6c => 128,
+            0x70 => 4,
+            _ => unreachable!(),
+        });
+        locations.record(0x80, super::cap::NOTIFY, skip);
+        let (notify, multiplier) = locations.notify.unwrap();
+        assert_eq!(
+            (notify.bar, notify.offset, notify.length, multiplier),
+            (2, 512, 128, 4)
+        );
+    }
 
     pub(in crate::virtio) use super::common::{DEVICE_STATUS, LEN as COMMON_LEN};
     pub(in crate::virtio) use super::status::{DRIVER_OK, FAILED};

@@ -23,9 +23,9 @@
 //! The host is not trusted. A packet (header and payload in one buffer) is
 //! copied out of DMA memory once, then checked, and dropped if malformed, or
 //! resets its connection. Received data is copied out at once, so control
-//! packets never wait behind unread data; the host may send at most
-//! `RX_CAPACITY` unread bytes per connection (its credit), else the
-//! connection is reset. Resets for packets on no connection are bounded
+//! packets never wait behind unread data. Exceeding the receive credit
+//! (64 KiB per native connection, 128 KiB for [`mediated`]) resets the
+//! connection. Resets for packets on no connection are bounded
 //! (`MAX_RESETS`). Each look at the device takes at most a queue's worth of
 //! returned buffers per queue, as a device can return them as fast as they
 //! are lent back ([`VirtioVsock::take_backlog`]).
@@ -35,6 +35,8 @@
 //! connection ([`VirtioVsock::close`]) stays until the host resets it, so
 //! the host gets an orderly end; its user forgets it then, or after a
 //! timeout of its own.
+
+pub mod mediated;
 
 use super::Error;
 use super::buffers::Buffers;
@@ -66,8 +68,7 @@ const TX_BUFFERS: u16 = 16;
 const EVENT_SIZE: usize = 4;
 const EVENT_BUFFERS: u16 = 4;
 
-/// The received data, not yet consumed, that the host may send on a
-/// connection: the `buf_alloc` of every packet the driver sends.
+/// Receive credit per connection for the native driver.
 const RX_CAPACITY: u32 = 64 * 1024;
 /// `VMADDR_CID_HOST`: the only peer.
 const HOST_CID: u64 = 2;
@@ -82,7 +83,7 @@ const CONFIG_READS: usize = 8;
 /// Connections, requested by either end, live, or gone but not yet
 /// forgotten, at once:
 /// what bounds the memory the host can make the driver hold (each has up to
-/// `RX_CAPACITY` bytes of received data).
+/// one receive window of unread data).
 pub const MAX_CONNECTIONS: usize = 32;
 
 /// Of [`MAX_CONNECTIONS`], those the user asked for (connecting, live, or
@@ -196,9 +197,11 @@ struct Connection {
     peer: Peer,
     /// `SHUTDOWN_*` flags this end sent, or is to send.
     shutdown: u32,
-    /// Received, not yet read; at most [`RX_CAPACITY`] bytes, and as much
-    /// capacity (see [`make_room`]).
+    /// Native receive storage, bounded by the stream's window (see [`make_room`]).
     rx: VecDeque<u8>,
+    /// Unread credit, including when `mediated` keeps the bytes in ring 0
+    /// and this state machine sees only their lengths.
+    unread: usize,
     /// Bytes read, ever (wrapping).
     fwd_cnt: u32,
     /// The `fwd_cnt` the peer last got.
@@ -216,6 +219,7 @@ impl Connection {
             peer,
             shutdown: 0,
             rx: VecDeque::new(),
+            unread: 0,
             fwd_cnt: 0,
             reported_fwd_cnt: 0,
             tx_cnt: 0,
@@ -224,24 +228,33 @@ impl Connection {
     }
 }
 
-/// Makes room in `rx` for `len` more bytes, within [`RX_CAPACITY`]: its
-/// capacity doubles as it fills, but never past that; false if the bytes do
-/// not fit, or memory ran out.
-fn make_room(rx: &mut VecDeque<u8>, len: usize) -> bool {
-    let max = RX_CAPACITY as usize;
-    let needed = rx.len() + len;
+/// Grow a byte queue geometrically without exceeding its direction's limit.
+fn make_room(queue: &mut VecDeque<u8>, len: usize, limit: u32) -> bool {
+    let max = limit as usize;
+    let needed = queue.len() + len;
     needed <= max
-        && (needed <= rx.capacity()
-            || rx
-                .try_reserve_exact(needed.max(2 * rx.capacity()).min(max) - rx.len())
+        && (needed <= queue.capacity()
+            || queue
+                .try_reserve_exact(needed.max(2 * queue.capacity()).min(max) - queue.len())
                 .is_ok())
+}
+
+/// Copy a prefix in at most two slices, without rotating a wrapped queue.
+fn read_buffer(rx: &mut VecDeque<u8>, output: &mut [u8]) -> usize {
+    let len = output.len().min(rx.len());
+    let (front, back) = rx.as_slices();
+    let split = front.len().min(len);
+    output[..split].copy_from_slice(&front[..split]);
+    output[split..len].copy_from_slice(&back[..len - split]);
+    rx.drain(..len);
+    len
 }
 
 /// The connections' protocol: packets in, packets out. Its user accepts or
 /// refuses requests, connects to the host, reads and writes stream data, and
 /// ends connections; the transport sends what [`Self::next_control`] and
 /// [`Self::data_header`] give it.
-struct Stream {
+struct Stream<const WINDOW: u32> {
     guest_cid: u64,
     /// At most [`MAX_CONNECTIONS`].
     connections: BTreeMap<ConnectionId, Connection>,
@@ -252,7 +265,7 @@ struct Stream {
     resets: VecDeque<Header>,
 }
 
-impl Stream {
+impl<const WINDOW: u32> Stream<WINDOW> {
     fn new(guest_cid: u64) -> Self {
         Self {
             guest_cid,
@@ -270,7 +283,7 @@ impl Stream {
             dst_port: id.host_port.into(),
             ty: TYPE_STREAM.into(),
             op: op.into(),
-            buf_alloc: RX_CAPACITY.into(),
+            buf_alloc: WINDOW.into(),
             ..Header::default()
         }
     }
@@ -287,6 +300,23 @@ impl Stream {
         let Ok((header, rest)) = Header::read_from_prefix(packet) else {
             return;
         };
+        self.receive_header(header, rest.len(), |rx, len| {
+            if !make_room(rx, len, WINDOW) {
+                return false;
+            }
+            rx.extend(&rest[..len]);
+            true
+        });
+    }
+
+    /// The native driver saves the payload here. The sandboxed one reports
+    /// acceptance of this slot, leaving the bytes in the kernel.
+    fn receive_header(
+        &mut self,
+        header: Header,
+        available: usize,
+        save: impl FnOnce(&mut VecDeque<u8>, usize) -> bool,
+    ) {
         if header.ty != TYPE_STREAM
             || header.dst_cid != self.guest_cid
             || header.src_cid != HOST_CID
@@ -297,9 +327,9 @@ impl Stream {
         let phase = self.connections.get(&id).map(|connection| connection.phase);
         let payload = usize::try_from(header.len.get())
             .ok()
-            .and_then(|len| rest.get(..len));
+            .filter(|&len| len <= available);
         match (phase, payload) {
-            (Some(Phase::Live), Some(payload)) => self.receive_on_connection(id, &header, payload),
+            (Some(Phase::Live), Some(len)) => self.receive_on_connection(id, &header, len, save),
             // Never answered, even if malformed.
             (Some(Phase::Live | Phase::Requested | Phase::Connecting), _)
                 if header.op == op::RST =>
@@ -315,7 +345,13 @@ impl Stream {
         }
     }
 
-    fn receive_on_connection(&mut self, id: ConnectionId, header: &Header, payload: &[u8]) {
+    fn receive_on_connection(
+        &mut self,
+        id: ConnectionId,
+        header: &Header,
+        len: usize,
+        save: impl FnOnce(&mut VecDeque<u8>, usize) -> bool,
+    ) {
         let Some(connection) = self.live(id) else {
             return;
         };
@@ -329,8 +365,8 @@ impl Stream {
                 if peer.shutdown & SHUTDOWN_SEND != 0 {
                     self.reset(id);
                 } else if connection.shutdown & SHUTDOWN_RCV == 0 {
-                    if make_room(&mut connection.rx, payload.len()) {
-                        connection.rx.extend(payload);
+                    if len <= WINDOW as usize - connection.unread && save(&mut connection.rx, len) {
+                        connection.unread += len;
                     } else {
                         self.reset(id);
                     }
@@ -624,26 +660,26 @@ impl Stream {
                 || connection.shutdown & SHUTDOWN_RCV != 0;
             return if ended { None } else { Some(0) };
         }
-        let len = output.len().min(connection.rx.len());
-        let (front, back) = connection.rx.as_slices();
-        let split = front.len().min(len);
-        output[..split].copy_from_slice(&front[..split]);
-        output[split..len].copy_from_slice(&back[..len - split]);
-        connection.rx.drain(..len);
-        #[expect(clippy::cast_possible_truncation, reason = "at most RX_CAPACITY")]
+        let len = read_buffer(&mut connection.rx, output);
+        Self::consume(connection, len);
+        Some(len)
+    }
+
+    fn consume(connection: &mut Connection, len: usize) {
+        connection.unread -= len;
+        #[expect(clippy::cast_possible_truncation, reason = "at most WINDOW bytes")]
         let consumed = len as u32;
         connection.fwd_cnt = connection.fwd_cnt.wrapping_add(consumed);
         let unreported = connection.fwd_cnt.wrapping_sub(connection.reported_fwd_cnt);
         // Also once emptied, as Linux does (`SO_RCVLOWAT`): a sender may cap
-        // what it has in flight below `RX_CAPACITY` (Linux caps it at its own
+        // what it has in flight below `WINDOW` (Linux caps it at its own
         // buffer size, e.g., `SO_VM_SOCKETS_BUFFER_SIZE`), and then waits
         // for an update before half of it is read.
         if connection.phase == Phase::Live
-            && (unreported >= RX_CAPACITY / 2 || (connection.rx.is_empty() && unreported != 0))
+            && (unreported >= WINDOW / 2 || (connection.unread == 0 && unreported != 0))
         {
             connection.pending.credit_update = true;
         }
-        Some(len)
     }
 
     /// What reads and writes on connection `id` would do now; `tx_free` is
@@ -660,7 +696,7 @@ impl Stream {
             };
         };
         ConnectionStatus {
-            readable: !connection.rx.is_empty(),
+            readable: connection.unread != 0,
             host_sending_ended: connection.phase == Phase::Gone
                 || connection.peer.shutdown & SHUTDOWN_SEND != 0,
             writable,
@@ -672,7 +708,7 @@ impl Stream {
     fn is_closed(&self, id: ConnectionId) -> bool {
         self.connections
             .get(&id)
-            .is_none_or(|connection| connection.phase == Phase::Gone && connection.rx.is_empty())
+            .is_none_or(|connection| connection.phase == Phase::Gone && connection.unread == 0)
     }
 
     /// Shuts down this end's `flags` (`SHUTDOWN_*`) of live connection `id`,
@@ -711,6 +747,16 @@ impl Stream {
 /// buffers, which the device may still access (receive and event buffers
 /// are always posted).
 pub struct VirtioVsock {
+    hardware: Hardware,
+    stream: Stream<RX_CAPACITY>,
+    /// See [`Self::take_backlog`].
+    backlog: bool,
+}
+
+/// Exclusive owner of the PCI transport and all memory lent to it. The
+/// mediated path needs this object, not a second native stream engine.
+pub(crate) struct Hardware {
+    guest_cid: u64,
     transport: PciTransport,
     rx: ManuallyDrop<VirtQueue>,
     rx_buffers: ManuallyDrop<Buffers>,
@@ -718,11 +764,8 @@ pub struct VirtioVsock {
     tx_buffers: ManuallyDrop<Buffers>,
     event: ManuallyDrop<VirtQueue>,
     event_buffers: ManuallyDrop<Buffers>,
-    stream: Stream,
     /// A received packet, copied out of DMA memory.
     scratch: Vec<u8>,
-    /// See [`Self::take_backlog`].
-    backlog: bool,
 }
 
 impl VirtioVsock {
@@ -737,14 +780,43 @@ impl VirtioVsock {
         hal: &'static dyn Hal,
         interrupt: Option<MsiMessage>,
     ) -> Option<Result<Self, Error>> {
-        let function = super::find_pci_devices(DEVICE_TYPE).next()?;
+        Hardware::probe(
+            hal,
+            interrupt,
+            &mut super::Discovery::default(),
+            super::Tx::Eager,
+        )
+        .map(|result| result.map(Self::new))
+    }
+
+    fn new(hardware: Hardware) -> Self {
+        Self {
+            stream: Stream::new(hardware.guest_cid),
+            hardware,
+            backlog: false,
+        }
+    }
+}
+
+impl Hardware {
+    pub(crate) fn probe(
+        hal: &'static dyn Hal,
+        interrupt: Option<MsiMessage>,
+        discovery: &mut super::Discovery,
+        mode: super::Tx,
+    ) -> Option<Result<Self, Error>> {
+        let function = discovery.take(DEVICE_TYPE)?;
         Some(
             PciTransport::new(hal, function, interrupt)
-                .and_then(|transport| Self::bring_up(hal, transport)),
+                .and_then(|transport| Self::bring_up(hal, transport, mode)),
         )
     }
 
-    fn bring_up(hal: &'static dyn Hal, transport: PciTransport) -> Result<Self, Error> {
+    fn bring_up(
+        hal: &'static dyn Hal,
+        transport: PciTransport,
+        mode: super::Tx,
+    ) -> Result<Self, Error> {
         transport.init(0)?;
         let setup = || -> Result<_, Error> {
             let guest_cid = guest_cid(&transport)?;
@@ -752,7 +824,7 @@ impl VirtioVsock {
             let tx = transport.setup_queue(hal, TX_QUEUE, TX_BUFFERS)?;
             let event = transport.setup_queue(hal, EVENT_QUEUE, EVENT_BUFFERS)?;
             let rx_buffers = Buffers::new(hal, &rx, RX_BUFFERS, BUFFER_SIZE)?;
-            let tx_buffers = Buffers::new(hal, &tx, TX_BUFFERS, BUFFER_SIZE)?;
+            let tx_buffers = Buffers::allocate(hal, &tx, TX_BUFFERS, BUFFER_SIZE, mode)?;
             let event_buffers = Buffers::new(hal, &event, EVENT_BUFFERS, EVENT_SIZE)?;
             Ok((
                 guest_cid,
@@ -783,19 +855,20 @@ impl VirtioVsock {
             tx_buffers: ManuallyDrop::new(tx_buffers),
             event: ManuallyDrop::new(event),
             event_buffers: ManuallyDrop::new(event_buffers),
-            stream: Stream::new(guest_cid),
+            guest_cid,
             scratch: vec![0; BUFFER_SIZE],
-            backlog: false,
         })
     }
+}
 
+impl VirtioVsock {
     pub fn transport(&self) -> &PciTransport {
-        &self.transport
+        &self.hardware.transport
     }
 
     /// The guest's CID, which the host connects to.
     pub fn guest_cid(&self) -> u64 {
-        self.stream.guest_cid
+        self.hardware.guest_cid
     }
 
     /// The next connection the host requested; the caller must
@@ -856,7 +929,7 @@ impl VirtioVsock {
         let mut budget = self.stream.send_budget(id)?;
         let mut written = 0;
         while written < bytes.len() && budget > 0 {
-            let Some(&buffer) = self.tx_buffers.free.last() else {
+            let Some(&buffer) = self.hardware.tx_buffers.free.last() else {
                 break;
             };
             let chunk = &bytes[written..];
@@ -864,13 +937,13 @@ impl VirtioVsock {
             let Some(header) = self.stream.data_header(id, chunk.len()) else {
                 break;
             };
-            self.tx_buffers.free.pop();
-            self.post(buffer, header, chunk);
+            self.hardware.tx_buffers.free.pop();
+            self.hardware.post(buffer, header, chunk);
             written += chunk.len();
             budget -= chunk.len();
         }
         if written != 0 {
-            self.transport.notify(&self.tx);
+            self.hardware.transport.notify(&self.hardware.tx);
         }
         self.send_control();
         Some(written)
@@ -904,7 +977,8 @@ impl VirtioVsock {
     /// What reads and writes on connection `id` would do now, as far as
     /// the device returned what it has (see [`Self::take_backlog`]).
     pub fn status(&self, id: ConnectionId) -> ConnectionStatus {
-        self.stream.status(id, !self.tx_buffers.free.is_empty())
+        self.stream
+            .status(id, !self.hardware.tx_buffers.free.is_empty())
     }
 
     /// Whether connection `id` is gone (reset, shut down both ways, or lost
@@ -925,15 +999,14 @@ impl VirtioVsock {
     /// Takes what the device returned, at most a queue's worth of each kind
     /// (see [`Self::take_backlog`]), and sends what is pending.
     fn poll(&mut self) {
-        let events = self.collect_events();
+        let (events, reset) = self.hardware.collect_events();
+        if let Some(cid) = reset {
+            self.stream.transport_reset(cid);
+        }
         let received = self.collect_received();
         // Bounded without a budget: only buffers lent and not yet returned
         // come back, and none is lent here.
-        let mut returned = 0;
-        while let Some((buffer, _)) = self.tx_buffers.take_used(&mut self.tx) {
-            self.tx_buffers.free.push(buffer);
-            returned += 1;
-        }
+        let returned = self.hardware.reclaim_tx();
         self.backlog |= events != 0 || received != 0 || returned != 0;
         self.send_control();
     }
@@ -945,11 +1018,26 @@ impl VirtioVsock {
     /// look took yet (e.g., past a look's budget).
     pub fn take_backlog(&mut self) -> bool {
         let took = core::mem::take(&mut self.backlog);
-        took || self.rx.has_used() || self.tx.has_used() || self.event.has_used()
+        took || self.hardware.pending()
+    }
+}
+
+impl Hardware {
+    fn pending(&self) -> bool {
+        self.rx.has_used() || self.tx.has_used() || self.event.has_used()
     }
 
-    /// Takes returned event buffers: how many.
-    fn collect_events(&mut self) -> usize {
+    fn reclaim_tx(&mut self) -> usize {
+        let mut returned = 0;
+        while let Some((buffer, _)) = self.tx_buffers.take_used(&mut self.tx) {
+            self.tx_buffers.free.push(buffer);
+            returned += 1;
+        }
+        returned
+    }
+
+    /// Takes returned event buffers: how many, and the new CID on a reset.
+    fn collect_events(&mut self) -> (usize, Option<u64>) {
         let mut transport_reset = false;
         let taken = self.event_buffers.recycle_used(
             &mut self.event,
@@ -972,21 +1060,25 @@ impl VirtioVsock {
         }
         // Once however many the device reported.
         if transport_reset {
-            let guest_cid = guest_cid(&self.transport).unwrap_or_else(|_| {
+            if let Ok(cid) = guest_cid(&self.transport) {
+                self.guest_cid = cid;
+            } else {
                 litebox_util_log::warn!("vsock transport reset to an invalid guest CID");
-                self.stream.guest_cid
-            });
-            self.stream.transport_reset(guest_cid);
+            }
+            return (taken, Some(self.guest_cid));
         }
-        taken
+        (taken, None)
     }
+}
 
+impl VirtioVsock {
     /// Takes returned receive buffers: how many.
     fn collect_received(&mut self) -> usize {
-        let scratch = &mut self.scratch;
+        let hw = &mut self.hardware;
+        let scratch = &mut hw.scratch;
         let stream = &mut self.stream;
-        let taken = self.rx_buffers.recycle_used(
-            &mut self.rx,
+        let taken = hw.rx_buffers.recycle_used(
+            &mut hw.rx,
             usize::from(RX_BUFFERS),
             BUFFER_SIZE,
             |buffers, buffer, len| {
@@ -1008,7 +1100,7 @@ impl VirtioVsock {
             },
         );
         if taken != 0 {
-            self.transport.notify(&self.rx);
+            hw.transport.notify(&hw.rx);
         }
         taken
     }
@@ -1017,19 +1109,22 @@ impl VirtioVsock {
     /// rest wait.
     fn send_control(&mut self) {
         let mut sent = false;
-        while let Some(&buffer) = self.tx_buffers.free.last() {
+        let hw = &mut self.hardware;
+        while let Some(&buffer) = hw.tx_buffers.free.last() {
             let Some(header) = self.stream.next_control() else {
                 break;
             };
-            self.tx_buffers.free.pop();
-            self.post(buffer, header, &[]);
+            hw.tx_buffers.free.pop();
+            hw.post(buffer, header, &[]);
             sent = true;
         }
         if sent {
-            self.transport.notify(&self.tx);
+            hw.transport.notify(&hw.tx);
         }
     }
+}
 
+impl Hardware {
     /// Lends a free transmit buffer, holding `header` and `payload`, to the
     /// device.
     fn post(&mut self, buffer: u16, header: Header, payload: &[u8]) {
@@ -1049,7 +1144,7 @@ impl VirtioVsock {
     }
 }
 
-impl Drop for VirtioVsock {
+impl Drop for Hardware {
     fn drop(&mut self) {
         if self.transport.reset().is_err() {
             return;
@@ -1100,10 +1195,12 @@ mod tests {
     use alloc::boxed::Box;
     use core::ptr::NonNull;
 
-    const GUEST: u64 = 7;
+    type Stream = super::Stream<RX_CAPACITY>;
+
+    pub(super) const GUEST: u64 = 7;
     const PORT: u32 = 1024;
     const PEER: u32 = 50000;
-    const ID: ConnectionId = id(PORT, PEER);
+    pub(super) const ID: ConnectionId = id(PORT, PEER);
 
     const fn id(guest_port: u32, host_port: u32) -> ConnectionId {
         ConnectionId {
@@ -1113,7 +1210,7 @@ mod tests {
     }
 
     /// A packet from the host on connection `id`.
-    fn on(id: ConnectionId, op: u16) -> Header {
+    pub(super) fn on(id: ConnectionId, op: u16) -> Header {
         Header {
             src_cid: U64::new(HOST_CID),
             dst_cid: U64::new(GUEST),
@@ -1126,7 +1223,7 @@ mod tests {
         }
     }
 
-    fn from_host(op: u16) -> Header {
+    pub(super) fn from_host(op: u16) -> Header {
         on(ID, op)
     }
 
@@ -1137,7 +1234,7 @@ mod tests {
         }
     }
 
-    fn packet(header: Header, payload: &[u8]) -> Vec<u8> {
+    pub(super) fn packet(header: Header, payload: &[u8]) -> Vec<u8> {
         let mut packet = header.as_bytes().to_vec();
         packet.extend_from_slice(payload);
         packet
@@ -2067,14 +2164,14 @@ mod tests {
     /// The test, playing the device: its registers, in heap memory, and by
     /// queue index, the next available entry to take and used entry to fill.
     /// A driver brought up on it must be dropped first (declared after it).
-    struct Device {
+    pub(super) struct Device {
         registers: NonNull<[u64; REGISTER_WORDS]>,
         next_avail: [u16; 3],
         next_used: [u16; 3],
     }
 
     impl Device {
-        fn new(guest_cid: u64) -> Self {
+        pub(super) fn new(guest_cid: u64) -> Self {
             let device = Self {
                 registers: NonNull::from(Box::leak(Box::new([0; REGISTER_WORDS]))),
                 next_avail: [0; 3],
@@ -2092,7 +2189,7 @@ mod tests {
             unsafe { Mmio::new(self.registers.cast::<u64>().add(word).cast(), len) }
         }
 
-        fn set_guest_cid(&self, cid: u64) {
+        pub(super) fn set_guest_cid(&self, cid: u64) {
             let config = self.mmio(COMMON_WORDS + 1, 8);
             #[expect(clippy::cast_possible_truncation, reason = "split into words")]
             {
@@ -2106,12 +2203,17 @@ mod tests {
         }
 
         fn bring_up(&self) -> Result<VirtioVsock, Error> {
+            self.hardware(crate::virtio::Tx::Eager)
+                .map(VirtioVsock::new)
+        }
+
+        pub(super) fn hardware(&self, mode: crate::virtio::Tx) -> Result<Hardware, Error> {
             let transport = PciTransport::fake(
                 self.mmio(0, COMMON_LEN),
                 self.mmio(COMMON_WORDS, 8),
                 self.mmio(COMMON_WORDS + 1, 8),
             );
-            VirtioVsock::bring_up(&HeapHal, transport)
+            Hardware::bring_up(&HeapHal, transport, mode)
         }
 
         /// How many buffers the driver made available on `queue` that the
@@ -2145,7 +2247,7 @@ mod tests {
         }
 
         /// Delivers `packet` in the next posted receive buffer: its head.
-        fn deliver(&mut self, driver: &VirtioVsock, packet: &[u8]) -> u16 {
+        pub(super) fn deliver(&mut self, driver: &Hardware, packet: &[u8]) -> u16 {
             let (head, buffer, memory) = self.take(&driver.rx).expect("a receive buffer");
             assert!(buffer.device_writes && packet.len() <= buffer.len as usize);
             // Safety: a buffer the driver lent the device to write, at least
@@ -2156,7 +2258,7 @@ mod tests {
         }
 
         /// Reports event `id` in the next posted event buffer.
-        fn event(&mut self, driver: &VirtioVsock, id: u32) {
+        pub(super) fn event(&mut self, driver: &Hardware, id: u32) {
             let (head, buffer, memory) = self.take(&driver.event).expect("an event buffer");
             assert!(buffer.device_writes && buffer.len as usize == EVENT_SIZE);
             // Safety: a buffer the driver lent the device to write,
@@ -2168,7 +2270,7 @@ mod tests {
         }
 
         /// Takes the packets the driver sent, and returns their buffers.
-        fn sent(&mut self, driver: &VirtioVsock) -> Vec<(Header, Vec<u8>)> {
+        pub(super) fn sent(&mut self, driver: &Hardware) -> Vec<(Header, Vec<u8>)> {
             core::iter::from_fn(|| {
                 let (head, buffer, memory) = self.take(&driver.tx)?;
                 assert!(!buffer.device_writes);
@@ -2186,7 +2288,7 @@ mod tests {
             .collect()
         }
 
-        fn sent_ops(&mut self, driver: &VirtioVsock) -> Vec<u16> {
+        pub(super) fn sent_ops(&mut self, driver: &Hardware) -> Vec<u16> {
             let sent = self.sent(driver);
             sent.iter().map(|(header, _)| header.op.get()).collect()
         }
@@ -2203,10 +2305,10 @@ mod tests {
     /// The driver, brought up on `device`, with connection `ID` accepted.
     fn connected_driver(device: &mut Device) -> VirtioVsock {
         let mut driver = device.bring_up().unwrap();
-        device.deliver(&driver, &packet(from_host(op::REQUEST), &[]));
+        device.deliver(&driver.hardware, &packet(from_host(op::REQUEST), &[]));
         assert_eq!(driver.take_request(), Some(ID));
         assert!(driver.accept(ID));
-        assert_eq!(device.sent_ops(&driver), [op::RESPONSE]);
+        assert_eq!(device.sent_ops(&driver.hardware), [op::RESPONSE]);
         driver
     }
 
@@ -2216,9 +2318,15 @@ mod tests {
         let driver = device.bring_up().unwrap();
         assert_eq!(driver.guest_cid(), GUEST);
         assert_ne!(device.status() & DRIVER_OK, 0);
-        assert_eq!(device.available(&driver.rx), usize::from(RX_BUFFERS));
-        assert_eq!(device.available(&driver.event), usize::from(EVENT_BUFFERS));
-        assert_eq!(device.available(&driver.tx), 0);
+        assert_eq!(
+            device.available(&driver.hardware.rx),
+            usize::from(RX_BUFFERS)
+        );
+        assert_eq!(
+            device.available(&driver.hardware.event),
+            usize::from(EVENT_BUFFERS)
+        );
+        assert_eq!(device.available(&driver.hardware.tx), 0);
         // Dropping the driver resets the device.
         drop(driver);
         assert_eq!(device.status(), 0);
@@ -2237,29 +2345,32 @@ mod tests {
     fn a_receive_buffer_returned_unwritten_replays_nothing() {
         let mut device = Device::new(GUEST);
         let mut driver = device.bring_up().unwrap();
-        device.deliver(&driver, &packet(from_host(op::REQUEST), &[]));
+        device.deliver(&driver.hardware, &packet(from_host(op::REQUEST), &[]));
         assert_eq!(driver.take_request(), Some(ID));
         driver.refuse(ID);
-        assert_eq!(device.sent_ops(&driver), [op::RST]);
+        assert_eq!(device.sent_ops(&driver.hardware), [op::RST]);
         // The request's buffer, lent back last, after one RST per other buffer.
         for _ in 1..RX_BUFFERS {
-            device.deliver(&driver, &packet(from_host(op::RST), &[]));
+            device.deliver(&driver.hardware, &packet(from_host(op::RST), &[]));
         }
-        let (head, _, _) = device.take(&driver.rx).unwrap();
-        device.give_back(&driver.rx, head, HEADER_SIZE);
+        let (head, _, _) = device.take(&driver.hardware.rx).unwrap();
+        device.give_back(&driver.hardware.rx, head, HEADER_SIZE);
         assert_eq!(driver.take_request(), None);
-        assert_eq!(device.sent_ops(&driver), []);
+        assert_eq!(device.sent_ops(&driver.hardware), []);
     }
 
     #[test]
     fn a_delivered_request_is_taken_and_accepted_with_a_response() {
         let mut device = Device::new(GUEST);
         let mut driver = device.bring_up().unwrap();
-        device.deliver(&driver, &packet(from_host(op::REQUEST), &[]));
+        device.deliver(&driver.hardware, &packet(from_host(op::REQUEST), &[]));
         assert_eq!(driver.take_request(), Some(ID));
         // Its buffer is lent back.
-        assert_eq!(device.available(&driver.rx), usize::from(RX_BUFFERS));
-        assert_eq!(device.sent(&driver), []);
+        assert_eq!(
+            device.available(&driver.hardware.rx),
+            usize::from(RX_BUFFERS)
+        );
+        assert_eq!(device.sent(&driver.hardware), []);
         assert!(driver.accept(ID));
         let response = Header {
             src_cid: U64::new(GUEST),
@@ -2271,7 +2382,7 @@ mod tests {
             buf_alloc: U32::new(RX_CAPACITY),
             ..Header::default()
         };
-        assert_eq!(device.sent(&driver), [(response, vec![])]);
+        assert_eq!(device.sent(&driver.hardware), [(response, vec![])]);
     }
 
     #[test]
@@ -2283,7 +2394,7 @@ mod tests {
             .collect();
         let mut sent = Vec::new();
         let mut take_sent = |device: &mut Device, driver: &VirtioVsock| {
-            let packets = device.sent(driver);
+            let packets = device.sent(&driver.hardware);
             for (header, payload) in &packets {
                 assert_eq!(header.op.get(), op::RW);
                 sent.extend_from_slice(payload);
@@ -2298,7 +2409,7 @@ mod tests {
             buf_alloc: U32::new(u32::try_from(2 * MAX_PAYLOAD + 5).unwrap()),
             ..from_host(op::CREDIT_UPDATE)
         };
-        device.deliver(&driver, &packet(credit, &[]));
+        device.deliver(&driver.hardware, &packet(credit, &[]));
         let mut written = driver.write(ID, &data).unwrap();
         assert_eq!(written, 2 * MAX_PAYLOAD + 5);
         assert_eq!(driver.write(ID, &data[written..]), Some(0));
@@ -2312,7 +2423,7 @@ mod tests {
             fwd_cnt: U32::new(u32::try_from(written).unwrap()),
             ..from_host(op::CREDIT_UPDATE)
         };
-        device.deliver(&driver, &packet(credit, &[]));
+        device.deliver(&driver.hardware, &packet(credit, &[]));
         let full = usize::from(TX_BUFFERS) * MAX_PAYLOAD;
         assert_eq!(driver.write(ID, &data[written..]), Some(full));
         written += full;
@@ -2344,17 +2455,17 @@ mod tests {
             len: U32::new(u32::try_from(MAX_PAYLOAD).unwrap()),
             ..from_host(op::RW)
         };
-        device.deliver(&driver, &packet(full, &[7; MAX_PAYLOAD]));
+        device.deliver(&driver.hardware, &packet(full, &[7; MAX_PAYLOAD]));
         let short = Header {
             len: U32::new(5),
             ..from_host(op::RW)
         };
-        device.deliver(&driver, &packet(short, b"hello"));
+        device.deliver(&driver.hardware, &packet(short, b"hello"));
         let mut output = vec![0; 2 * MAX_PAYLOAD];
         assert_eq!(driver.read(ID, &mut output), Some(MAX_PAYLOAD + 5));
         assert_eq!(output[..MAX_PAYLOAD], [7; MAX_PAYLOAD]);
         assert_eq!(&output[MAX_PAYLOAD..][..5], b"hello");
-        let update = device.sent(&driver);
+        let update = device.sent(&driver.hardware);
         assert_eq!(update.len(), 1);
         assert_eq!(
             (update[0].0.op.get(), update[0].0.fwd_cnt.get()),
@@ -2368,18 +2479,21 @@ mod tests {
         let mut device = Device::new(GUEST);
         let mut driver = connected_driver(&mut device);
         // Other events are ignored.
-        device.event(&driver, EVENT_TRANSPORT_RESET + 1);
+        device.event(&driver.hardware, EVENT_TRANSPORT_RESET + 1);
         assert!(!driver.is_closed(ID));
         device.set_guest_cid(GUEST + 1);
-        device.event(&driver, EVENT_TRANSPORT_RESET);
+        device.event(&driver.hardware, EVENT_TRANSPORT_RESET);
         assert!(driver.is_closed(ID));
         assert_eq!(driver.read(ID, &mut [0]), None);
         assert_eq!(driver.guest_cid(), GUEST + 1);
-        assert_eq!(device.sent_ops(&driver), []);
-        assert_eq!(device.available(&driver.event), usize::from(EVENT_BUFFERS));
+        assert_eq!(device.sent_ops(&driver.hardware), []);
+        assert_eq!(
+            device.available(&driver.hardware.event),
+            usize::from(EVENT_BUFFERS)
+        );
         // An invalid CID leaves the old one.
         device.set_guest_cid(0);
-        device.event(&driver, EVENT_TRANSPORT_RESET);
+        device.event(&driver.hardware, EVENT_TRANSPORT_RESET);
         assert_eq!(driver.take_request(), None);
         assert_eq!(driver.guest_cid(), GUEST + 1);
     }
@@ -2392,7 +2506,7 @@ mod tests {
         assert_eq!(driver.take_request(), None);
         assert!(!driver.take_backlog());
         // Returned, then taken.
-        device.deliver(&driver, &packet(from_host(op::REQUEST), &[]));
+        device.deliver(&driver.hardware, &packet(from_host(op::REQUEST), &[]));
         assert!(driver.take_backlog());
         assert_eq!(driver.take_request(), Some(ID));
         assert!(driver.take_backlog());
@@ -2401,10 +2515,10 @@ mod tests {
         // as soon as it is lent back: more than a look's budget.
         let rst = packet(on(id(PORT, 1), op::RST), &[]);
         let heads: Vec<_> = (0..RX_BUFFERS)
-            .map(|_| device.deliver(&driver, &rst))
+            .map(|_| device.deliver(&driver.hardware, &rst))
             .collect();
         for head in heads {
-            device.give_back(&driver.rx, head, rst.len());
+            device.give_back(&driver.hardware.rx, head, rst.len());
         }
         assert_eq!(driver.take_request(), None);
         assert!(driver.take_backlog());
@@ -2414,7 +2528,7 @@ mod tests {
         assert!(!driver.take_backlog());
         // Bogus entries, more than a look skips.
         for _ in 0..2 * (RX_BUFFERS + 1) {
-            device.give_back(&driver.rx, RX_BUFFERS, 0);
+            device.give_back(&driver.hardware.rx, RX_BUFFERS, 0);
         }
         assert!(driver.take_backlog());
         assert_eq!(driver.take_request(), None);
@@ -2428,11 +2542,14 @@ mod tests {
         let mut device = Device::new(GUEST);
         let mut driver = connected_driver(&mut device);
         let request = packet(on(id(PORT, PEER + 1), op::REQUEST), &[]);
-        device.deliver(&driver, &request[..HEADER_SIZE - 1]);
-        device.deliver(&driver, &[]);
+        device.deliver(&driver.hardware, &request[..HEADER_SIZE - 1]);
+        device.deliver(&driver.hardware, &[]);
         assert_eq!(driver.take_request(), None);
-        assert_eq!(device.sent_ops(&driver), []);
-        assert_eq!(device.available(&driver.rx), usize::from(RX_BUFFERS));
+        assert_eq!(device.sent_ops(&driver.hardware), []);
+        assert_eq!(
+            device.available(&driver.hardware.rx),
+            usize::from(RX_BUFFERS)
+        );
         // The connection is untouched.
         assert_eq!(driver.read(ID, &mut [0]), Some(0));
         assert!(!driver.is_closed(ID));
