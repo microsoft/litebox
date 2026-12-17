@@ -368,6 +368,24 @@ int main(int argc, char **argv) {
         }
         return 0;
     }
+    // Binds UDP port 53, prints "listening", and echoes datagrams until killed: unlike Linux, the
+    // VM's broker drops a datagram still waiting for its next hop's MAC address when its socket
+    // closes.
+    if (strcmp(mode, "udp-serve") == 0) {
+        static char datagram[65507];
+        struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(53)};
+        int server = socket(AF_INET, SOCK_DGRAM, 0);
+        if (bind(server, (struct sockaddr *)&addr, sizeof addr)) return 91;
+        dprintf(1, "listening\n");
+        for (;;) {
+            socklen_t size = sizeof addr;
+            ssize_t got =
+                recvfrom(server, datagram, sizeof datagram, 0, (struct sockaddr *)&addr, &size);
+            if (got < 0) return 92;
+            if (sendto(server, datagram, (size_t)got, 0, (struct sockaddr *)&addr, size) != got)
+                return 93;
+        }
+    }
     // Sends "ping" over UDP to each endpoint, from one socket, then prints each reply.
     if (strcmp(mode, "udp") == 0 && argc > 2) {
         int client = socket(AF_INET, SOCK_DGRAM, 0);
