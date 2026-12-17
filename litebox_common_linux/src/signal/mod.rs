@@ -329,6 +329,11 @@ pub const ILL_ILLOPN: i32 = 2;
 
 pub const FPE_INTDIV: i32 = 1;
 
+/// Address not mapped to an object.
+pub const SEGV_MAPERR: i32 = 1;
+/// Invalid permissions for a mapped object.
+pub const SEGV_ACCERR: i32 = 2;
+
 pub const BUS_ADRERR: i32 = 2;
 
 pub const CLD_EXITED: i32 = 1;

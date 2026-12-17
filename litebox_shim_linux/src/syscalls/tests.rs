@@ -17,7 +17,7 @@ use litebox_common_linux::PtRegs;
 use litebox_common_linux::signal::BUS_ADRERR;
 #[cfg(target_arch = "x86_64")]
 use litebox_common_linux::signal::FPE_INTDIV;
-use litebox_common_linux::signal::{ILL_ILLOPN, SI_KERNEL, SiginfoData, Signal};
+use litebox_common_linux::signal::{ILL_ILLOPN, SEGV_MAPERR, SI_KERNEL, SiginfoData, Signal};
 
 extern crate std;
 
@@ -137,6 +137,7 @@ fn exceptions_queue_their_corresponding_signals() {
             FAULT_PC,
         ),
         (Exception::BREAKPOINT, Signal::SIGTRAP, SI_KERNEL, 0),
+        (Exception::PAGE_FAULT, Signal::SIGSEGV, SEGV_MAPERR, 0),
         (
             Exception::INVALID_OPCODE,
             Signal::SIGILL,
@@ -176,17 +177,17 @@ fn exceptions_queue_their_corresponding_signals() {
     };
 
     for (exception, signal, code, addr) in [
-        (Exception::BRK64, Signal::SIGTRAP, Some(SI_KERNEL), 0),
+        (Exception::BRK64, Signal::SIGTRAP, SI_KERNEL, 0),
         (
             Exception::INSTRUCTION_ABORT_LOWER_EL,
             Signal::SIGILL,
-            Some(ILL_ILLOPN),
+            ILL_ILLOPN,
             FAULT_PC,
         ),
         (
             Exception::DATA_ABORT_LOWER_EL,
             Signal::SIGSEGV,
-            None,
+            SEGV_MAPERR,
             FAULT_ADDRESS,
         ),
     ] {
@@ -202,9 +203,7 @@ fn exceptions_queue_their_corresponding_signals() {
         );
 
         let siginfo = task.take_pending_siginfo(signal);
-        if let Some(code) = code {
-            assert_eq!(siginfo.code, code);
-        }
+        assert_eq!(siginfo.code, code);
         let actual_data = siginfo.data.pad;
         let expected_data = SiginfoData::new_addr(addr).pad;
         assert_eq!(actual_data, expected_data);
@@ -240,7 +239,7 @@ fn exceptions_queue_their_corresponding_signals() {
         (
             Exception::STORE_PAGE_FAULT,
             Signal::SIGSEGV,
-            SI_KERNEL,
+            SEGV_MAPERR,
             FAULT_ADDRESS,
         ),
         (
