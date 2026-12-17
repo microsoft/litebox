@@ -4,15 +4,21 @@
 //! Spawning processes, their standard streams, and waiting for them.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_uint};
-use std::fs::{File, OpenOptions};
-use std::io::{self, Read as _, Write as _};
+use std::fs::File;
+use std::io::{self, IoSlice, IoSliceMut, Read as _, Write as _};
 use std::net::Shutdown;
 use std::os::fd::{AsFd as _, AsRawFd, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 use litebox_guest_service_protocol::guest_service::Process;
+use rustix::io::{Errno, retry_on_intr};
+use rustix::net::{
+    self, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
+    SendAncillaryMessage, SendFlags,
+};
+use rustix::process::{Pid, WaitOptions};
+use rustix::termios::Winsize;
 use tokio::io::unix::AsyncFd;
 use tokio::io::{Interest, Ready};
 use ttrpc::Code;
@@ -63,7 +69,7 @@ impl Streams {
     }
 
     pub fn of_terminal(manager: File) -> io::Result<Self> {
-        set_nonblocking(manager.as_raw_fd())?;
+        set_nonblocking(manager.as_fd())?;
         Ok(Self {
             stdin: Some(manager.try_clone()?),
             stdout: manager,
@@ -79,7 +85,7 @@ impl Streams {
             } else {
                 (OwnedFd::from(writer), OwnedFd::from(reader))
             };
-            set_nonblocking(host.as_raw_fd())?;
+            set_nonblocking(host.as_fd())?;
             Ok((File::from(host), child))
         };
         let pipes = (|| Ok::<_, io::Error>((pipe(false)?, pipe(true)?, pipe(true)?)))()
@@ -97,55 +103,42 @@ impl Streams {
     }
 }
 
-fn set_nonblocking(fd: RawFd) -> io::Result<()> {
-    // SAFETY: F_GETFL and F_SETFL take only integers.
-    unsafe {
-        let flags = libc::fcntl(fd, libc::F_GETFL);
-        if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
+fn set_nonblocking(fd: BorrowedFd<'_>) -> io::Result<()> {
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+
+    fcntl_setfl(fd, fcntl_getfl(fd)? | OFlags::NONBLOCK)?;
     Ok(())
 }
 
 fn open_terminal(process: &Process) -> io::Result<(Streams, ChildStdio)> {
     let (manager, subsidiary) = new_terminal(process.rows, process.columns)?;
-    set_nonblocking(manager.as_raw_fd())?;
-    let streams = Streams {
-        stdin: Some(manager.try_clone()?),
-        stdout: manager,
-        stderr: None,
-    };
-    Ok((streams, ChildStdio::Terminal(subsidiary)))
+    Ok((
+        Streams::of_terminal(manager)?,
+        ChildStdio::Terminal(subsidiary),
+    ))
+}
+
+/// Used after `clone` too: pass a C string so no path conversion allocates.
+fn open_manager() -> rustix::io::Result<OwnedFd> {
+    use rustix::fs::{Mode, OFlags};
+
+    let flags = OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC;
+    let manager = rustix::fs::open(c"/dev/ptmx", flags, Mode::empty())?;
+    rustix::pty::unlockpt(&manager)?;
+    Ok(manager)
 }
 
 /// Opens a terminal of `/dev/ptmx`, of `rows` and `columns`: its manager and its subsidiary's name.
 pub fn new_terminal(rows: u32, columns: u32) -> io::Result<(File, CString)> {
-    let manager = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NOCTTY)
-        .open("/dev/ptmx")?;
-    let unlocked: c_int = 0;
-    let mut index: c_uint = 0;
-    // SAFETY: TIOCSPTLCK reads an int, and TIOCGPTN writes an unsigned int, at valid pointers.
-    if unsafe { libc::ioctl(manager.as_raw_fd(), libc::TIOCSPTLCK, &raw const unlocked) } < 0
-        || unsafe { libc::ioctl(manager.as_raw_fd(), libc::TIOCGPTN, &raw mut index) } < 0
-    {
-        return Err(io::Error::last_os_error());
-    }
+    let manager = File::from(open_manager()?);
+    let subsidiary = rustix::pty::ptsname(&manager, Vec::new())?;
     set_window_size(&manager, rows, columns)?;
-    let subsidiary = CString::new(format!("/dev/pts/{index}")).map_err(io::Error::other)?;
     Ok((manager, subsidiary))
 }
 
 /// Sets the size of the terminal of `manager`, which signals its foreground process group.
 pub fn set_window_size(manager: &File, rows: u32, columns: u32) -> io::Result<()> {
-    let size = window_size(rows, columns);
-    // SAFETY: TIOCSWINSZ reads a `winsize` at a valid pointer.
-    if unsafe { libc::ioctl(manager.as_raw_fd(), libc::TIOCSWINSZ, &raw const size) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    rustix::termios::tcsetwinsize(manager, window_size(rows, columns))?;
     Ok(())
 }
 
@@ -292,23 +285,6 @@ impl Prepared {
             envp: env_pointers,
         })
     }
-
-    fn exec(&mut self, fds: [RawFd; 3], terminal: Option<*const c_char>, report: RawFd) -> Exec {
-        Exec {
-            program: self.program.as_ptr(),
-            search: self
-                .search
-                .as_ref()
-                .map_or(std::ptr::null(), |search| search.as_ptr()),
-            scratch: self.scratch.as_mut_ptr(),
-            argv: self.argv.as_ptr(),
-            envp: self.envp.as_ptr(),
-            cwd: self.cwd.as_ptr(),
-            fds,
-            terminal,
-            report,
-        }
-    }
 }
 
 pub const MAX_REPORT: usize = 4096;
@@ -361,47 +337,25 @@ fn spawn_with<T>(
     lose_handoff: bool,
 ) -> Result<(Spawned, T), ttrpc::Error> {
     let mut prepared = Prepared::new(process)?;
-    // Where the helper writes a new terminal's name.
-    let mut name = [0_u8; TERMINAL_NAME];
-    let (fds, terminal, new_terminal) = match stdio {
-        ChildStdio::Pipes(fds) => (fds.each_ref().map(AsRawFd::as_raw_fd), None, None),
-        ChildStdio::Terminal(name) => ([-1; 3], Some(name.as_ptr()), None),
-        &ChildStdio::NewTerminal { rows, columns } => {
-            let new = NewTerminal {
-                name: name.as_mut_ptr(),
-                size: window_size(rows, columns),
-            };
-            ([-1; 3], Some(name.as_ptr().cast()), Some(new))
-        }
-    };
     let (mut report, report_writer) = io::pipe().map_err(|error| os_error("pipe", &error))?;
-    let exec = prepared.exec(fds, terminal, report_writer.as_raw_fd());
-    let (pid, pidfd, registered) = match namespaces {
+    let writer = report_writer.as_fd();
+    let spawned = match namespaces {
         Namespaces::Of(init) => {
-            let (go, mut go_writer) = io::pipe().map_err(|error| os_error("pipe", &error))?;
+            let (go, go_writer) = io::pipe().map_err(|error| os_error("pipe", &error))?;
             let (socket, helper_socket) =
                 UnixStream::pair().map_err(|error| os_error("socketpair", &error))?;
-            let mut control = control_buffer();
             let handoff = Handoff {
-                socket: helper_socket.as_raw_fd(),
-                control: control.as_mut_ptr(),
-                go: go.as_raw_fd(),
-                go_writer: go_writer.as_raw_fd(),
+                socket: helper_socket,
+                go,
+                go_writer,
                 lose: lose_handoff,
-                terminal: new_terminal,
             };
-            // SAFETY: as `fork`: the helper makes only async-signal-safe calls on data prepared
-            // above, then exits.
-            let helper = unsafe { clone(libc::SIGCHLD, std::ptr::null_mut()) }
-                .map_err(|error| os_error("clone", &error))?;
-            if helper == 0 {
-                join_and_spawn(init.as_raw_fd(), &exec, &handoff);
-            }
-            drop((go, helper_socket));
+            let (helper, mut go_writer) =
+                spawn_join_helper(init, &mut prepared, stdio, writer, handoff)
+                    .map_err(|error| os_error("clone", &error))?;
             let received = receive(&socket);
             // Unless the reaper reaped it first.
-            // SAFETY: waitpid accepts a null status.
-            unsafe { libc::waitpid(helper, std::ptr::null_mut(), 0) };
+            let _ = wait(helper, true);
             match received {
                 // It runs, now that it can be named; or, without its go, exits without running.
                 Ok(Some((pid, [Some(pidfd), manager]))) => {
@@ -409,10 +363,10 @@ fn spawn_with<T>(
                     go_writer
                         .write_all(&[1])
                         .map_err(|error| os_error("letting the process run", &error))?;
-                    (Some(pid), Some(pidfd), Some(registered))
+                    Some((Spawned { pid, pidfd }, registered))
                 }
                 // The helper failed, as it reported.
-                Ok(None) => (None, None, None),
+                Ok(None) => None,
                 // Without its go, it exits without running.
                 Ok(Some(_)) => return Err(status(Code::INTERNAL, "no pidfd")),
                 Err(error) => return Err(os_error("receiving the process's pidfd", &error)),
@@ -420,20 +374,9 @@ fn spawn_with<T>(
         }
         Namespaces::Shared => {
             let registered = register(None)?;
-            let mut pidfd: c_int = -1;
-            // SAFETY: as `fork`, with a pidfd written to `pidfd`: the child makes only
-            // async-signal-safe calls on data prepared above, then execs or exits.
-            let pid = unsafe { clone(libc::SIGCHLD | libc::CLONE_PIDFD, &raw mut pidfd) }
+            let process = spawn_shared(&mut prepared, stdio, writer)
                 .map_err(|error| os_error("clone", &error))?;
-            if pid == 0 {
-                child(&exec);
-            }
-            // SAFETY: the kernel created this descriptor, which nothing else owns.
-            (
-                Some(pid),
-                Some(unsafe { OwnedFd::from_raw_fd(pidfd) }),
-                Some(registered),
-            )
+            Some((process, registered))
         }
     };
     drop(report_writer);
@@ -441,15 +384,11 @@ fn spawn_with<T>(
     let mut failure = Vec::new();
     let _ = report.read_to_end(&mut failure);
     if failure.is_empty() {
-        let (Some(pid), Some(pidfd), Some(registered)) = (pid, pidfd, registered) else {
-            return Err(status(Code::INTERNAL, "the helper ended without a report"));
-        };
-        return Ok((Spawned { pid, pidfd }, registered));
+        return spawned.ok_or_else(|| status(Code::INTERNAL, "the helper ended without a report"));
     }
-    if let Some(pid) = pid {
+    if let Some((process, _)) = &spawned {
         // Unless the reaper reaped it first.
-        // SAFETY: waitpid accepts a null status.
-        unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+        let _ = wait(process.pid, true);
     }
     Err(reported(&failure, &process.args[0]))
 }
@@ -496,41 +435,10 @@ pub fn create_entry(
     }
     .encode()
     .map_err(|error| status(Code::INTERNAL, format!("cannot encode the setup: {error}")))?;
-    let setup_args = [c"litebox-guest-service", crate::setup::MODE];
-    let argv: Vec<*const c_char> = (setup_args.iter())
-        .map(|arg| arg.as_ptr())
-        .chain([std::ptr::null()])
-        .collect();
-    let envp = [std::ptr::null::<c_char>()];
     let (control, setup_control) =
         UnixStream::pair().map_err(|error| os_error("socketpair", &error))?;
-    let fds = pipes
-        .as_ref()
-        .map(|pipes| pipes.each_ref().map(AsRawFd::as_raw_fd));
-    let mut pidfd: c_int = -1;
-    let flags = libc::SIGCHLD | libc::CLONE_PIDFD | libc::CLONE_NEWPID | libc::CLONE_NEWNS;
-    // SAFETY: as `fork`, with a pidfd written to `pidfd`: the child makes only async-signal-safe
-    // calls on data prepared above, then execs or exits.
-    let pid = unsafe { clone(flags, &raw mut pidfd) }.map_err(|error| os_error("clone", &error))?;
-    if pid == 0 {
-        // SAFETY: these calls take integers, or valid pointers to data that outlives them.
-        unsafe {
-            let report = setup_control.as_raw_fd();
-            for (target, fd) in fds.into_iter().flatten().enumerate() {
-                if libc::dup2(fd, c_int::try_from(target).unwrap_or_default()) < 0 {
-                    fail(report, 2);
-                }
-            }
-            // Open across `execve`.
-            if libc::dup2(report, crate::setup::CONTROL) < 0 {
-                fail(report, SETUP);
-            }
-            libc::execve(root.setup.as_ptr(), argv.as_ptr(), envp.as_ptr());
-            fail(report, SETUP)
-        }
-    }
-    // SAFETY: the kernel created this descriptor, which nothing else owns.
-    let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd) };
+    let Spawned { pid, pidfd } = spawn_setup(root.setup, pipes.as_ref(), setup_control.as_fd())
+        .map_err(|error| os_error("clone", &error))?;
     // Before the spec's write, which a setup that ended would otherwise block, with its socket.
     drop((setup_control, pipes));
     // A setup that failed to start reported it instead; one that waits for the rest fails at EOF.
@@ -596,33 +504,11 @@ pub fn start_entry(mut control: UnixStream, program: &str) -> Result<(), ttrpc::
     Err(reported(&failure, program))
 }
 
-/// [`Prepared`]'s, for the forked child.
-pub struct Exec {
-    program: *const c_char,
-    /// Null if the program names a path.
-    search: *const c_char,
-    scratch: *mut u8,
-    argv: *const *const c_char,
-    envp: *const *const c_char,
-    cwd: *const c_char,
-    /// Unless it has `terminal`.
-    fds: [RawFd; 3],
-    terminal: Option<*const c_char>,
-    report: RawFd,
-}
+/// `/dev/pts/`, a decimal 32-bit index, and a NUL.
+const TERMINAL_NAME: usize = b"/dev/pts/4294967295\0".len();
 
-/// `/dev/pts/` and a 32-bit index.
-const TERMINAL_NAME: usize = 24;
-
-#[derive(Clone, Copy)]
-struct NewTerminal {
-    /// Of [`TERMINAL_NAME`] bytes.
-    name: *mut u8,
-    size: libc::winsize,
-}
-
-fn window_size(rows: u32, columns: u32) -> libc::winsize {
-    libc::winsize {
+fn window_size(rows: u32, columns: u32) -> Winsize {
+    Winsize {
         ws_row: u16::try_from(rows).unwrap_or(u16::MAX),
         ws_col: u16::try_from(columns).unwrap_or(u16::MAX),
         ws_xpixel: 0,
@@ -630,59 +516,141 @@ fn window_size(rows: u32, columns: u32) -> libc::winsize {
     }
 }
 
-/// Opens a terminal of `/dev/ptmx`, writes its subsidiary's name to `name`, and returns its
-/// manager. Async-signal-safe: no formatting.
-///
-/// # Safety
-///
-/// `name` must be writable for [`TERMINAL_NAME`] bytes.
-unsafe fn open_new_terminal(name: *mut u8, size: &libc::winsize) -> Option<c_int> {
-    // SAFETY: these calls take integers, or valid pointers to data that outlives them; `name` is
-    // as the caller ensures.
-    unsafe {
-        let manager = libc::open(
-            c"/dev/ptmx".as_ptr(),
-            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
-        );
-        if manager < 0 {
-            return None;
-        }
-        let unlocked: c_int = 0;
-        let mut index: c_uint = 0;
-        if libc::ioctl(manager, libc::TIOCSPTLCK, &raw const unlocked) < 0
-            || libc::ioctl(manager, libc::TIOCGPTN, &raw mut index) < 0
-            || libc::ioctl(manager, libc::TIOCSWINSZ, std::ptr::from_ref(size)) < 0
-        {
-            return None;
-        }
-        let prefix = b"/dev/pts/";
-        std::ptr::copy_nonoverlapping(prefix.as_ptr(), name, prefix.len());
-        let mut digits = [0_u8; 10];
-        let mut count = 0;
-        loop {
-            digits[count] = b'0' + u8::try_from(index % 10).unwrap_or_default();
-            count += 1;
-            index /= 10;
-            if index == 0 {
-                break;
-            }
-        }
-        for (offset, digit) in digits[..count].iter().rev().enumerate() {
-            name.add(prefix.len() + offset).write(*digit);
-        }
-        name.add(prefix.len() + count).write(0);
-        Some(manager)
+/// Like `new_terminal`, but the forked helper cannot allocate a `CString` with `ptsname`.
+fn open_new_terminal(
+    name: &mut [u8; TERMINAL_NAME],
+    size: Winsize,
+) -> rustix::io::Result<(OwnedFd, &CStr)> {
+    let manager = open_manager()?;
+    let mut index: c_uint = 0;
+    // SAFETY: TIOCGPTN writes one unsigned int to the supplied pointer.
+    if unsafe { libc::ioctl(manager.as_raw_fd(), libc::TIOCGPTN, &raw mut index) } < 0 {
+        let errno = io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO);
+        return Err(Errno::from_raw_os_error(errno));
+    }
+    rustix::termios::tcsetwinsize(&manager, size)?;
+    let prefix = b"/dev/pts/";
+    let index = rustix::path::DecInt::new(index);
+    let digits = index.as_c_str().to_bytes_with_nul();
+    let (path, suffix) = name.split_at_mut(prefix.len());
+    path.copy_from_slice(prefix);
+    suffix[..digits.len()].copy_from_slice(digits);
+    let name = CStr::from_bytes_until_nul(name).map_err(|_| Errno::INVAL)?;
+    Ok((manager, name))
+}
+
+/// Only the parent returns from these launchers. The child must never run a caller's callback.
+fn spawn_shared(
+    prepared: &mut Prepared,
+    stdio: &ChildStdio,
+    report: BorrowedFd<'_>,
+) -> io::Result<Spawned> {
+    // SAFETY: `child` only makes async-signal-safe calls, then execs or exits.
+    match unsafe { clone_with_pidfd(CloneMode::Shared) }? {
+        Some(process) => Ok(process),
+        None => child(prepared, stdio, None, report),
     }
 }
 
-/// Forks with `clone` `flags`, writing a pidfd to `pidfd` with `CLONE_PIDFD`, and returns the
-/// child's pid, or 0 in the child.
+/// The parent keeps only the writer that lets the process run. Dropping the helper's
+/// socket here lets the parent observe EOF if the helper exits without a handoff.
+fn spawn_join_helper(
+    init: BorrowedFd<'_>,
+    prepared: &mut Prepared,
+    stdio: &ChildStdio,
+    report: BorrowedFd<'_>,
+    handoff: Handoff,
+) -> io::Result<(libc::pid_t, io::PipeWriter)> {
+    // SAFETY: `join_and_spawn` makes only async-signal-safe calls and never returns.
+    match unsafe { clone(None) }? {
+        0 => join_and_spawn(init, prepared, stdio, report, handoff),
+        pid => Ok((pid, handoff.go_writer)),
+    }
+}
+
+/// Execs the guest service's setup in new PID and mount namespaces.
+fn spawn_setup(
+    setup: &CStr,
+    pipes: Option<&[OwnedFd; 3]>,
+    report: BorrowedFd<'_>,
+) -> io::Result<Spawned> {
+    let argv = [
+        c"litebox-guest-service".as_ptr(),
+        crate::setup::MODE.as_ptr(),
+        std::ptr::null(),
+    ];
+    let envp = [std::ptr::null::<c_char>()];
+    let fds = pipes.map(|pipes| pipes.each_ref().map(AsRawFd::as_raw_fd));
+    // SAFETY: the child only redirects descriptors, execs or reports failure and exits.
+    if let Some(process) = unsafe { clone_with_pidfd(CloneMode::ContainerInit) }? {
+        return Ok(process);
+    }
+    // SAFETY: the descriptors are borrowed for this call. `setup` and the null-terminated
+    // argument and environment arrays remain valid through execve.
+    unsafe {
+        for (target, fd) in fds.into_iter().flatten().enumerate() {
+            if libc::dup2(fd, c_int::try_from(target).unwrap_or_default()) < 0 {
+                fail(report, 2);
+            }
+        }
+        // Open across `execve`.
+        if libc::dup2(report.as_raw_fd(), crate::setup::CONTROL) < 0 {
+            fail(report, SETUP);
+        }
+        libc::execve(setup.as_ptr(), argv.as_ptr(), envp.as_ptr());
+        fail(report, SETUP)
+    }
+}
+
+/// The only placements for processes that the service tracks through a pidfd.
+enum CloneMode {
+    Shared,
+    ContainerInit,
+    /// The helper's sibling, so the guest service reaps it.
+    NamespaceChild,
+}
+
+/// Returns the child and its pidfd in the parent, and `None` in the child.
 ///
 /// # Safety
 ///
-/// As `fork`: the child may make only async-signal-safe calls until it execs or exits.
-unsafe fn clone(flags: c_int, pidfd: *mut c_int) -> io::Result<libc::pid_t> {
-    // SAFETY: as the caller ensures; without a stack, the child runs on a copy of the caller's.
+/// The child may make only async-signal-safe calls until it execs or exits.
+unsafe fn clone_with_pidfd(mode: CloneMode) -> io::Result<Option<Spawned>> {
+    let mut pidfd = -1;
+    // SAFETY: the caller upholds the post-fork restrictions in the child.
+    let pid = unsafe { clone(Some((mode, &mut pidfd))) }?;
+    if pid == 0 {
+        return Ok(None);
+    }
+    // SAFETY: CLONE_PIDFD created this descriptor in the parent, which now owns it.
+    let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd) };
+    Ok(Some(Spawned { pid, pidfd }))
+}
+
+/// Forks a helper (`None`) or a process with a pidfd. Returns 0 in the child.
+///
+/// # Safety
+///
+/// The child may make only async-signal-safe calls until it execs or exits.
+unsafe fn clone(process: Option<(CloneMode, &mut RawFd)>) -> io::Result<libc::pid_t> {
+    let (flags, pidfd) = match process {
+        None => (libc::SIGCHLD, std::ptr::null_mut()),
+        Some((mode, fd)) => {
+            let placement = match mode {
+                CloneMode::Shared => 0,
+                CloneMode::ContainerInit => libc::CLONE_NEWPID | libc::CLONE_NEWNS,
+                CloneMode::NamespaceChild => libc::CLONE_PARENT,
+            };
+            (
+                libc::SIGCHLD | libc::CLONE_PIDFD | placement,
+                std::ptr::from_mut(fd),
+            )
+        }
+    };
+    // SAFETY: no mode shares memory or the descriptor table, and CLONE_PIDFD always
+    // has a writable slot. The caller controls the child's execution until exec or exit.
     let pid = unsafe {
         libc::syscall(
             libc::SYS_clone,
@@ -702,147 +670,67 @@ unsafe fn clone(flags: c_int, pidfd: *mut c_int) -> io::Result<libc::pid_t> {
 /// How a helper hands the process it creates over to the guest service.
 struct Handoff {
     /// Where it sends the process's pid and pidfd, and a terminal's manager.
-    socket: RawFd,
-    /// See [`control_buffer`].
-    control: *mut libc::cmsghdr,
+    socket: UnixStream,
     /// What the process waits on before it runs, which ends without a byte if the guest service
     /// failed to take it; and the guest service's end, which the helper closes.
-    go: RawFd,
-    go_writer: RawFd,
+    go: io::PipeReader,
+    go_writer: io::PipeWriter,
     /// Whether to skip joining and lose the process before handing it over (see [`spawn_with`]).
     lose: bool,
-    terminal: Option<NewTerminal>,
 }
 
-/// Up to two descriptors'.
-fn control_space() -> usize {
-    // SAFETY: CMSG_SPACE computes a size.
-    let space = unsafe { libc::CMSG_SPACE(c_uint::try_from(2 * size_of::<c_int>()).unwrap_or(8)) };
-    usize::try_from(space).expect("a control message's size fits usize")
+/// The pidfd and, for a terminal, its manager. The helper may only use stack storage.
+const CONTROL_SPACE: usize = rustix::cmsg_space!(ScmRights(2));
+
+/// `rustix` requires this storage for ancillary data and handles all initialization and reads.
+fn control_buffer<const N: usize>() -> [std::mem::MaybeUninit<u8>; N] {
+    [std::mem::MaybeUninit::uninit(); N]
 }
 
-/// A control message's, aligned for its header.
-fn control_buffer() -> Vec<libc::cmsghdr> {
-    // SAFETY: an all-zero header is a valid value.
-    let zeroed = unsafe { std::mem::zeroed() };
-    vec![zeroed; control_space().div_ceil(size_of::<libc::cmsghdr>())]
-}
-
-/// `length` as `T`, a field's type, which differs between C libraries, such as `msghdr`'s
-/// `msg_controllen`: async-signal-safe.
-fn fit<T: TryFrom<usize> + Default>(length: usize) -> T {
-    T::try_from(length).unwrap_or_default()
-}
-
-/// As [`fit`], the other way.
-fn widen<T: TryInto<usize>>(value: T) -> usize {
-    value.try_into().unwrap_or_default()
-}
-
-/// A message of the bytes at `data`, with the control message buffer `control`.
-fn message(data: &mut [u8], iov: &mut libc::iovec, control: *mut libc::cmsghdr) -> libc::msghdr {
-    *iov = libc::iovec {
-        iov_base: data.as_mut_ptr().cast(),
-        iov_len: data.len(),
-    };
-    // SAFETY: an all-zero message is a valid value, whose fields are set below.
-    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
-    message.msg_iov = iov;
-    message.msg_iovlen = 1;
-    message.msg_control = control.cast();
-    message.msg_controllen = fit(control_space());
-    message
-}
-
-/// Sends `data` with up to two descriptors `fds`: async-signal-safe.
-///
-/// # Safety
-///
-/// `control` must be a [`control_buffer`].
-unsafe fn send_fds(
-    socket: RawFd,
-    data: &mut [u8],
-    fds: &[c_int],
-    control: *mut libc::cmsghdr,
-) -> bool {
-    let mut iov = libc::iovec {
-        iov_base: std::ptr::null_mut(),
-        iov_len: 0,
-    };
-    let mut message = message(data, &mut iov, control);
-    let length = size_of_val(fds);
-    // SAFETY: the message's pointers are to buffers that outlive the call; `control` has room for
-    // the fields written.
-    unsafe {
-        if fds.is_empty() {
-            message.msg_control = std::ptr::null_mut();
-            message.msg_controllen = 0;
-        } else {
-            message.msg_controllen = fit(widen(libc::CMSG_SPACE(fit(length))));
-            let header = libc::CMSG_FIRSTHDR(&raw const message);
-            (*header).cmsg_level = libc::SOL_SOCKET;
-            (*header).cmsg_type = libc::SCM_RIGHTS;
-            (*header).cmsg_len = fit(widen(libc::CMSG_LEN(fit(length))));
-            for (index, fd) in fds.iter().enumerate() {
-                (libc::CMSG_DATA(header).add(index * size_of::<c_int>()))
-                    .cast::<c_int>()
-                    .write_unaligned(*fd);
-            }
-        }
-        usize::try_from(libc::sendmsg(socket, &raw const message, 0)) == Ok(data.len())
+/// Sends `data` with up to two descriptors: async-signal-safe.
+fn send_fds(socket: &UnixStream, data: &[u8], fds: &[BorrowedFd<'_>]) -> rustix::io::Result<()> {
+    let mut space = control_buffer::<CONTROL_SPACE>();
+    let mut control = SendAncillaryBuffer::new(&mut space);
+    if !fds.is_empty() && !control.push(SendAncillaryMessage::ScmRights(fds)) {
+        return Err(Errno::INVAL);
     }
+    let iov = [IoSlice::new(data)];
+    let sent = retry_on_intr(|| net::sendmsg(socket, &iov, &mut control, SendFlags::empty()))?;
+    // A short write already transferred the descriptors; don't send them again.
+    if sent != data.len() {
+        return Err(Errno::IO);
+    }
+    Ok(())
 }
 
 /// Receives into `data` a message with up to two descriptors; returns its length.
 fn receive_fds(
     socket: &UnixStream,
     data: &mut [u8],
-    flags: c_int,
+    flags: RecvFlags,
 ) -> io::Result<(usize, [Option<OwnedFd>; 2])> {
-    let mut control = control_buffer();
-    let mut iov = libc::iovec {
-        iov_base: std::ptr::null_mut(),
-        iov_len: 0,
-    };
-    let mut message = message(data, &mut iov, control.as_mut_ptr());
-    // SAFETY: the message's pointers are to buffers that outlive the call, and a control message
-    // the kernel wrote is read within `control`, aligned for its header.
-    unsafe {
-        let received = loop {
-            let received = libc::recvmsg(
-                socket.as_raw_fd(),
-                &raw mut message,
-                libc::MSG_CMSG_CLOEXEC | flags,
-            );
-            match usize::try_from(received) {
-                Ok(received) => break received,
-                Err(_) if *libc::__errno_location() == libc::EINTR => {}
-                Err(_) => return Err(io::Error::last_os_error()),
-            }
-        };
-        let mut fds = [None, None];
-        let header = libc::CMSG_FIRSTHDR(&raw const message);
-        if !header.is_null()
-            && (*header).cmsg_level == libc::SOL_SOCKET
-            && (*header).cmsg_type == libc::SCM_RIGHTS
-        {
-            let length = widen((*header).cmsg_len);
-            let count = length.saturating_sub(widen(libc::CMSG_LEN(0))) / size_of::<c_int>();
-            for (index, fd) in fds.iter_mut().enumerate().take(count) {
-                let raw = (libc::CMSG_DATA(header).add(index * size_of::<c_int>()))
-                    .cast::<c_int>()
-                    .read_unaligned();
-                *fd = Some(OwnedFd::from_raw_fd(raw));
-            }
-        }
-        Ok((received, fds))
+    let mut space = control_buffer::<CONTROL_SPACE>();
+    let mut control = RecvAncillaryBuffer::new(&mut space);
+    let mut iov = [IoSliceMut::new(data)];
+    let flags = flags | RecvFlags::CMSG_CLOEXEC;
+    let received = retry_on_intr(|| net::recvmsg(socket, &mut iov, &mut control, flags))?;
+    if received.flags.contains(ReturnFlags::CTRUNC) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated descriptors",
+        ));
     }
+    let fds = match control.drain().next() {
+        Some(RecvAncillaryMessage::ScmRights(mut fds)) => [fds.next(), fds.next()],
+        _ => [None, None],
+    };
+    Ok((received.bytes, fds))
 }
 
 /// Receives the pid and descriptors a helper sends on `socket`, or none if it ended without.
 fn receive(socket: &UnixStream) -> io::Result<Option<(libc::pid_t, [Option<OwnedFd>; 2])>> {
     let mut pid = [0; 4];
-    match receive_fds(socket, &mut pid, 0)? {
+    match receive_fds(socket, &mut pid, RecvFlags::empty())? {
         (0, _) => Ok(None),
         (4, fds) => Ok(Some((libc::pid_t::from_ne_bytes(pid), fds))),
         _ => Err(io::Error::new(
@@ -861,7 +749,7 @@ async fn receive_ready(
     let received = loop {
         let mut guard = socket.readable().await?;
         if let Ok(received) =
-            guard.try_io(|socket| receive_fds(socket.get_ref(), data, libc::MSG_DONTWAIT))
+            guard.try_io(|socket| receive_fds(socket.get_ref(), data, RecvFlags::DONTWAIT))
         {
             break received;
         }
@@ -870,119 +758,137 @@ async fn receive_ready(
     Ok((socket.into_inner(), length, manager))
 }
 
-pub fn send_ready(socket: RawFd, manager: Option<RawFd>) -> io::Result<()> {
-    let mut control = control_buffer();
-    let fds: &[c_int] = match &manager {
-        Some(manager) => std::slice::from_ref(manager),
-        None => &[],
-    };
-    // SAFETY: as `send_fds` requires.
-    if unsafe { send_fds(socket, &mut [READY], fds, control.as_mut_ptr()) } {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
+pub fn send_ready(socket: &UnixStream, manager: Option<BorrowedFd<'_>>) -> io::Result<()> {
+    Ok(send_fds(socket, &[READY], manager.as_slice())?)
 }
 
-/// Reports the failed `stage`, with `errno`, on `report`, and exits: async-signal-safe.
-pub fn fail(report: RawFd, stage: u8) -> ! {
-    // SAFETY: errno is this thread's; `message` outlives the write.
-    unsafe {
-        let errno = (*libc::__errno_location()).to_ne_bytes();
-        let message = [stage, errno[0], errno[1], errno[2], errno[3]];
-        libc::write(report, message.as_ptr().cast(), message.len());
-        libc::_exit(127)
-    }
+/// Reports a failed libc call: async-signal-safe.
+fn fail(report: BorrowedFd<'_>, stage: u8) -> ! {
+    let errno = io::Error::last_os_error()
+        .raw_os_error()
+        .unwrap_or(libc::EIO);
+    fail_with_errno(report, stage, errno)
+}
+
+/// Reports the failed `stage` on `report` and exits. `rustix` returns errors without setting errno.
+fn fail_with_errno(report: BorrowedFd<'_>, stage: u8, errno: c_int) -> ! {
+    let errno = errno.to_ne_bytes();
+    let message = [stage, errno[0], errno[1], errno[2], errno[3]];
+    let _ = retry_on_intr(|| rustix::io::write(report, &message));
+    exit_child(127)
+}
+
+fn exit_child(code: c_int) -> ! {
+    // SAFETY: the forked child must exit without running destructors or atexit handlers.
+    unsafe { libc::_exit(code) }
+}
+
+fn join_namespaces(init: BorrowedFd<'_>) -> rustix::io::Result<()> {
+    use rustix::thread::{ThreadNameSpaceType, move_into_thread_name_spaces};
+
+    move_into_thread_name_spaces(
+        init,
+        ThreadNameSpaceType::PROCESS_ID | ThreadNameSpaceType::MOUNT,
+    )
 }
 
 /// The forked helper: joins the namespaces of the process the pidfd `init` refers to, opens a
 /// terminal there, and creates the process as its sibling. Async-signal-safe calls only.
-fn join_and_spawn(init: RawFd, exec: &Exec, handoff: &Handoff) -> ! {
-    // SAFETY: these calls take integers, or valid pointers to data that outlives them.
-    unsafe {
-        // So that the process sees the end of `go` if the guest service drops its end.
-        libc::close(handoff.go_writer);
-        if !handoff.lose && libc::setns(init, libc::CLONE_NEWPID | libc::CLONE_NEWNS) < 0 {
-            fail(exec.report, 5);
-        }
-        let manager = match &handoff.terminal {
-            Some(terminal) => match open_new_terminal(terminal.name, &terminal.size) {
-                Some(manager) => Some(manager),
-                None => fail(exec.report, TERMINAL),
-            },
-            None => None,
-        };
-        let mut pidfd: c_int = -1;
-        let flags = libc::CLONE_PARENT | libc::CLONE_PIDFD | libc::SIGCHLD;
-        let Ok(pid) = clone(flags, &raw mut pidfd) else {
-            fail(exec.report, 6)
-        };
-        if pid == 0 {
-            // So that the guest service sees the end of `socket` if the helper ends first.
-            libc::close(handoff.socket);
-            if let Some(manager) = manager {
-                libc::close(manager);
-            }
-            let mut go = 0_u8;
-            loop {
-                match libc::read(handoff.go, (&raw mut go).cast(), 1) {
-                    1 => child(exec),
-                    // The guest service failed the spawn already.
-                    0 => libc::_exit(127),
-                    -1 if *libc::__errno_location() == libc::EINTR => {}
-                    _ => fail(exec.report, 8),
-                }
-            }
-        }
-        // Without it, the guest service drops `go`, so the process exits without running.
-        let mut data = pid.to_ne_bytes();
-        let fds = [pidfd, manager.unwrap_or(-1)];
-        let fds = if manager.is_some() {
-            &fds[..]
-        } else {
-            &fds[..1]
-        };
-        if handoff.lose || !send_fds(handoff.socket, &mut data, fds, handoff.control) {
-            fail(exec.report, 7);
-        }
-        libc::_exit(0)
+fn join_and_spawn(
+    init: BorrowedFd<'_>,
+    prepared: &mut Prepared,
+    stdio: &ChildStdio,
+    report: BorrowedFd<'_>,
+    handoff: Handoff,
+) -> ! {
+    // So that the process sees the end of `go` if the guest service drops its end.
+    drop(handoff.go_writer);
+    if !handoff.lose
+        && let Err(error) = join_namespaces(init)
+    {
+        fail_with_errno(report, 5, error.raw_os_error());
     }
+    let mut name = [0; TERMINAL_NAME];
+    let (manager, terminal) = if let &ChildStdio::NewTerminal { rows, columns } = stdio {
+        let (manager, path) = open_new_terminal(&mut name, window_size(rows, columns))
+            .unwrap_or_else(|error| fail_with_errno(report, TERMINAL, error.raw_os_error()));
+        (Some(manager), Some(path))
+    } else {
+        (None, None)
+    };
+    // SAFETY: the child only waits for permission, then execs or exits without allocating.
+    let Some(Spawned { pid, pidfd }) = (unsafe { clone_with_pidfd(CloneMode::NamespaceChild) })
+        .unwrap_or_else(|error| {
+            fail_with_errno(report, 6, error.raw_os_error().unwrap_or(libc::EIO))
+        })
+    else {
+        // So that the guest service sees the end of `socket` if the helper ends first.
+        drop((handoff.socket, manager));
+        match retry_on_intr(|| rustix::io::read(&handoff.go, &mut [0_u8; 1])) {
+            Ok(1) => child(prepared, stdio, terminal, report),
+            // The guest service failed the spawn already.
+            Ok(_) => exit_child(127),
+            Err(error) => fail_with_errno(report, 8, error.raw_os_error()),
+        }
+    };
+    // Without it, the guest service drops `go`, so the process exits without running.
+    if handoff.lose {
+        fail_with_errno(report, 7, libc::EIO);
+    }
+    let data = pid.to_ne_bytes();
+    let sent = match manager.as_ref() {
+        Some(manager) => send_fds(&handoff.socket, &data, &[pidfd.as_fd(), manager.as_fd()]),
+        None => send_fds(&handoff.socket, &data, &[pidfd.as_fd()]),
+    };
+    if let Err(error) = sent {
+        fail_with_errno(report, 7, error.raw_os_error());
+    }
+    exit_child(0)
 }
 
 /// The forked child: async-signal-safe calls only.
-fn child(exec: &Exec) -> ! {
-    // SAFETY: setsid takes nothing.
+fn child(
+    prepared: &mut Prepared,
+    stdio: &ChildStdio,
+    terminal: Option<&CStr>,
+    report: BorrowedFd<'_>,
+) -> ! {
     // As runc does, out of the guest service's session even without a terminal.
-    if unsafe { libc::setsid() } < 0 {
-        fail(exec.report, 0);
+    if let Err(error) = rustix::process::setsid() {
+        fail_with_errno(report, 0, error.raw_os_error());
     }
-    run(exec)
+    let (fds, terminal) = match stdio {
+        ChildStdio::Pipes(fds) => (fds.each_ref().map(AsRawFd::as_raw_fd), None),
+        ChildStdio::Terminal(name) => ([0, 1, 2], Some(name.as_c_str())),
+        ChildStdio::NewTerminal { .. } => match terminal {
+            Some(path) => ([0, 1, 2], Some(path)),
+            None => fail_with_errno(report, TERMINAL, libc::EINVAL),
+        },
+    };
+    run(prepared, fds, terminal, report)
 }
 
 /// Execs `process`, with the terminal `terminal` or the standard streams it has, as a container's
 /// setup does; returns only if `process` is invalid, which its creation checked.
-pub fn run_program(process: &Process, terminal: Option<&CStr>, report: RawFd) -> io::Error {
+pub fn run_program(
+    process: &Process,
+    terminal: Option<&CStr>,
+    report: BorrowedFd<'_>,
+) -> io::Error {
     let mut prepared = match Prepared::new(process) {
         Ok(prepared) => prepared,
         Err(error) => return io::Error::new(io::ErrorKind::InvalidInput, error.to_string()),
     };
-    let exec = prepared.exec([0, 1, 2], terminal.map(CStr::as_ptr), report);
-    run(&exec)
+    run(&mut prepared, [0, 1, 2], terminal, report)
 }
 
 /// Async-signal-safe calls only.
-fn run(exec: &Exec) -> ! {
-    let &Exec {
-        program,
-        search,
-        scratch,
-        argv,
-        envp,
-        cwd,
-        fds,
-        terminal,
-        report,
-    } = exec;
+fn run(
+    prepared: &mut Prepared,
+    fds: [RawFd; 3],
+    terminal: Option<&CStr>,
+    report: BorrowedFd<'_>,
+) -> ! {
     let fail = |stage| fail(report, stage);
     // SAFETY: these calls take valid pointers to data that outlives them, or integers.
     unsafe {
@@ -996,7 +902,7 @@ fn run(exec: &Exec) -> ! {
         // In its namespaces, where the terminal's name is its own.
         let fds = match terminal {
             Some(name) => {
-                let fd = libc::open(name, libc::O_RDWR | libc::O_NOCTTY);
+                let fd = libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY);
                 if fd < 0 {
                     fail(2);
                 }
@@ -1016,62 +922,59 @@ fn run(exec: &Exec) -> ! {
         if terminal.is_some() && fds[0] > libc::STDERR_FILENO {
             libc::close(fds[0]);
         }
-        if libc::chdir(cwd) < 0 {
-            fail(3);
-        }
-        let program = CStr::from_ptr(program);
-        let search = (!search.is_null()).then(|| CStr::from_ptr(search));
-        let Some(path) = find_program(program, search, scratch) else {
-            *libc::__errno_location() = libc::ENOENT;
-            self::fail(report, LOOKUP)
-        };
-        libc::execve(path, argv, envp);
-        fail(4)
     }
+    if let Err(error) = rustix::process::chdir(prepared.cwd.as_c_str()) {
+        fail_with_errno(report, 3, error.raw_os_error());
+    }
+    let Some(path) = find_program(
+        &prepared.program,
+        prepared.search.as_deref(),
+        &mut prepared.scratch,
+    ) else {
+        fail_with_errno(report, LOOKUP, libc::ENOENT)
+    };
+    // SAFETY: `prepared` keeps the NUL-terminated strings and both null-ended arrays alive.
+    unsafe {
+        libc::execve(
+            path.as_ptr(),
+            prepared.argv.as_ptr(),
+            prepared.envp.as_ptr(),
+        )
+    };
+    fail(EXECVE)
 }
 
 /// The first candidate for `program` in `search`'s directories, or `program` itself without them,
 /// that is an executable regular file, as `execve` would check it. Candidates are built in
 /// `scratch`, which has room for any. Async-signal-safe.
-///
-/// # Safety
-///
-/// `scratch` must be writable for the longest candidate and its NUL.
-unsafe fn find_program(
-    program: &CStr,
+fn find_program<'a>(
+    program: &'a CStr,
     search: Option<&CStr>,
-    scratch: *mut u8,
-) -> Option<*const c_char> {
-    let executable = |path: *const c_char| {
-        // SAFETY: `path` is NUL-terminated, and `status` is written by `stat` only.
-        unsafe {
-            let mut status: libc::stat = std::mem::zeroed();
-            libc::stat(path, &raw mut status) == 0
-                && status.st_mode & libc::S_IFMT == libc::S_IFREG
-                && libc::access(path, libc::X_OK) == 0
-        }
+    scratch: &'a mut [u8],
+) -> Option<&'a CStr> {
+    use rustix::fs::{Access, FileType, access, stat};
+
+    let executable = |path: &CStr| {
+        stat(path)
+            .is_ok_and(|status| FileType::from_raw_mode(status.st_mode) == FileType::RegularFile)
+            && access(path, Access::EXEC_OK).is_ok()
     };
     let Some(search) = search else {
-        return executable(program.as_ptr()).then_some(program.as_ptr());
+        return executable(program).then_some(program);
     };
+    let program = program.to_bytes_with_nul();
     for directory in search.to_bytes().split(|&byte| byte == b':') {
-        let mut length = 0;
-        let mut push = |bytes: &[u8]| {
-            // SAFETY: the caller ensures room for any candidate, which these bytes make up.
-            unsafe {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), scratch.add(length), bytes.len());
-            };
-            length += bytes.len();
-        };
-        // An empty directory is the working directory.
+        // An empty directory is the working directory: don't prefix a slash.
+        let prefix = directory.len() + usize::from(!directory.is_empty());
+        let length = prefix + program.len();
+        let candidate = scratch.get_mut(..length)?;
         if !directory.is_empty() {
-            push(directory);
-            push(b"/");
+            candidate[..directory.len()].copy_from_slice(directory);
+            candidate[directory.len()] = b'/';
         }
-        push(program.to_bytes());
-        push(&[0]);
-        if executable(scratch.cast()) {
-            return Some(scratch.cast());
+        candidate[prefix..].copy_from_slice(program);
+        if executable(CStr::from_bytes_with_nul(candidate).ok()?) {
+            return CStr::from_bytes_with_nul(&scratch[..length]).ok();
         }
     }
     None
@@ -1102,23 +1005,33 @@ pub fn wait_any(block: bool) -> io::Result<Option<(libc::pid_t, ExitStatus)>> {
     wait(-1, block)
 }
 
-fn wait(pid: libc::pid_t, block: bool) -> io::Result<Option<(libc::pid_t, ExitStatus)>> {
-    let mut status: c_int = 0;
-    let options = if block { 0 } else { libc::WNOHANG };
-    // SAFETY: `status` is a valid, writable int.
-    let pid = unsafe { libc::waitpid(pid, &raw mut status, options) };
-    match pid {
-        0 => Ok(None),
-        pid if pid < 0 => Err(io::Error::last_os_error()),
-        pid if libc::WIFSIGNALED(status) => {
-            let signal = libc::WTERMSIG(status).cast_unsigned();
-            Ok(Some((pid, ExitStatus::Signaled { signal })))
+pub(super) fn wait(pid: libc::pid_t, block: bool) -> io::Result<Option<(libc::pid_t, ExitStatus)>> {
+    let options = if block {
+        WaitOptions::empty()
+    } else {
+        WaitOptions::NOHANG
+    };
+    let waited = if pid == -1 {
+        // waitpid(None, ...) would only wait for children in our own process group.
+        rustix::process::wait(options)
+    } else {
+        rustix::process::waitpid(Pid::from_raw(pid), options)
+    }?;
+    let Some((pid, status)) = waited else {
+        return Ok(None);
+    };
+    let status = if let Some(signal) = status.terminating_signal() {
+        ExitStatus::Signaled {
+            signal: signal.cast_unsigned(),
         }
-        pid => {
-            let code = libc::WEXITSTATUS(status).cast_unsigned();
-            Ok(Some((pid, ExitStatus::Exited { code })))
+    } else if let Some(code) = status.exit_status() {
+        ExitStatus::Exited {
+            code: code.cast_unsigned(),
         }
-    }
+    } else {
+        return Ok(None);
+    };
+    Ok(Some((pid.as_raw_pid(), status)))
 }
 
 /// Sends `signal` to the process `pidfd` names, whatever has its pid since.
@@ -1144,40 +1057,9 @@ pub fn signal(pidfd: &OwnedFd, signal: c_int) -> io::Result<()> {
 /// as `kill(-1)` does in there: from a child of a forked helper that joins it. Fails with `ESRCH`
 /// if `init` has ended.
 pub async fn signal_namespace(init: BorrowedFd<'_>, signal: c_int) -> io::Result<()> {
-    // Ends with both, which write a failure's errno.
-    let (report, report_writer) = io::pipe()?;
-    let writer = report_writer.as_raw_fd();
-    // SAFETY: as `fork`: the helper and its child make only async-signal-safe calls, then exit.
-    let helper = unsafe { clone(libc::SIGCHLD, std::ptr::null_mut()) }?;
-    if helper == 0 {
-        // SAFETY: these calls take integers, or valid pointers to data that outlives them.
-        unsafe {
-            let report = |errno: c_int| {
-                libc::write(writer, errno.to_ne_bytes().as_ptr().cast(), 4);
-            };
-            // Its mount namespace too: its child is seen in the container.
-            if libc::setns(init.as_raw_fd(), libc::CLONE_NEWPID | libc::CLONE_NEWNS) != 0 {
-                report(*libc::__errno_location());
-                libc::_exit(0);
-            }
-            match clone(libc::SIGCHLD, std::ptr::null_mut()) {
-                Ok(0) => {
-                    // ESRCH: no other process.
-                    if libc::kill(-1, signal) != 0 && *libc::__errno_location() != libc::ESRCH {
-                        report(*libc::__errno_location());
-                    }
-                }
-                Ok(child) => {
-                    libc::waitpid(child, std::ptr::null_mut(), 0);
-                }
-                Err(error) => report(error.raw_os_error().unwrap_or(libc::EIO)),
-            }
-            libc::_exit(0)
-        }
-    }
-    drop(report_writer);
+    let report = spawn_signal_helper(init, signal)?;
     // The reaper reaps the helper.
-    set_nonblocking(report.as_raw_fd())?;
+    set_nonblocking(report.as_fd())?;
     let report = AsyncFd::new(File::from(OwnedFd::from(report)))?;
     let mut errno = Vec::new();
     when_ready(&report, Interest::READABLE, |mut file| {
@@ -1188,6 +1070,40 @@ pub async fn signal_namespace(init: BorrowedFd<'_>, signal: c_int) -> io::Result
         Ok(errno) => Err(io::Error::from_raw_os_error(c_int::from_ne_bytes(errno))),
         Err(_) => Ok(()),
     }
+}
+
+/// The report pipe ends when both the helper and its child exit. Either may write an errno.
+fn spawn_signal_helper(init: BorrowedFd<'_>, signal: c_int) -> io::Result<io::PipeReader> {
+    let (report, report_writer) = io::pipe()?;
+    // SAFETY: the helper and its child make only async-signal-safe calls, then exit.
+    let helper = unsafe { clone(None) }?;
+    if helper == 0 {
+        let report = |errno: c_int| {
+            let _ = retry_on_intr(|| rustix::io::write(&report_writer, &errno.to_ne_bytes()));
+        };
+        // Its mount namespace too: its child is seen in the container.
+        if let Err(error) = join_namespaces(init) {
+            report(error.raw_os_error());
+            exit_child(0);
+        }
+        // SAFETY: the child only signals, reports an error if needed, and exits.
+        match unsafe { clone(None) } {
+            Ok(0) => {
+                // ESRCH: no other process.
+                if let Err(error) = kill(-1, signal)
+                    && error.raw_os_error() != Some(libc::ESRCH)
+                {
+                    report(error.raw_os_error().unwrap_or(libc::EIO));
+                }
+            }
+            Ok(child) => {
+                let _ = wait(child, true);
+            }
+            Err(error) => report(error.raw_os_error().unwrap_or(libc::EIO)),
+        }
+        exit_child(0)
+    }
+    Ok(report)
 }
 
 /// Sends `signal` to `pid`; -1 is every guest process but the guest service, LiteBox's process 1.
@@ -1202,11 +1118,12 @@ pub fn kill(pid: libc::pid_t, signal: c_int) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
-    use std::ffi::CString;
     use std::fs::OpenOptions;
     use std::io::{Read as _, Write as _};
+    use std::os::fd::{AsFd as _, OwnedFd};
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    use std::os::unix::net::UnixStream;
     use std::path::Path;
     use std::time::Duration;
 
@@ -1214,8 +1131,6 @@ mod tests {
     use tokio::io::Interest;
     use tokio::io::unix::AsyncFd;
     use ttrpc::Code;
-
-    use std::os::fd::{AsFd as _, FromRawFd as _, OwnedFd};
 
     use super::{
         ChildStdio, ExitStatus, Namespaces, Spawned, Streams, signal, spawn_with, wait, when_ready,
@@ -1237,9 +1152,9 @@ mod tests {
     /// Never opened: a child that another test forks while it is open for writing would make its
     /// `execve` fail with `ETXTBSY`.
     fn empty_executable(path: &Path) {
-        let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
-        // SAFETY: `c_path` is a NUL-terminated string.
-        assert_eq!(unsafe { libc::mknod(c_path.as_ptr(), libc::S_IFREG, 0) }, 0);
+        use rustix::fs::{CWD, FileType, Mode, mknodat};
+
+        mknodat(CWD, path, FileType::RegularFile, Mode::empty(), 0).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
@@ -1289,6 +1204,37 @@ mod tests {
     }
 
     #[test]
+    fn lookup_reuses_the_longest_candidate_buffer_for_an_empty_path_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        std::os::unix::fs::symlink("/bin/true", cwd.join("program")).unwrap();
+        let mut spec = process(&["program"], cwd.to_str().unwrap());
+        spec.env = vec!["PATH=missing-directory::another".to_owned()];
+        let (_streams, child) = Streams::new(&spec).unwrap();
+        let pid = spawn(&spec, &child, Namespaces::Shared).unwrap().pid;
+        assert_eq!(
+            wait(pid, true).unwrap(),
+            Some((pid, ExitStatus::Exited { code: 0 }))
+        );
+    }
+
+    #[test]
+    fn the_helper_opens_the_same_terminal_that_its_path_names() {
+        let mut name = [0xff; super::TERMINAL_NAME];
+        let size = super::window_size(30, 100);
+        let (manager, path) = super::open_new_terminal(&mut name, size).unwrap();
+        assert_eq!(
+            path,
+            rustix::pty::ptsname(&manager, Vec::new())
+                .unwrap()
+                .as_c_str()
+        );
+        assert_eq!(rustix::termios::tcgetwinsize(&manager).unwrap(), size);
+        let flags = rustix::io::fcntl_getfd(&manager).unwrap();
+        assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));
+    }
+
+    #[test]
     fn a_process_runs_in_a_session_of_its_own() {
         let process = process(&["sh", "-c", "read line; exit 3"], "/");
         let (mut streams, child) = Streams::new(&process).unwrap();
@@ -1297,11 +1243,12 @@ mod tests {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
         let fields: Vec<&str> = stat.rsplit_once(") ").unwrap().1.split(' ').collect();
         assert_eq!(fields[2..4], [pid.to_string(), pid.to_string()]);
+        assert_eq!(wait(pid, false).unwrap(), None);
         streams.stdin = None;
-        let mut status = 0;
-        // SAFETY: `status` is a valid, writable int.
-        assert_eq!(unsafe { libc::waitpid(pid, &raw mut status, 0) }, pid);
-        assert_eq!(libc::WEXITSTATUS(status), 3);
+        assert_eq!(
+            wait(pid, true).unwrap(),
+            Some((pid, ExitStatus::Exited { code: 3 }))
+        );
     }
 
     #[test]
@@ -1345,10 +1292,84 @@ mod tests {
 
     /// A pidfd for this process.
     fn own_pidfd() -> OwnedFd {
-        // SAFETY: pidfd_open takes a pid and no flags.
-        let own = unsafe { libc::syscall(libc::SYS_pidfd_open, std::process::id(), 0) };
-        // SAFETY: pidfd_open created this descriptor, which nothing else owns.
-        unsafe { OwnedFd::from_raw_fd(i32::try_from(own).unwrap()) }
+        use rustix::process::{PidfdFlags, getpid, pidfd_open};
+
+        pidfd_open(getpid(), PidfdFlags::empty()).unwrap()
+    }
+
+    #[test]
+    fn a_handoff_preserves_descriptor_order_and_sets_close_on_exec() {
+        use rustix::io::{FdFlags, fcntl_getfd};
+
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        let pidfd = own_pidfd();
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let pid = rustix::process::getpid().as_raw_pid();
+        super::send_fds(
+            &sender,
+            &pid.to_ne_bytes(),
+            &[pidfd.as_fd(), reader.as_fd()],
+        )
+        .unwrap();
+        drop((sender, pidfd, reader));
+        let Some((handed_pid, [Some(pidfd), Some(reader)])) = super::receive(&receiver).unwrap()
+        else {
+            panic!("missing handoff");
+        };
+        assert_eq!(handed_pid, pid);
+        for fd in [&pidfd, &reader] {
+            assert!(fcntl_getfd(fd).unwrap().contains(FdFlags::CLOEXEC));
+        }
+        signal(&pidfd, 0).unwrap();
+        writer.write_all(b"x").unwrap();
+        let mut data = [0];
+        std::fs::File::from(reader).read_exact(&mut data).unwrap();
+        assert_eq!(&data, b"x");
+        assert!(super::receive(&receiver).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_handoff_with_truncated_descriptors_is_rejected() {
+        use std::io::{ErrorKind, IoSlice};
+        use std::os::fd::RawFd;
+
+        use rustix::net::{
+            RecvFlags, SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg,
+        };
+
+        // QEMU user mode doubles the host control buffer. Exceed it with the descriptors alone.
+        const COUNT: usize = 2 * super::CONTROL_SPACE / size_of::<RawFd>() + 1;
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        let (reader, _writer) = std::io::pipe().unwrap();
+        let fds = [reader.as_fd(); COUNT];
+        let mut space = super::control_buffer::<{ rustix::cmsg_space!(ScmRights(COUNT)) }>();
+        let mut control = SendAncillaryBuffer::new(&mut space);
+        assert!(control.push(SendAncillaryMessage::ScmRights(&fds)));
+        let data = [IoSlice::new(b"x")];
+        assert_eq!(
+            sendmsg(&sender, &data, &mut control, SendFlags::empty()).unwrap(),
+            1
+        );
+
+        let error = super::receive_fds(&receiver, &mut [0], RecvFlags::empty()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn setup_reports_readiness_with_or_without_a_manager() {
+        let (manager, _) = super::new_terminal(24, 80).unwrap();
+        for fd in [None, Some(manager.as_fd())] {
+            let (sender, receiver) = UnixStream::pair().unwrap();
+            super::send_ready(&sender, fd).unwrap();
+            let mut data = [0; super::MAX_REPORT];
+            let (_, length, terminal) = super::receive_ready(receiver, &mut data).await.unwrap();
+            assert_eq!(&data[..length], &[super::READY]);
+            assert_eq!(terminal.is_some(), fd.is_some());
+            if let Some(terminal) = terminal {
+                let size = rustix::termios::tcgetwinsize(terminal).unwrap();
+                assert_eq!((size.ws_row, size.ws_col), (24, 80));
+            }
+        }
     }
 
     #[test]

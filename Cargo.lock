@@ -2106,6 +2106,7 @@ dependencies = [
  "libc",
  "litebox_guest_service_protocol",
  "protobuf",
+ "rustix 1.1.2",
  "tar",
  "tempfile",
  "tokio",

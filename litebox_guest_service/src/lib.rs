@@ -62,8 +62,7 @@ pub fn run() -> ! {
         .build()
         .unwrap_or_else(|error| fail(format!("cannot start the runtime: {error}")));
     // Only root may create the containers' namespaces.
-    // SAFETY: geteuid has no preconditions.
-    if unsafe { libc::geteuid() } != 0 {
+    if !rustix::process::geteuid().is_root() {
         fail("not guest root, which the containers' namespaces need");
     }
     // Every thread starts now, so that none can fail to start later.

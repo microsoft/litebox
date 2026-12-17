@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
-use std::os::fd::{AsRawFd, FromRawFd as _, RawFd};
+use std::os::fd::{AsFd as _, FromRawFd as _, RawFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::os::unix::net::UnixStream;
@@ -19,6 +19,8 @@ use std::path::{Component, Path, PathBuf};
 
 use litebox_guest_service_protocol::guest_service::Process;
 use protobuf::Message as _;
+use rustix::io::FdFlags;
+use rustix::mount::{self, MountFlags, MountPropagationFlags};
 
 use crate::process;
 
@@ -96,14 +98,13 @@ pub fn run() -> ! {
     // SAFETY: the guest service passed this socket at this descriptor, which nothing else owns.
     let control = unsafe { UnixStream::from_raw_fd(CONTROL) };
     // Its end at `execve` tells the guest service that the program runs.
-    // SAFETY: F_SETFD takes only integers.
-    unsafe { libc::fcntl(CONTROL, libc::F_SETFD, libc::FD_CLOEXEC) };
+    rustix::io::fcntl_setfd(&control, FdFlags::CLOEXEC)
+        .unwrap_or_else(|error| fail(&control, process::SETUP, &error.into()));
     let arguments =
         Spec::read(&control).unwrap_or_else(|error| fail(&control, process::SETUP, &error));
     let manager = setup(&arguments).unwrap_or_else(|(stage, error)| fail(&control, stage, &error));
-    let fd = manager.as_ref().map(|(manager, _)| manager.as_raw_fd());
-    process::send_ready(control.as_raw_fd(), fd)
-        .unwrap_or_else(|error| fail(&control, process::WAIT, &error));
+    let fd = manager.as_ref().map(|(manager, _)| manager.as_fd());
+    process::send_ready(&control, fd).unwrap_or_else(|error| fail(&control, process::WAIT, &error));
     // The guest service has its own copy of the manager.
     let terminal = manager.map(|(_, name)| name);
     let mut go = [0];
@@ -113,7 +114,7 @@ pub fn run() -> ! {
         Ok(_) => std::process::exit(127),
         Err(error) => fail(&control, process::WAIT, &error),
     }
-    let error = process::run_program(&arguments.process, terminal.as_deref(), control.as_raw_fd());
+    let error = process::run_program(&arguments.process, terminal.as_deref(), control.as_fd());
     fail(&control, process::EXECVE, &error)
 }
 
@@ -135,60 +136,35 @@ type Failure = (u8, io::Error);
 
 /// Returns the terminal's manager and subsidiary's name, if any.
 fn setup(arguments: &Spec) -> Result<Option<(File, CString)>, Failure> {
-    let at = |stage| move |error| (stage, error);
+    let at = |stage| move |error: rustix::io::Errno| (stage, error.into());
     // As runc does, out of the guest service's session even without a terminal.
-    // SAFETY: setsid takes nothing.
-    if unsafe { libc::setsid() } < 0 {
-        return Err((0, io::Error::last_os_error()));
-    }
-    mount(None, "/", None, libc::MS_REC | libc::MS_PRIVATE).map_err(at(process::PRIVATE))?;
+    rustix::process::setsid().map_err(at(0))?;
+    mount::mount_change(
+        "/",
+        MountPropagationFlags::REC | MountPropagationFlags::PRIVATE,
+    )
+    .map_err(at(process::PRIVATE))?;
     let root = Path::new(&arguments.root);
     if let Some(image) = &arguments.image {
         // TODO: on the VM, a tmpfs's files cannot be mapped shared until the VM supports shared
         // file mappings and its broker registers `ComposerBuilder::runtime_shared_memory`, as the
         // userland broker does.
-        mount(None, &arguments.root, Some("tmpfs"), 0).map_err(at(process::MOUNT))?;
-        unpack(Path::new(image), root).map_err(at(process::UNPACK))?;
+        mount::mount("tmpfs", root, "tmpfs", MountFlags::empty(), None)
+            .map_err(at(process::MOUNT))?;
+        unpack(Path::new(image), root).map_err(|error| (process::UNPACK, error))?;
         for (source, destination) in &arguments.volumes {
             let target = format!("{}{destination}", arguments.root);
-            mount(Some(source), &target, None, libc::MS_BIND).map_err(at(process::VOLUME))?;
+            mount::mount_bind(source, &target).map_err(at(process::VOLUME))?;
         }
     }
-    mount(Some(&arguments.root), "/", None, libc::MS_MOVE).map_err(at(process::ROOT))?;
+    mount::mount_move(root, "/").map_err(at(process::ROOT))?;
     if !arguments.process.terminal {
         return Ok(None);
     }
     let process = &arguments.process;
     process::new_terminal(process.rows, process.columns)
         .map(Some)
-        .map_err(at(process::TERMINAL))
-}
-
-fn mount(
-    source: Option<&str>,
-    target: &str,
-    kind: Option<&str>,
-    flags: libc::c_ulong,
-) -> io::Result<()> {
-    let cstring = |value: &str| CString::new(value).map_err(io::Error::other);
-    let source = source.map(cstring).transpose()?;
-    let target = cstring(target)?;
-    let kind = kind.map(cstring).transpose()?;
-    let pointer = |value: &Option<CString>| value.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
-    // SAFETY: the strings are NUL-terminated and outlive the call; no data is passed.
-    let mounted = unsafe {
-        libc::mount(
-            pointer(&source),
-            target.as_ptr(),
-            pointer(&kind),
-            flags,
-            std::ptr::null(),
-        )
-    };
-    if mounted < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+        .map_err(|error| (process::TERMINAL, error))
 }
 
 /// As `tar::Archive::unpack`, but with the root's mode, which it skips, and hard links as copies
