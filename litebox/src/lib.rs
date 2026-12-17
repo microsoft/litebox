@@ -45,3 +45,5 @@ mod utilities;
 pub mod utils;
 
 mod broker;
+// The broker-held credential requests, as methods of [`LiteBox`].
+mod credential;

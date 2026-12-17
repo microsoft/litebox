@@ -232,6 +232,11 @@ mod tests {
             broker_protocol_version: BROKER_PROTOCOL_VERSION,
             process_id: litebox_broker_protocol::ProcessId(1),
             initial_thread_id: litebox_broker_protocol::ThreadId(2),
+            presentation: litebox_broker_protocol::shared_buffer::SharedBufferSequence::new(
+                &[litebox_broker_protocol::shared_buffer::SharedBufferSlotIndex(1)],
+                0,
+            )
+            .unwrap(),
             startup: None,
         }
     }
@@ -499,13 +504,7 @@ mod tests {
                 host.recv_handshake_request().unwrap(),
                 HostReceive::Message(BrokerHandshakeRequest { .. })
             ));
-            host.send_handshake_response(&BrokerHandshakeResponse::Negotiated {
-                broker_protocol_version: BROKER_PROTOCOL_VERSION,
-                process_id: litebox_broker_protocol::ProcessId(1),
-                initial_thread_id: litebox_broker_protocol::ThreadId(2),
-                startup: None,
-            })
-            .unwrap();
+            host.send_handshake_response(&negotiated()).unwrap();
             let memory = WindowsSharedMemory::create(4096).unwrap();
             memory.write(0, b"shared").unwrap();
             host.send_shared_memory_to_current_process(&memory).unwrap();
@@ -542,14 +541,7 @@ mod tests {
                 setup.recv_handshake_request().unwrap(),
                 HostReceive::Message(BrokerHandshakeRequest { .. })
             ));
-            setup
-                .send_handshake_response(&BrokerHandshakeResponse::Negotiated {
-                    broker_protocol_version: BROKER_PROTOCOL_VERSION,
-                    process_id: litebox_broker_protocol::ProcessId(1),
-                    initial_thread_id: litebox_broker_protocol::ThreadId(2),
-                    startup: None,
-                })
-                .unwrap();
+            setup.send_handshake_response(&negotiated()).unwrap();
             let (mut lanes, mut notifications, _shutdown) = setup.into_active(host_ring).unwrap();
             let mut lane = lanes.next_lane().unwrap().unwrap();
             let HostReceive::Message(request) = lane.recv_request().unwrap() else {
@@ -619,14 +611,7 @@ mod tests {
                 setup.recv_handshake_request().unwrap(),
                 HostReceive::Message(BrokerHandshakeRequest { .. })
             ));
-            setup
-                .send_handshake_response(&BrokerHandshakeResponse::Negotiated {
-                    broker_protocol_version: BROKER_PROTOCOL_VERSION,
-                    process_id: litebox_broker_protocol::ProcessId(1),
-                    initial_thread_id: litebox_broker_protocol::ThreadId(2),
-                    startup: None,
-                })
-                .unwrap();
+            setup.send_handshake_response(&negotiated()).unwrap();
             let (mut lanes, _notifications, _shutdown) = setup.into_active(host_ring).unwrap();
             // The second lane is handed out only once a concurrent call demands it.
             let mut lanes = [
@@ -679,14 +664,7 @@ mod tests {
                 setup.recv_handshake_request().unwrap(),
                 HostReceive::Message(BrokerHandshakeRequest { .. })
             ));
-            setup
-                .send_handshake_response(&BrokerHandshakeResponse::Negotiated {
-                    broker_protocol_version: BROKER_PROTOCOL_VERSION,
-                    process_id: litebox_broker_protocol::ProcessId(1),
-                    initial_thread_id: litebox_broker_protocol::ThreadId(2),
-                    startup: None,
-                })
-                .unwrap();
+            setup.send_handshake_response(&negotiated()).unwrap();
             let (mut lanes, _notifications, shutdown) = setup.into_active(host_ring).unwrap();
             let mut lane = lanes.next_lane().unwrap().unwrap();
             let (reader_started, wait_for_reader) = std::sync::mpsc::sync_channel(0);

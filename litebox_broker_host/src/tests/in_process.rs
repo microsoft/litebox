@@ -11,7 +11,7 @@ use litebox_broker_protocol::message::{
     ThreadRequest, ThreadResponse,
 };
 use litebox_broker_protocol::shared_buffer::SHARED_BUFFER_POOL_SIZE;
-use litebox_broker_protocol::{BROKER_PROTOCOL_VERSION, RequestId};
+use litebox_broker_protocol::{BROKER_PROTOCOL_VERSION, RequestId, ThreadId};
 use litebox_broker_transport::channel::{LocalCallChannel, LocalSetupChannel};
 use std::sync::Arc;
 
@@ -60,29 +60,30 @@ fn dropping_active_channel_releases_remaining_thread_quota() {
     .build()
     .unwrap();
 
-    let first = active_channel(&broker);
-    assert!(creates_thread(&first));
+    let (first, creator) = active_channel(&broker);
+    assert!(creates_thread(&first, creator));
     drop(first);
 
-    let second = active_channel(&broker);
-    assert!(creates_thread(&second));
+    let (second, creator) = active_channel(&broker);
+    assert!(creates_thread(&second, creator));
 }
 
-fn active_channel(broker: &TestBroker) -> InProcessBrokerChannel<TestSharedMemory> {
+/// Returns an active channel for a new root process, and the ID of its initial thread.
+fn active_channel(broker: &TestBroker) -> (InProcessBrokerChannel<TestSharedMemory>, ThreadId) {
     let process = broker
         .create_process(CallerCredential::Unauthenticated)
         .unwrap();
     let mut setup = setup(&process);
     negotiate(&mut setup);
-    setup.activate().unwrap()
+    (setup.activate().unwrap(), process.initial_thread_id())
 }
 
-fn creates_thread(channel: &InProcessBrokerChannel<TestSharedMemory>) -> bool {
+fn creates_thread(channel: &InProcessBrokerChannel<TestSharedMemory>, creator: ThreadId) -> bool {
     matches!(
         channel
             .call(BrokerRequest {
                 request_id: RequestId(0),
-                operation: BrokerOperation::Thread(ThreadRequest::Create),
+                operation: BrokerOperation::Thread(ThreadRequest::Create(creator)),
             })
             .unwrap()
             .result,

@@ -56,18 +56,23 @@ impl<'a> Decoder<'a> {
         &self.bytes[self.offset..]
     }
 
-    fn bytes<const N: usize>(&mut self) -> Result<[u8; N], WireError> {
+    /// Decodes the next `len` bytes as a slice.
+    pub(crate) fn slice(&mut self, len: usize) -> Result<&'a [u8], WireError> {
         let end = self
             .offset
-            .checked_add(N)
+            .checked_add(len)
             .ok_or(WireError::OffsetOverflow)?;
         let bytes = self
             .bytes
             .get(self.offset..end)
             .ok_or(WireError::TruncatedFrame)?;
-        let mut value = [0; N];
-        value.copy_from_slice(bytes);
         self.offset = end;
+        Ok(bytes)
+    }
+
+    fn bytes<const N: usize>(&mut self) -> Result<[u8; N], WireError> {
+        let mut value = [0; N];
+        value.copy_from_slice(self.slice(N)?);
         Ok(value)
     }
 }

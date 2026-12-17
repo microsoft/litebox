@@ -16,6 +16,7 @@ use litebox_broker_host::in_process::InProcessBrokerSetup;
 use litebox_broker_local::BrokerLocal;
 use litebox_broker_protocol::shared_buffer::SHARED_BUFFER_POOL_SIZE;
 use litebox_broker_transport::shared_memory::HeapSharedMemory;
+use litebox_common_linux::launch::{self, GuestFlavor};
 use litebox_platform_vm_kernel::VmKernel;
 
 /// The HAL's hardware CSPRNG as the broker's randomness.
@@ -37,6 +38,7 @@ pub fn litebox(platform: &'static VmKernel) -> LiteBox<VmKernel> {
         ObjectRights::empty(),
     ))
     .with_random_provider(Arc::new(HardwareRandom(litebox_hal::rng::hardware())))
+    .with_launch(launch::default_posix_launch(GuestFlavor::Linux))
     .build()
     .unwrap_or_else(|error| panic!("in-kernel broker: {error:?}"));
     let root = broker

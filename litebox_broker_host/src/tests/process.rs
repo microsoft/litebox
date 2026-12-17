@@ -112,7 +112,10 @@ fn active_request_allocates_and_releases_thread_id() {
     let process = broker
         .create_process(CallerCredential::Unauthenticated)
         .unwrap();
-    let response = handle_test_request(&process, BrokerOperation::Thread(ThreadRequest::Create));
+    let response = handle_test_request(
+        &process,
+        BrokerOperation::Thread(ThreadRequest::Create(process.initial_thread_id())),
+    );
     let BrokerResult::Thread(ThreadResponse::Create(thread_id)) = response else {
         panic!("unexpected thread-ID allocation response: {response:?}");
     };
@@ -226,7 +229,7 @@ fn existing_runner_launch_receives_the_connection_created_for_its_child() {
             launched: Mutex::new(Vec::new()),
         });
         let child = parent
-            .allocate_child_process(AllocateChildRequest::default())
+            .allocate_child_process(AllocateChildRequest::new(parent.initial_thread_id()))
             .unwrap()
             .process_id;
         assert_eq!(

@@ -417,7 +417,7 @@ fn run_fake_runner(args: &[OsString]) {
         let marker = Path::new(&args[4]);
         let bootstrap = marker.to_str().unwrap().as_bytes();
         let failed = local
-            .allocate_child_process(AllocateChildRequest::default())
+            .allocate_child_process(AllocateChildRequest::new(local.initial_thread_id()))
             .unwrap();
         local
             .start_child_process(
@@ -428,7 +428,7 @@ fn run_fake_runner(args: &[OsString]) {
             .unwrap();
         assert_ne!(failed.process_id.0, failed.initial_thread_id.0);
         let started = local
-            .allocate_child_process(AllocateChildRequest::default())
+            .allocate_child_process(AllocateChildRequest::new(local.initial_thread_id()))
             .unwrap();
         local
             .start_child_process(

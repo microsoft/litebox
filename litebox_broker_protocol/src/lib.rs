@@ -31,6 +31,7 @@ pub mod proofs;
 pub mod random;
 pub mod readiness;
 pub mod readiness_queue;
+pub mod security;
 pub mod segment;
 pub mod shared_buffer;
 pub mod shared_futex;

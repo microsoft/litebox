@@ -19,6 +19,7 @@ extern crate alloc;
 extern crate std;
 
 mod channel;
+pub mod credential;
 mod error;
 pub mod event;
 mod fd;
@@ -36,6 +37,7 @@ mod quota;
 pub mod random;
 pub mod readiness;
 pub mod readiness_queue;
+pub mod security;
 pub mod segment;
 pub mod shared_futex;
 pub mod signal;
@@ -59,9 +61,11 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use hashbrown::HashMap;
 use litebox_broker_protocol::process::HostNames;
+use litebox_broker_protocol::security::{CredentialVersion, Launch};
 use litebox_broker_protocol::{ObjectHandle, ProcessId};
 use spin::{Mutex, rwlock::RwLock};
 
+use credential::CredentialObject;
 pub use error::BrokerError;
 use fs::FileService;
 use job::Job;
@@ -420,6 +424,8 @@ pub struct BrokerCore {
     pub(crate) limits: BrokerCoreLimits,
     /// The next [`ProcessKey`] to allocate.
     pub(crate) next_process_key: AtomicU64,
+    /// The next credential version to allocate.
+    pub(crate) next_credential_version: AtomicU64,
     /// Keyed shared segment IDs, byte usage and storage.
     pub(crate) segments: segment::SegmentService,
     /// The next [`PidNamespaceId`](pid_namespace::PidNamespaceId) to allocate.
@@ -489,6 +495,7 @@ impl BrokerCore {
             policy,
             limits,
             next_process_key: AtomicU64::new(1),
+            next_credential_version: AtomicU64::new(1),
             segments,
             next_pid_namespace_id: AtomicU64::new(1),
             next_fd_slot_id: AtomicU64::new(1),
@@ -519,6 +526,11 @@ impl BrokerCore {
     #[must_use]
     pub const fn limits(&self) -> BrokerCoreLimits {
         self.limits
+    }
+
+    /// Takes a credential version that no other credential state has had.
+    pub(crate) fn allocate_credential_version(&self) -> Result<CredentialVersion> {
+        credential::allocate_version(&self.next_credential_version)
     }
 
     pub(crate) fn allocate_reference_handle(&self) -> Result<ObjectHandle> {
@@ -555,6 +567,12 @@ impl BrokerCore {
     /// its root, see [`crate::fs::move_mount`]), and are in
     /// `pid_namespace` or in namespaces nested in it.
     ///
+    /// `launch` comes from the host's trusted launch channel. The initial
+    /// thread holds a credential with its term, user and native data, and its
+    /// subject as the only slot. The process receives its presentation map
+    /// unchanged, and each child its creator's map (see
+    /// [`BrokerProcess::presentation`]).
+    ///
     /// If `pid_namespace` has no first process yet, this process becomes it
     /// once its creation succeeds (see [`BrokerProcess::is_first_process`]);
     /// a process whose creation fails never does.
@@ -563,7 +581,10 @@ impl BrokerCore {
     /// is given, the session acquires it as its controlling terminal (see
     /// [`process_group`]).
     ///
-    /// Returns `PeerClosed` if `job` is terminating. Returns `PolicyDenied` if
+    /// Returns `InvalidLaunch` if the model refuses `launch` (see
+    /// [`Launch::validate`]), or `ResourceExhausted` if no credential version
+    /// remains, both before creating anything. Returns `PeerClosed` if `job` is
+    /// terminating. Returns `PolicyDenied` if
     /// `terminal` already controls another session or is assigned to another
     /// PID namespace. It also does so if `terminal` is a pseudo-terminal
     /// manager, which never becomes a controlling terminal. If the process
@@ -574,6 +595,7 @@ impl BrokerCore {
     ///
     /// Panics if the namespace's ID allocator violates its range or
     /// uniqueness invariants.
+    #[allow(clippy::too_many_arguments)]
     pub fn create_process(
         self: &Arc<Self>,
         caller_credential: CallerCredential,
@@ -582,7 +604,12 @@ impl BrokerCore {
         job: &Arc<Job>,
         host_names: HostNames,
         terminal: Option<Arc<dyn terminal::TerminalEndpoint>>,
+        launch: Launch,
     ) -> Result<Arc<BrokerProcess>> {
+        launch.validate().map_err(BrokerError::InvalidLaunch)?;
+        let (credential, presentation) = launch.into_parts();
+        let credential = CredentialObject::new(self, Arc::new(credential))?;
+        let presentation = Arc::<[u8]>::from(presentation);
         let host_names = Arc::new(SharedHostNames::new(host_names));
         // Roots in a namespace are created one at a time, so the first one
         // registered is the first to start, which makes it the first process.
@@ -595,6 +622,7 @@ impl BrokerCore {
                 fs,
                 job,
                 &host_names,
+                &presentation,
                 None,
                 None,
             )?
@@ -603,7 +631,7 @@ impl BrokerCore {
         // no later failure leaves it assigned to this namespace. Acquire it
         // before recording the first process, so that a root doesn't become the
         // first process if it can't acquire the terminal.
-        let started = process.create_initial_thread().and_then(|()| {
+        let started = process.create_initial_thread(credential).and_then(|()| {
             terminal.map_or(Ok(()), |terminal| {
                 process_group::acquire(&process, &terminal)
             })
@@ -621,10 +649,10 @@ impl BrokerCore {
 
     /// Counts and registers one process, without an initial thread, in
     /// `pid_namespace` and `job`, opening files through `fs` and using the
-    /// host names `host_names`. With `parent`, the process is its child,
-    /// `parent` must have the same `job`, and `pid_namespace` is `parent`'s
-    /// namespace or one nested in it. `fs` is the creator's, which may differ
-    /// from `parent`'s.
+    /// host names `host_names` and presentation map `presentation`. With
+    /// `parent`, the process is its child, `parent` must have the same `job`,
+    /// and `pid_namespace` is `parent`'s namespace or one nested in it. `fs` is
+    /// the creator's, which may differ from `parent`'s.
     ///
     /// This publishes the process before its creation is final: a caller whose
     /// later step fails undoes the registration by discarding the process. So
@@ -643,6 +671,7 @@ impl BrokerCore {
         fs: &Arc<dyn FileService>,
         job: &Arc<Job>,
         host_names: &Arc<SharedHostNames>,
+        presentation: &Arc<[u8]>,
         parent: Option<&Arc<BrokerProcess>>,
         creator: Option<&Arc<BrokerProcess>>,
     ) -> Result<Arc<BrokerProcess>> {
@@ -681,6 +710,7 @@ impl BrokerCore {
                 Arc::clone(fs),
                 Arc::clone(job),
                 Arc::clone(host_names),
+                Arc::clone(presentation),
                 Arc::clone(&ids),
                 key,
                 parent,

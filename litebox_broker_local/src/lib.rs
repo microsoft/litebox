@@ -20,6 +20,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+mod credential;
 mod error;
 mod fd;
 mod fs;
@@ -45,6 +46,7 @@ use litebox_broker_protocol::message::{
 };
 use litebox_broker_protocol::process::ProcessStartupData;
 use litebox_broker_protocol::readiness::ReadinessFlags;
+use litebox_broker_protocol::security::MAX_PRESENTATION_SIZE;
 use litebox_broker_protocol::shared_buffer::{SHARED_BUFFER_LAYOUT, SharedBufferSequence};
 use litebox_broker_protocol::{
     BROKER_PROTOCOL_VERSION, ObjectHandle, ProcessId, RequestId, ThreadId,
@@ -65,6 +67,7 @@ pub struct BrokerLocal<Channel: LocalCallChannel> {
     channel: Channel,
     process_id: ProcessId,
     initial_thread_id: ThreadId,
+    presentation: Vec<u8>,
     shared_buffers: SharedBufferPool<Arc<dyn SharedMemory>>,
     next_request_id: AtomicU64,
 }
@@ -79,6 +82,7 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         channel: Channel,
         process_id: ProcessId,
         initial_thread_id: ThreadId,
+        presentation: Vec<u8>,
         shared_memory: Arc<dyn SharedMemory>,
     ) -> Self {
         let shared_buffers = SharedBufferPool::new(shared_memory, SHARED_BUFFER_LAYOUT)
@@ -87,6 +91,7 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
             channel,
             process_id,
             initial_thread_id,
+            presentation,
             shared_buffers,
             next_request_id: AtomicU64::new(0),
         }
@@ -101,13 +106,15 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
     /// active transport. Any additional endpoints activation produces, such as
     /// a notification receiver, are returned to the caller as `Activated`.
     /// Child startup data is copied from the negotiated shared-buffer pool and
-    /// returned when present.
+    /// returned when present; the process's presentation map is copied from it
+    /// too, and kept (see [`Self::presentation`]).
     ///
     /// # Panics
     ///
     /// Panics if the broker reports an unrecoverable error, returns a protocol
-    /// response that does not match the negotiation request, or setup returns
-    /// shared memory with an invalid size.
+    /// response that does not match the negotiation request, an oversized
+    /// presentation map or a payload outside the shared buffers, or setup
+    /// returns shared memory with an invalid size.
     pub fn negotiate<Setup: LocalSetupChannel<Error = Channel::Error>, Activated>(
         mut setup: Setup,
         activate: impl FnOnce(
@@ -133,25 +140,31 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
                 broker_protocol_version,
                 process_id,
                 initial_thread_id,
+                presentation,
                 startup,
             } => {
                 assert_eq!(
                     requested, broker_protocol_version,
                     "broker returned unexpected negotiation response: {response:?}"
                 );
+                assert!(
+                    presentation.length() as usize <= MAX_PRESENTATION_SIZE,
+                    "broker returned an oversized presentation map"
+                );
                 let (channel, shared_memory, activated) =
                     activate(setup).map_err(BrokerLocalError::Channel)?;
-                let local = Self::new(channel, process_id, initial_thread_id, shared_memory);
+                let mut local = Self::new(
+                    channel,
+                    process_id,
+                    initial_thread_id,
+                    Vec::new(),
+                    shared_memory,
+                );
+                local.presentation = local.copy_negotiated(presentation)?;
                 let startup = match startup {
-                    Some(startup) => {
-                        let mut payload = Vec::new();
-                        payload
-                            .try_reserve_exact(startup.buffer.length() as usize)
-                            .map_err(|_| BrokerLocalError::Broker(ErrorCode::OutOfMemory))?;
-                        payload.resize(startup.buffer.length() as usize, 0);
-                        local.read_shared_buffer(startup.buffer, &mut payload);
-                        Some(ProcessStartupData { payload })
-                    }
+                    Some(startup) => Some(ProcessStartupData {
+                        payload: local.copy_negotiated(startup.buffer)?,
+                    }),
                     None => None,
                 };
                 Ok((local, startup, activated))
@@ -183,6 +196,24 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
     #[must_use]
     pub const fn initial_thread_id(&self) -> ThreadId {
         self.initial_thread_id
+    }
+
+    /// Returns the process's presentation map: bytes its launch gave every
+    /// process descended from it, which the broker does not interpret.
+    #[must_use]
+    pub fn presentation(&self) -> &[u8] {
+        &self.presentation
+    }
+
+    /// Copies bytes the broker wrote into `buffer` during negotiation.
+    fn copy_negotiated(&self, buffer: SharedBufferSequence) -> Result<Vec<u8>, Channel::Error> {
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(buffer.length() as usize)
+            .map_err(|_| BrokerLocalError::Broker(ErrorCode::OutOfMemory))?;
+        bytes.resize(buffer.length() as usize, 0);
+        self.read_shared_buffer(buffer, &mut bytes);
+        Ok(bytes)
     }
 
     /// Sends one active broker request.
@@ -430,8 +461,10 @@ mod tests {
     use core::convert::Infallible;
     use litebox_broker_protocol::message::ReadinessNotification;
     use litebox_broker_protocol::readiness::ReadinessFlags;
+    use litebox_broker_protocol::shared_buffer::{SHARED_BUFFER_POOL_SIZE, SharedBufferSlotIndex};
     use litebox_broker_protocol::{ObjectHandle, ProcessId, ProtocolVersion, ThreadId};
     use litebox_broker_transport::channel::LocalNotificationChannel;
+    use litebox_broker_transport::shared_memory::HeapSharedMemory;
     use std::sync::Mutex;
 
     use crate::test_support::test_broker_local;
@@ -442,22 +475,30 @@ mod tests {
 
     #[test]
     fn negotiate_runs_setup_after_response_before_active_requests() {
+        let presentation = SharedBufferSequence::new(&[SharedBufferSlotIndex(1)], 3).unwrap();
         let channel = FakeControlChannel::new(
             Some(BrokerHandshakeResponse::Negotiated {
                 broker_protocol_version: BROKER_PROTOCOL_VERSION,
                 process_id: test_process_id(),
                 initial_thread_id: ThreadId(2),
+                presentation,
                 startup: None,
             }),
             None,
         );
+        let memory: Arc<dyn SharedMemory> =
+            Arc::new(HeapSharedMemory::new(SHARED_BUFFER_POOL_SIZE));
+        SharedBufferPool::new(Arc::clone(&memory), SHARED_BUFFER_LAYOUT)
+            .unwrap()
+            .write_sequence(presentation, 0, &[1, 2, 3])
+            .unwrap();
         let setup_calls = Cell::new(0);
         let (local, startup, ()) = BrokerLocal::negotiate(channel, |channel| {
             assert!(channel.sent_handshake_request.is_some());
             assert!(channel.handshake_response.is_none());
             assert!(channel.sent_request.borrow().is_none());
             setup_calls.set(setup_calls.get() + 1);
-            Ok((channel, noop_shared_memory(), ()))
+            Ok((channel, memory, ()))
         })
         .unwrap();
 
@@ -471,6 +512,7 @@ mod tests {
         assert!(startup.is_none());
         assert_eq!(local.process_id(), test_process_id());
         assert_eq!(local.initial_thread_id(), ThreadId(2));
+        assert_eq!(local.presentation(), [1, 2, 3]);
     }
 
     #[test]
@@ -589,6 +631,7 @@ mod tests {
                 broker_protocol_version,
                 process_id: test_process_id(),
                 initial_thread_id: ThreadId(2),
+                presentation: empty_presentation(),
                 startup: None,
             }),
             None,
@@ -683,6 +726,7 @@ mod tests {
                 broker_protocol_version: BROKER_PROTOCOL_VERSION,
                 process_id: test_process_id(),
                 initial_thread_id: ThreadId(2),
+                presentation: empty_presentation(),
                 startup: None,
             }),
             None,
@@ -708,6 +752,7 @@ mod tests {
                 broker_protocol_version: BROKER_PROTOCOL_VERSION,
                 process_id: test_process_id(),
                 initial_thread_id: ThreadId(2),
+                presentation: empty_presentation(),
                 startup: None,
             }),
             None,
@@ -779,6 +824,11 @@ mod tests {
         {
             Ok(())
         }
+    }
+
+    /// The presentation map descriptor of a process whose launch has none.
+    fn empty_presentation() -> SharedBufferSequence {
+        SharedBufferSequence::new(&[SharedBufferSlotIndex(1)], 0).unwrap()
     }
 
     pub(crate) fn noop_shared_memory() -> Arc<dyn SharedMemory> {
