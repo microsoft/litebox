@@ -108,6 +108,8 @@ impl SwitchState {
 /// The main thread, which joins the others (see [`join_all`]).
 struct MainThread {
     state: SwitchState,
+    /// Only the main thread of a single-threaded driver borrows a mailbox.
+    driver_window_borrowed: AtomicBool,
     /// Every thread from `spawn` that may not have been reaped. Futex-based
     /// (unlike the timers' lock, which waits take): a thread may be preempted
     /// holding it.
@@ -119,9 +121,15 @@ struct MainThread {
 
 static MAIN: MainThread = MainThread {
     state: SwitchState::new(),
+    driver_window_borrowed: AtomicBool::new(false),
     others: litebox_platform::sync::Mutex::new(Vec::new()),
     forked: litebox_platform::sync::Mutex::new(None),
 };
+
+/// Reentrancy guard, independent of the thread pointer reset by waits.
+pub(crate) fn driver_window_borrowed() -> &'static AtomicBool {
+    &MAIN.driver_window_borrowed
+}
 
 /// The calling thread's switch state. A GS base of zero is the main
 /// thread's, before it starts and after each wait for a request (see

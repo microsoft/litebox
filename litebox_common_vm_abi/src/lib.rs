@@ -179,6 +179,9 @@
 //!
 //! # Broker
 //!
+//! Scheduler-driven device services have no association: both broker ranges in
+//! [`StartupInfo`] are zero and unmapped, and their lockdown denies the handshake.
+//!
 //! Active traffic uses the userland broker's shared-memory transport:
 //!
 //! - [`CallId::BrokerHandshake`] negotiates the association and activates the
@@ -232,6 +235,8 @@ extern crate alloc;
 
 pub mod envelope;
 pub mod program;
+pub mod virtio_console;
+pub mod virtio_net;
 
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, TryFromBytes};
 
@@ -1243,9 +1248,11 @@ pub struct StartupInfo {
     pub upcall_stack: UserRange,
     /// See [Messages](crate#messages).
     pub message_window: UserRange,
-    /// Broker payloads. See [Broker](crate#broker).
+    /// Broker payloads. Empty and unmapped for a driver without an
+    /// association. See [Broker](crate#broker).
     pub broker_shared_memory: UserRange,
-    /// Broker control ring, at its start. See [Broker](crate#broker).
+    /// Broker control ring, at its start. Empty and unmapped for a driver
+    /// without an association. See [Broker](crate#broker).
     pub broker_control_ring: UserRange,
 }
 

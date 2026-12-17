@@ -21,11 +21,12 @@
 //! one if the process has work another may take; those that found it claimed,
 //! or, if none of them is idle, an idle one for work shared, or published
 //! without the claim (e.g., a thread parked), that no step has polled since;
-//! and the boot CPU if it stopped, or is quiescent.
+//! and the boot CPU if a client-driven service stopped or is quiescent.
+//! Driver waits are scheduler-local except during a wait for global idle.
 
-use crate::Inner;
 use crate::sched::{CpuCounts, bit};
 use crate::thread::Thread;
+use crate::{Inner, Profile};
 use alloc::sync::Arc;
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -87,7 +88,9 @@ pub(crate) struct Owned {
 // references, and add to their `broker_time`, atomically.
 // What other CPUs reach otherwise is thread-safe itself: the parts of
 // `inner` it shares with the broker (e.g., its readiness) and the platform,
-// and its `platform` (e.g., for a claim wait's clock) and `address_space`,
+// the fixed profile discriminant, the driver endpoint and broker handle
+// (both `Sync`), the atomic unpolled bit, and its
+// `platform` (e.g., for a claim wait's clock) and `address_space`,
 // which never change; the rest of `Owned` is atomic. Its last reference drops
 // it, with exclusive access.
 unsafe impl Send for Owned {}
@@ -211,7 +214,7 @@ impl Owned {
     /// After work of the process published without its claim (e.g., a thread
     /// parked), which only a step that claims it may take.
     pub(crate) fn publish(&self) {
-        self.inner.broker.set_unpolled(true);
+        self.inner.set_unpolled(true);
     }
 
     /// Whether the process waits for a request, or is dead.
@@ -220,23 +223,40 @@ impl Owned {
     }
 
     pub(crate) fn is_quiescent(&self) -> bool {
-        let broker = &self.inner.broker;
-        self.quiescent.load(Ordering::SeqCst)
-            && broker.is_idle()
-            && (self.is_dead() || !(broker.has_failed() || broker.shutdown_requested()))
+        if !self.quiescent.load(Ordering::SeqCst) {
+            return false;
+        }
+        match &self.inner.profile {
+            Profile::Runner { association, .. } => {
+                association.is_idle()
+                    && (self.is_dead()
+                        || (!association.has_failed() && !association.shutdown_requested()))
+            }
+            // A driver in ReplyAndWait may now have work. Once dead it must
+            // remain reapable even if the device continues interrupting.
+            Profile::Driver { endpoint, .. } => self.is_dead() || !endpoint.pending(),
+        }
     }
 
     pub(crate) fn is_dead(&self) -> bool {
         self.dead.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn serves(&self, key: litebox_platform_vm_kernel::kthread::WaitKey<'_>) -> bool {
+        matches!(&self.inner.profile, Profile::Driver { endpoint, .. }
+            if endpoint.reply_queue().is_some_and(|queue| key.matches(queue)) && endpoint.pending())
+    }
+
     pub(crate) fn owns(&self, thread: &AssociationThread) -> bool {
-        self.inner.broker.owns(thread)
+        self.inner.association().is_some_and(|a| a.owns(thread))
     }
 
     /// Without the claim: set at creation, and atomic.
-    pub(crate) fn broker_usage(&self) -> &Arc<AtomicU64> {
-        &self.inner.broker_usage
+    pub(crate) fn broker_usage(&self) -> Option<&Arc<AtomicU64>> {
+        match &self.inner.profile {
+            Profile::Runner { usage, .. } => Some(usage),
+            Profile::Driver { .. } => None,
+        }
     }
 
     pub(crate) fn address_space(&self) -> AddressSpaceId {
@@ -259,6 +279,22 @@ impl Owned {
     pub(crate) fn runnable(&self) -> Option<u64> {
         let cpu_time = self.runnable.load(Ordering::Relaxed);
         (cpu_time != u64::MAX).then_some(cpu_time)
+    }
+}
+
+impl Inner {
+    fn set_unpolled(&self, value: bool) {
+        match &self.profile {
+            Profile::Runner { association, .. } => association.set_unpolled(value),
+            Profile::Driver { unpolled, .. } => unpolled.store(value, Ordering::SeqCst),
+        }
+    }
+
+    fn is_unpolled(&self) -> bool {
+        match &self.profile {
+            Profile::Runner { association, .. } => association.is_unpolled(),
+            Profile::Driver { unpolled, .. } => unpolled.load(Ordering::SeqCst),
+        }
     }
 }
 
@@ -296,7 +332,7 @@ impl<'a> Claim<'a> {
     /// so that what is published meanwhile is unpolled again (see
     /// `Association::set_unpolled`).
     pub(crate) fn begin_poll(&self) {
-        self.broker.set_unpolled(false);
+        self.set_unpolled(false);
     }
 
     /// Records the CPU `thread` runs on, or that it no longer runs (see
@@ -349,10 +385,12 @@ impl Drop for Claim<'_> {
         owned.dead.store(dead, Ordering::SeqCst);
         owned.quiescent.store(quiescent, Ordering::SeqCst);
         // For its association's thread, whose park then wakes the boot CPU.
-        inner.broker.set_stopped(stopped);
+        if let Some(association) = inner.association() {
+            association.set_stopped(stopped);
+        }
         let share = inner.shared.take();
         if share {
-            inner.broker.set_unpolled(true);
+            inner.set_unpolled(true);
         }
         owned.holder.store(NO_CPU, Ordering::SeqCst);
         // Before the wake: the CPU it wakes may contend with the next holder,
@@ -366,11 +404,13 @@ impl Drop for Claim<'_> {
                 .filter(|&cpu| contended & bit(cpu) != 0)
                 .fold(false, |woken, cpu| cpu::wake(cpu) | woken);
             // Busy, they may not look again for a slice.
-            if !(woken || share) && inner.broker.is_unpolled() {
+            if !(woken || share) && inner.is_unpolled() {
                 cpu::wake_idle(cpu::current());
             }
         }
-        if (stopped && !was_stopped) || owned.is_quiescent() {
+        if ((stopped && !was_stopped) || owned.is_quiescent())
+            && (dead || inner.association().is_some() || inner.broker_handle().has_idle_waiter())
+        {
             // For what its services wait for (see `Scheduler::run_until`).
             cpu::wake(CpuId::BOOT);
         }

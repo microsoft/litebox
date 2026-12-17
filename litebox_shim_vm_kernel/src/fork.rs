@@ -51,7 +51,7 @@ impl Inner {
         if thread != NewThread::default() {
             return Err(Status::InvalidArgument);
         }
-        if self.started_runner_config.is_none() {
+        if self.association().is_none() || self.started_runner_config.is_none() {
             return Err(Status::Unsupported);
         }
         Ok(())
@@ -115,8 +115,7 @@ impl Inner {
                 _ => Status::NoMemory,
             })
             .and_then(|(shared_memory, control_ring)| {
-                self.broker
-                    .broker()
+                self.broker_handle()
                     .associate_clone(shared_memory, control_ring)
             })
             .inspect_err(|_| {
@@ -135,12 +134,12 @@ impl Inner {
             gate: self.gate.clone(),
             executable: self.executable.clone(),
             mappings,
-            broker,
             timer: self.timer,
             started_runner_config: self.started_runner_config.clone(),
             state: RefCell::new(State::Cloned {
                 upcall_entry: self.upcall_entry(),
             }),
+            profile: crate::Profile::runner(broker),
             lockdown: Cell::new(self.lockdown.get()),
             entries: Cell::new(0),
             reflected: Cell::new(0),
@@ -150,7 +149,6 @@ impl Inner {
             threads: RefCell::new(alloc::vec![new_thread(Thread::cloned(thread, slot))]),
             // As Linux's `fork`: the clone has used none.
             reaped_usage: Cell::new(crate::usage::CpuUsage::default()),
-            broker_usage: alloc::sync::Arc::default(),
             next_thread: Cell::new(thread::MAIN + 1),
             pending_clone: RefCell::new(None),
             next_clone: Cell::new(1),
@@ -208,7 +206,10 @@ impl Inner {
             launch.fail(BrokerError::PolicyDenied);
             return;
         };
-        claim.broker.adopt(launch);
+        claim
+            .association()
+            .expect("only a runner can be cloned")
+            .adopt(launch);
         *claim.state.borrow_mut() = State::Serving { upcall_entry };
         log::debug!("process clone {id} adopted");
         // Runnable: for any CPU to take, once released.

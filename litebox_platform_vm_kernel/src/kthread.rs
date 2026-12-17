@@ -19,6 +19,7 @@ use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use core::cell::Cell;
 use core::marker::PhantomData;
+use core::num::NonZeroUsize;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use litebox_common_linux::PAGE_SIZE;
@@ -326,7 +327,7 @@ impl Kthread {
     pub fn is_due(&self, now: Instant) -> bool {
         let control = self.0.0.control();
         match control.state.get() {
-            State::Slept => {
+            State::Slept(_) => {
                 control.waker.wakes() != control.slept_after.get()
                     || control
                         .deadline
@@ -340,9 +341,21 @@ impl Kthread {
 
     pub fn deadline(&self) -> Option<Instant> {
         let control = self.0.0.control();
-        (control.state.get() == State::Slept)
+        matches!(control.state.get(), State::Slept(_))
             .then(|| control.deadline.get())
             .flatten()
+    }
+
+    /// The queue whose producer may run before this sleep is published.
+    pub fn handoff(&self) -> Option<WaitKey<'_>> {
+        let control = self.0.0.control();
+        let State::Slept(Some(queue)) = control.state.get() else {
+            return None;
+        };
+        Some(WaitKey {
+            queue,
+            caller: &control.waker,
+        })
     }
 
     /// # Panics
@@ -374,7 +387,7 @@ impl Kthread {
         unsafe { switch(runner_rsp, control.rsp.get()) };
         let slice_end = with_per_cpu_variables(PerCpuVariables::clear_kthread);
         let ran = match control.state.get() {
-            State::Slept => Ran::Slept(Self(stack)),
+            State::Slept(_) => Ran::Slept(Self(stack)),
             State::Parked => Ran::Parked(Self(stack)),
             State::Preempted => Ran::Preempted(Self(stack)),
             State::Finished => {
@@ -466,6 +479,21 @@ fn end_slice(pcv: &PerCpuVariables) {
 
 pub struct WaitQueue(Waiters);
 
+/// A synchronous wait borrowed from a stopped thread. Its registration
+/// keeps the queue in place until the thread resumes. The address is only
+/// compared, never dereferenced, and the key cannot outlive the stop.
+#[derive(Clone, Copy)]
+pub struct WaitKey<'a> {
+    queue: NonZeroUsize,
+    caller: &'a Waker,
+}
+
+impl WaitKey<'_> {
+    pub fn matches(self, queue: &WaitQueue) -> bool {
+        self.queue == NonNull::from(&queue.0).addr()
+    }
+}
+
 impl Default for WaitQueue {
     fn default() -> Self {
         Self::new()
@@ -492,6 +520,19 @@ impl WaitQueue {
         Prepared {
             registration: self.0.register(waker),
             _thread: PhantomData,
+        }
+    }
+
+    /// Wake the single caller of a synchronous service. If its scheduler is
+    /// about to inspect this very wait, there is no need to interrupt an idle
+    /// CPU or cut the caller's own remaining slice short.
+    pub fn wake_caller(&self, handoff: Option<WaitKey<'_>>) {
+        if let Some(key) = handoff.filter(|key| key.matches(self)) {
+            // Signal exactly this sleeper. As after a timeout, dropping its
+            // registration on resumption removes its entry from the queue.
+            key.caller.wake();
+        } else {
+            self.wake(1);
         }
     }
 
@@ -531,6 +572,21 @@ impl Prepared<'_> {
     ///
     /// With interrupts disabled.
     pub fn sleep(self, deadline: Option<Instant>) {
+        self.sleep_inner(deadline, None);
+    }
+
+    /// Sleep as usual, but invite the scheduler to run this queue's producer
+    /// in the remaining slice before putting the sleeper on the run queue.
+    ///
+    /// # Panics
+    ///
+    /// With interrupts disabled.
+    pub fn sleep_with_handoff(self, deadline: Instant) {
+        let key = NonNull::from(self.registration.waiters).addr();
+        self.sleep_inner(Some(deadline), Some(key));
+    }
+
+    fn sleep_inner(self, deadline: Option<Instant>, handoff: Option<NonZeroUsize>) {
         assert!(
             x86_64::instructions::interrupts::are_enabled(),
             "a kernel thread sleeps in a section with interrupts disabled"
@@ -542,7 +598,7 @@ impl Prepared<'_> {
                 .control()
                 .slept_after
                 .set(registration.seen);
-            stop(State::Slept, deadline);
+            stop(State::Slept(handoff), deadline);
         }
     }
 }
@@ -624,7 +680,7 @@ struct Control {
 enum State {
     New,
     Running,
-    Slept,
+    Slept(Option<NonZeroUsize>),
     Parked,
     Preempted,
     Finished,
@@ -814,8 +870,27 @@ pub(crate) fn self_check() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Waiters, Waker};
+    use super::{WaitKey, WaitQueue, Waiters, Waker};
     use alloc::sync::Arc;
+    use core::ptr::NonNull;
+
+    #[test]
+    fn a_direct_reply_signals_only_the_borrowed_sleeper() {
+        let queue = WaitQueue::new();
+        let other = queue.0.register(Arc::default());
+        let caller = queue.0.register(Arc::default());
+        let key = WaitKey {
+            queue: NonNull::from(caller.waiters).addr(),
+            caller: &caller.waiter,
+        };
+        assert!(!key.matches(&WaitQueue::new()));
+        queue.wake_caller(Some(key));
+        assert!(caller.is_woken());
+        assert!(!other.is_woken());
+        drop(caller);
+        assert_eq!(queue.0.wake(2), 1);
+        assert!(other.is_woken());
+    }
 
     #[test]
     fn a_nested_registration_erases_no_wake() {

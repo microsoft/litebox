@@ -44,6 +44,31 @@ impl Protocol {
     /// the runner's arguments; the reply is its exit status. The program's
     /// files are the runner's (e.g., the broker's). No identity or images.
     pub const PROGRAM: Self = Self(2);
+    /// Reserved for the retired metadata-only network queue protocol.
+    pub const VIRTIO_NET: Self = Self(3);
+    /// A vsock metadata batch, without any socket payload bytes.
+    pub const VIRTIO_VSOCK: Self = Self(4);
+    /// A tagged FUSE metadata snapshot or its decoded projection.
+    pub const VIRTIO_FS: Self = Self(5);
+    /// A single-port console grant or queue commands, never stream bytes.
+    pub const VIRTIO_CONSOLE: Self = Self(6);
+    /// External network service: socket commands, RX slots and Ethernet proposals.
+    pub const NETWORK: Self = Self(7);
+
+    /// An envelope with `payload` as its only part.
+    pub fn wrap(self, payload: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+        let layout = Layout::new(self, &[(PartKind::PAYLOAD, payload.len() as u64)]).ok()?;
+        let mut message = alloc::vec![0u8; usize::try_from(layout.message_len()).ok()?];
+        layout.write_table(&mut message).ok()?;
+        message[layout.parts()[0].range()].copy_from_slice(payload);
+        Some(message)
+    }
+
+    /// Check the framing and protocol of a payload-only envelope.
+    pub fn single_payload(self, message: &[u8]) -> Option<&[u8]> {
+        let envelope = Envelope::parse(message).ok()?;
+        (envelope.protocol() == self && envelope.parts().len() == 1).then(|| envelope.payload())
+    }
 }
 
 #[derive(

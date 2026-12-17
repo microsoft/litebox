@@ -363,6 +363,11 @@ impl<F: Frames + 'static> Mappings<F> {
         }
     }
 
+    /// Includes lazy mappings that have not faulted in a single page yet.
+    pub(super) fn overlaps(&self, range: &Range<usize>) -> bool {
+        self.regions.borrow().overlaps(range)
+    }
+
     /// A copy of the record, for a copy of the address space (see
     /// `VmKernel::clone_address_space`), which must be current, attaching it
     /// to the memory the record maps.
@@ -400,7 +405,7 @@ impl<F: Frames + 'static> Mappings<F> {
         populate: Populate,
         sharing: Sharing,
     ) -> Result<(), Status> {
-        if placement == Placement::NoReplace && self.regions.borrow().overlaps(&range) {
+        if placement == Placement::NoReplace && self.overlaps(&range) {
             return Err(Status::Exists);
         }
         let displaced = self.mapped_in(&range);
@@ -444,7 +449,7 @@ impl<F: Frames + 'static> Mappings<F> {
             return Err(Status::InvalidArgument);
         }
         let offset_usize = usize::try_from(offset).map_err(|_| Status::InvalidArgument)?;
-        if placement == Placement::NoReplace && self.regions.borrow().overlaps(&range) {
+        if placement == Placement::NoReplace && self.overlaps(&range) {
             return Err(Status::Exists);
         }
         let displaced = self.mapped_in(&range);

@@ -38,6 +38,7 @@ pub(crate) fn kthreads(devices: &Devices) {
     assert!(b.is_due(now), "a lock's release wakes its sleeper");
     finished(step(b));
     finished(step(c));
+    check_driver_waits();
     devices.arm(None);
     let spin = Arc::new(AtomicBool::new(true));
     let stack = Stack::allocate().expect("a kernel thread stack");
@@ -85,6 +86,30 @@ pub(crate) fn kthreads(devices: &Devices) {
     finished(step(thread));
     devices.arm(None);
     cpu::acknowledge();
+}
+
+/// Model two synchronous shares. Use synthetic times so a slow host can't
+/// change whether the wait is due. No driver or real timer is needed.
+fn check_driver_waits() {
+    let before = Instant::from_nanos(0);
+    let deadline = Instant::from_nanos(1);
+    let wait = |queue: &Arc<WaitQueue>| {
+        let queue = queue.clone();
+        start(move || queue.prepare().sleep_with_handoff(deadline))
+    };
+    let a = Arc::new(WaitQueue::new());
+    let b = Arc::new(WaitQueue::new());
+    let first = wait(&a);
+    let second = wait(&b);
+    let key = first.handoff().expect("driver wait offers a handoff");
+    assert!(key.matches(&a) && !key.matches(&b));
+    // A different queue must take the ordinary wake path, not resume `first`.
+    b.wake_caller(Some(key));
+    assert!(second.is_due(before) && !first.is_due(before));
+    finished(step(second));
+    assert!(first.is_due(deadline));
+    finished(step(first));
+    assert_eq!(a.wake(1), 0, "no registration remains after timeout");
 }
 
 fn start(work: impl FnOnce() + Send + 'static) -> Kthread {

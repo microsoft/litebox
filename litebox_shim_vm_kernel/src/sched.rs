@@ -12,7 +12,7 @@ use core::sync::atomic::AtomicBool;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 use litebox_broker_vm_kernel::{
-    AssociationThread, Broker, BrokerHandle, EnterError, Events, WaitState,
+    Association, AssociationThread, Broker, BrokerHandle, EnterError, Events, Stopped, WaitState,
 };
 use litebox_common_vm_abi::Status;
 use litebox_platform::time::{Instant as _, TimeProvider as _};
@@ -141,7 +141,7 @@ struct BrokerThread {
     id: u64,
     run: BrokerRun,
     account: Account,
-    /// An association's: its process's `broker_usage`.
+    /// An association's: its runner's broker CPU time.
     usage: Option<Arc<AtomicU64>>,
 }
 
@@ -243,9 +243,10 @@ impl Scheduler {
 
     /// Runs the processes until `done`, checked between steps, or until
     /// nothing runs, without checking `done`
-    /// after that last step. On the boot CPU, which a process that stops
-    /// wakes, as does the end of broker work in [`Self::run_until_idle`] and
-    /// [`Self::shut_down_broker`]: so `done` must change only so (e.g.,
+    /// after that last step. On the boot CPU, which a client-driven process
+    /// that stops wakes (not an ordinary driver wait), as does the end of
+    /// broker work in [`Self::run_until_idle`] and [`Self::shut_down_broker`]:
+    /// so `done` must change only so (e.g.,
     /// [`crate::Process::is_stopped`]).
     pub fn run_until(&self, mut done: impl FnMut() -> bool) {
         debug_assert_eq!(cpu::current(), CpuId::BOOT, "services run on the boot CPU");
@@ -414,7 +415,7 @@ impl litebox_broker_vm_kernel::RunQueue for Scheduler {
             let process = queue.processes.iter().find(|process| process.owns(&thread));
             (
                 queue.floor,
-                process.map(|process| process.broker_usage().clone()),
+                process.and_then(|process| process.broker_usage()).cloned(),
             )
         };
         self.0
@@ -670,6 +671,7 @@ impl Shared {
             claim.shut_down_if_requested();
             claim.enforce_cpu_time_limit();
             claim.spawn_launched(&mut spawned);
+            claim.poll_driver(None);
             found.poll(claim, floor, last);
         }
         if !spawned.is_empty() {
@@ -687,7 +689,7 @@ impl Shared {
                 found.other(best.key.0);
                 best.claim.share();
             }
-            self.run_broker(cpu, broker, &found);
+            self.run_broker(cpu, broker, &found, &processes);
             return true;
         }
         let Some(best) = found.best.take() else {
@@ -700,7 +702,7 @@ impl Shared {
             let claims = (!held).then_some(claims + claimed);
             return self.idle(cpu, found, claims);
         };
-        self.run_best(cpu, best, &found);
+        self.run_best(cpu, best, &found, &processes);
         true
     }
 
@@ -801,10 +803,122 @@ impl Shared {
             queue.start_run(Role::Association);
             queue.brokers.swap_remove(at)
         };
-        self.run_broker(cpu::current(), broker, &found);
+        self.run_broker(cpu::current(), broker, &found, &[]);
     }
 
-    fn run_broker(&self, cpu: CpuId, mut broker: BrokerThread, found: &Found<'_>) {
+    /// A sleeping broker may lend the rest of its slice to a synchronous
+    /// driver. No process claim or queue lock spans the broker run. Use only
+    /// this step's snapshot, which pins the address spaces across switches.
+    fn run_association(
+        &self,
+        mut broker: AssociationThread,
+        mut end: Option<Instant>,
+        processes: &[Arc<Owned>],
+        started: u64,
+    ) -> (Stopped, Option<Instant>, u64) {
+        // Enough for a short path walk, not a whole directory scan. Each
+        // hop inherits the same (possibly shortened) caller deadline.
+        const MAX_HANDOFFS: usize = 4;
+        let mut driver_time = 0u64;
+        let mut remaining = MAX_HANDOFFS;
+        let stopped = loop {
+            let (stopped, until) = broker.run(end);
+            end = until;
+            let (Some(key), Some(limit)) = (stopped.handoff(), end) else {
+                break stopped;
+            };
+            if remaining == 0 || self.platform.now() >= limit {
+                break stopped;
+            }
+            let Some(process) = processes.iter().find(|process| process.serves(key)) else {
+                break stopped;
+            };
+            let start = self.platform.cpu_clock();
+            let limit = self.run_driver(process, key, limit);
+            end = Some(limit);
+            // `run_slice` charged the driver. Don't also bill its caller.
+            driver_time = driver_time.saturating_add(elapsed_since(self.platform, start));
+            let now = self.platform.now();
+            if now >= limit {
+                break stopped;
+            }
+            broker = match stopped.resume_if_due(now) {
+                Ok(thread) => thread,
+                Err(stopped) => break stopped,
+            };
+            remaining -= 1;
+        };
+        let elapsed = elapsed_since(self.platform, started).saturating_sub(driver_time);
+        (stopped, end, elapsed)
+    }
+
+    /// Only enter a waiting single-threaded driver. If another CPU claimed it,
+    /// or the driver doesn't reply in this slice, normal scheduling takes over.
+    fn run_driver(
+        &self,
+        process: &Arc<Owned>,
+        key: kthread::WaitKey<'_>,
+        limit: Instant,
+    ) -> Instant {
+        let Some(claim) = process.try_claim() else {
+            return limit;
+        };
+        // Never enter a parked run, a driver still starting up, or a
+        // process with other threads. Those need the full scheduler poll.
+        if process.is_running() || !claim.is_stopped() {
+            return limit;
+        }
+        claim.shut_down_if_requested();
+        claim.enforce_cpu_time_limit();
+        let thread = match claim.threads.borrow().as_slice() {
+            [thread] if !thread.exited.get() && thread.suspended.get() == Suspended::No => {
+                thread.clone()
+            }
+            _ => return limit,
+        };
+        if !claim.poll_driver(None) {
+            return limit;
+        }
+        let time = counted(thread.cpu_time.get(), self.queue.lock().floor);
+        thread.cpu_time.set(time);
+        claim.set_runnable(Some(time));
+        thread.start_slice(self.platform);
+        thread.slice_end.set(Some(limit));
+        claim.take_notified(&thread);
+        let end = thread.slice_end.get().unwrap_or(limit);
+        if self.platform.now() >= end {
+            claim.share();
+            return end;
+        }
+        let cpu = cpu::current();
+        self.counts[cpu.index()]
+            .slices
+            .fetch_add(1, Ordering::Relaxed);
+        match self.run_slice(cpu, claim, &thread, Some(end)) {
+            Slice::Claimed(claim) => {
+                if thread.suspended.get() == Suspended::No {
+                    claim.poll_driver(Some(key));
+                }
+                if !claim.is_stopped() {
+                    claim.share();
+                }
+                thread.slice_end.get().unwrap_or(end)
+            }
+            Slice::Parked { .. } | Slice::Released { .. } => {
+                process.publish();
+                cpu::wake_idle(cpu);
+                end
+            }
+        }
+    }
+
+    fn run_broker(
+        &self,
+        cpu: CpuId,
+        mut broker: BrokerThread,
+        found: &Found<'_>,
+        processes: &[Arc<Owned>],
+    ) {
         let now = self.platform.now();
         let started = self.platform.cpu_clock();
         let slice_end = run_end(now, found.wake);
@@ -820,16 +934,13 @@ impl Shared {
         let ended = || counts.claims.fetch_add(1, Ordering::SeqCst);
         let cpu_time = match broker.run {
             BrokerRun::Association(thread) => {
-                let (stopped, _) = thread.run(Some(slice_end));
+                let (stopped, _, elapsed) =
+                    self.run_association(thread, Some(slice_end), processes, started);
                 ended();
                 #[cfg(debug_assertions)]
                 self.hooks
                     .note_broker_slice(stopped.was_preempted(), capped, self.platform.now());
-                charge_broker(
-                    &mut broker.account,
-                    broker.usage.as_ref(),
-                    elapsed_since(self.platform, started),
-                );
+                charge_broker(&mut broker.account, broker.usage.as_ref(), elapsed);
                 let cpu_time = broker.account.key();
                 // Before its stop is published, which may wake the boot CPU, which must not
                 // find it running.
@@ -931,7 +1042,7 @@ impl Shared {
         }
     }
 
-    fn run_best(&self, cpu: CpuId, best: Best<'_>, found: &Found<'_>) {
+    fn run_best(&self, cpu: CpuId, best: Best<'_>, found: &Found<'_>, processes: &[Arc<Owned>]) {
         let Best {
             mut claim,
             thread,
@@ -951,6 +1062,9 @@ impl Shared {
         if siblings {
             claim.share();
         }
+        // A second batch can reuse the current address space. Don't string
+        // runs together across a competing runnable thread or a slice end.
+        let mut follow_up = found.others.is_none() && found.held.is_none();
         let end = loop {
             claim = match self.run_slice(cpu, claim, &thread, slice_end) {
                 Slice::Claimed(claim) => claim,
@@ -958,7 +1072,7 @@ impl Shared {
             };
             match thread.suspended.get() {
                 Suspended::InBroker(_) => {
-                    match self.hand_off(cpu, claim, &thread, thread.slice_end.get()) {
+                    match self.hand_off(cpu, claim, &thread, thread.slice_end.get(), processes) {
                         HandOff::Resumed(again) => claim = again,
                         HandOff::Released { cpu_time } => break Slice::Released { cpu_time },
                         HandOff::Over(claim) => break Slice::Claimed(claim),
@@ -967,6 +1081,14 @@ impl Shared {
                 // It keeps the rest of its slice too, for the runner to let go
                 // of what it held across the call.
                 Suspended::Cloned { .. } => {}
+                Suspended::No => {
+                    // Consume the reply even when another CPU will run the
+                    // next batch. Never leave a reply for a boot-CPU poll.
+                    if !claim.poll_driver(None) || !follow_up {
+                        break Slice::Claimed(claim);
+                    }
+                    follow_up = false;
+                }
                 _ => break Slice::Claimed(claim),
             }
             // Unless another may run now. The slice may have been cut short
@@ -1023,11 +1145,15 @@ impl Shared {
         claim: Claim<'a>,
         thread: &Arc<Thread>,
         slice_end: Option<Instant>,
+        processes: &[Arc<Owned>],
     ) -> HandOff<'a> {
+        let crate::Profile::Runner { association, usage } = &claim.profile else {
+            return HandOff::Over(claim);
+        };
         let call = thread.suspended.get();
         let unparked = match call {
-            Suspended::InBroker(BrokerCall::Wake(ticket)) => claim.broker.wake_broker(ticket),
-            Suspended::InBroker(BrokerCall::Handshake { .. }) => claim.broker.post_handshake(),
+            Suspended::InBroker(BrokerCall::Wake(ticket)) => association.wake_broker(ticket),
+            Suspended::InBroker(BrokerCall::Handshake { .. }) => association.post_handshake(),
             _ => None,
         };
         let Some(broker) = unparked else {
@@ -1035,7 +1161,7 @@ impl Shared {
         };
         let start_at = self.platform.now();
         let at_call = thread.cpu_time.get();
-        let usage = claim.process().broker_usage().clone();
+        let usage = usage.clone();
         let caller = |key| Account::Caller {
             broker_time: thread.broker_time.clone(),
             key,
@@ -1059,11 +1185,11 @@ impl Shared {
         let counts = &self.counts[cpu.index()];
         counts.claims.fetch_add(1, Ordering::SeqCst);
         let started = self.platform.cpu_clock();
-        let (stopped, slice_end) = broker.run(slice_end);
+        let (stopped, slice_end, elapsed) =
+            self.run_association(broker, slice_end, processes, started);
         #[cfg(debug_assertions)]
         self.hooks
             .note_broker_slice(stopped.was_preempted(), capped, self.platform.now());
-        let elapsed = elapsed_since(self.platform, started);
         usage.fetch_add(elapsed, Ordering::Relaxed);
         let used = charged(elapsed);
         // Before its stop's publication may end the call.
@@ -1091,7 +1217,8 @@ impl Shared {
             };
         };
         let others = |claim: &Claim<'_>| {
-            if claim.broker.has_failed() {
+            let association = claim.association().expect("retook the same runner's claim");
+            if association.has_failed() {
                 return true;
             }
             let threads = claim.threads.borrow();
@@ -1100,7 +1227,7 @@ impl Shared {
                     matches!(
                         other.suspended.get(),
                         Suspended::InBroker(BrokerCall::Handshake { .. })
-                    ) && claim.broker.has_handshake_reply()
+                    ) && association.has_handshake_reply()
                 };
                 !(Arc::ptr_eq(other, thread) && other.suspended.get() == call)
                     && (waits_on_ring(other) || replied())
@@ -1255,7 +1382,9 @@ impl Shared {
                 continue;
             };
             if thread.suspended.get() == *suspended {
-                claim.broker.abandon_wait();
+                if let Some(association) = claim.association() {
+                    association.abandon_wait();
+                }
                 thread.suspended.set(Suspended::Woken(Err(Status::Stalled)));
                 claim.share();
             }
@@ -1346,7 +1475,7 @@ impl<'a> Found<'a> {
     /// releases it, for another CPU to take if it has work left.
     fn poll(&mut self, claim: Claim<'a>, floor: u64, last: (u64, u64)) {
         let process = claim.process();
-        if claim.broker.has_failed() {
+        if claim.association().is_some_and(Association::has_failed) {
             claim.kill("broker association failed");
         }
         let threads = claim.threads.borrow().clone();
@@ -1470,12 +1599,15 @@ impl Inner {
     /// notifications, so that one published to it notifies every CPU: they
     /// poll the waits again.
     fn mark_notification_waiter(&self) {
+        let Some(association) = self.association() else {
+            return;
+        };
         let waiting = self
             .threads
             .borrow()
             .iter()
             .any(|thread| !thread.exited.get() && waits_for_notifications(thread));
-        self.broker.set_notification_waiter(waiting);
+        association.set_notification_waiter(waiting);
     }
 
     pub(crate) fn share_cpu(&self) {
@@ -1513,35 +1645,34 @@ impl Inner {
             return Turn::Stopped;
         }
         let wait = match thread.suspended.get() {
-            Suspended::InBroker(BrokerCall::Wake(ticket)) => {
-                // It ends once its handoff did; if the association failed, the process dies
-                // instead, as a handoff does not look.
-                if !self.broker.handed_off(ticket) {
-                    return Turn::InBroker;
-                }
-                if self.broker.has_failed() {
+            Suspended::InBroker(call) => {
+                let association = self.association().expect("only a runner enters the broker");
+                let resumed = match call {
+                    BrokerCall::Wake(ticket) if association.handed_off(ticket) => {
+                        Suspended::Woken(Ok(()))
+                    }
+                    BrokerCall::Handshake { slot } if association.has_handshake_reply() => {
+                        Suspended::Handshaken { slot }
+                    }
+                    _ => return Turn::InBroker,
+                };
+                // A handoff does not check for association failure.
+                if association.has_failed() {
                     self.kill("broker association failed");
                     return Turn::Stopped;
                 }
-                thread.suspended.set(Suspended::Woken(Ok(())));
-                None
-            }
-            Suspended::InBroker(BrokerCall::Handshake { slot }) => {
-                if !self.broker.has_handshake_reply() {
-                    return Turn::InBroker;
-                }
-                if self.broker.has_failed() {
-                    self.kill("broker association failed");
-                    return Turn::Stopped;
-                }
-                thread.suspended.set(Suspended::Handshaken { slot });
+                thread.suspended.set(resumed);
                 None
             }
             Suspended::Waiting(wait) => Some(wait),
             _ => None,
         };
         let woken = match (wait, thread.suspended.get()) {
-            (Some(wait), _) => match self.broker.poll_wait(&wait, alone) {
+            (Some(wait), _) => match self
+                .association()
+                .expect("only a runner waits on a ring")
+                .poll_wait(&wait, alone)
+            {
                 WaitState::Blocked { wake } => {
                     thread.suspended.set(Suspended::Waiting(wait));
                     return Turn::Blocked(wake);

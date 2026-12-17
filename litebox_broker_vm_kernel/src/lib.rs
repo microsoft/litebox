@@ -486,10 +486,16 @@ impl BrokerHandle {
         )
     }
 
+    /// A userspace driver published work after the hardware interrupt was
+    /// consumed. Wake the source thread without entering any broker provider.
+    pub fn wake_source(&self) {
+        self.runtime.deadline.wake_source();
+    }
+
     pub fn poll_devices(&self) -> bool {
         let interrupted = self.runtime.events.poll();
         if interrupted {
-            self.runtime.deadline.wake_source();
+            self.wake_source();
         }
         interrupted
     }
@@ -550,6 +556,31 @@ pub struct Stopped {
 }
 
 impl Stopped {
+    /// A producer the scheduler may run before publishing this stop.
+    pub fn handoff(&self) -> Option<kthread::WaitKey<'_>> {
+        match &self.ran {
+            Ran::Slept(thread) => thread.handoff(),
+            _ => None,
+        }
+    }
+
+    /// Keep the association running only if its wait ended (wake or timeout).
+    ///
+    /// # Errors
+    ///
+    /// Returns the original stop for normal publication if still asleep.
+    pub fn resume_if_due(self, now: Instant) -> Result<AssociationThread, Self> {
+        match self.ran {
+            Ran::Slept(thread) if thread.handoff().is_some() && thread.is_due(now) => {
+                Ok(AssociationThread {
+                    ring: self.ring,
+                    thread,
+                })
+            }
+            _ => Err(self),
+        }
+    }
+
     pub fn runs_on(&self) -> bool {
         matches!(self.ran, Ran::Slept(_) | Ran::Preempted(_))
     }

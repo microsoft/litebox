@@ -24,7 +24,9 @@
 //!
 //! Generic over the service a runner provides: e.g., a program
 //! (`litebox_common_vm_abi::program`), and `optee` (feature `optee`, on by
-//! default).
+//! default). A restricted device service ([`driver`]) uses the same runner
+//! message ABI, but the scheduler drives its mailbox on any CPU. It has no
+//! broker association, control ring, shared buffer pool or broker thread.
 //!
 //! When a process starts a child process (`StartChild`), the scheduler
 //! creates a launched process for it (see `litebox_common_vm_abi`, Messages)
@@ -43,6 +45,7 @@ extern crate alloc;
 pub const MAX_MESSAGE_LEN: u64 = layout::MESSAGE_WINDOW.len;
 
 mod claim;
+pub mod driver;
 mod fork;
 mod layout;
 pub mod loader;
@@ -59,7 +62,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use core::ops::Range;
-use core::sync::atomic::AtomicU64;
+use core::sync::atomic::{AtomicBool, AtomicU64};
 use core::time::Duration;
 use litebox::shim::{ContinueOperation, EnterShim, Exception, ExceptionInfo};
 use litebox::utils::TruncateExt as _;
@@ -197,7 +200,48 @@ enum State {
     Dead(Dead),
 }
 
+/// Only a runner can be launched by another broker process.
+enum Start {
+    Runner(Option<PendingRunnerAssociation>),
+    Driver(&'static dyn driver::Endpoint),
+}
+
+/// Immutable once published. A driver needs device events and source wakeups
+/// from the shared broker, but never a per-process association.
+enum Profile {
+    Runner {
+        association: Association,
+        /// Its broker thread's runs, charged without the claim (see `usage`).
+        usage: Arc<AtomicU64>,
+    },
+    Driver {
+        endpoint: &'static dyn driver::Endpoint,
+        broker: BrokerHandle,
+        /// A parked or shared run still needs polling. Runners keep this
+        /// bit in their inbox so their broker thread can also publish it.
+        unpolled: AtomicBool,
+        message_limit: u64,
+    },
+}
+
+impl Profile {
+    fn runner(association: Association) -> Self {
+        Self::Runner {
+            association,
+            usage: Arc::default(),
+        }
+    }
+
+    fn message_limit(&self) -> u64 {
+        match self {
+            Self::Runner { .. } => MAX_MESSAGE_LEN,
+            Self::Driver { message_limit, .. } => *message_limit,
+        }
+    }
+}
+
 struct Inner {
+    profile: Profile,
     platform: &'static VmKernel,
     address_space: AddressSpaceId,
     identity: [u8; IDENTITY_LEN],
@@ -206,7 +250,6 @@ struct Inner {
     /// See [`loader::LoadedRunner::executable`].
     executable: Vec<Range<u64>>,
     mappings: Mappings,
-    broker: Association,
     timer: &'static dyn ProcessTimer,
     /// The configuration of its children's runner processes (see
     /// [`ProcessConfig::started_runner`]).
@@ -228,9 +271,6 @@ struct Inner {
     /// The main thread first; exited threads until `sched` reaps them.
     threads: RefCell<Vec<Arc<Thread>>>,
     reaped_usage: Cell<usage::CpuUsage>,
-    /// Its association's kernel thread's runs, added by the scheduler without
-    /// the claim (see `usage`).
-    broker_usage: Arc<AtomicU64>,
     /// The next [`Thread::id`].
     next_thread: Cell<u64>,
     /// The process clone the process made that is not adopted yet, if any, with
@@ -373,9 +413,42 @@ impl Process {
         broker: &BrokerHandle,
         config: &ProcessConfig<'_>,
     ) -> Result<Self, SpawnError> {
+        Self::spawn_with(scheduler, platform, broker, config, Start::Runner(None))
+    }
+
+    /// A single-threaded message service, confined before any CPU may run it.
+    /// Only `Ready`, `ReplyAndWait` (bounded metadata), and exit are
+    /// allowed. No broker memory is mapped and no broker thread or guest PID
+    /// is created. `broker` supplies only global device events and wakeups.
+    ///
+    /// The scheduler drives the endpoint as soon as the process calls `Ready`.
+    /// Dropping the handle ends the process.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::spawn`].
+    pub fn spawn_driver(
+        scheduler: &Scheduler,
+        platform: &'static VmKernel,
+        broker: &BrokerHandle,
+        config: &ProcessConfig<'_>,
+        endpoint: &'static dyn driver::Endpoint,
+    ) -> Result<driver::DriverProcess, SpawnError> {
+        let process =
+            Self::spawn_with(scheduler, platform, broker, config, Start::Driver(endpoint))?;
+        Ok(driver::DriverProcess { _process: process })
+    }
+
+    fn spawn_with(
+        scheduler: &Scheduler,
+        platform: &'static VmKernel,
+        broker: &BrokerHandle,
+        config: &ProcessConfig<'_>,
+        start: Start,
+    ) -> Result<Self, SpawnError> {
         // Frees the memory of those that died (e.g., dropped ones) first.
         scheduler.reap_ended();
-        let inner = Inner::spawn(platform, broker, config, None)?;
+        let inner = Inner::spawn(platform, broker, config, start)?;
         let identity = inner.identity;
         Ok(Self {
             owned: scheduler.add(inner),
@@ -395,9 +468,26 @@ impl Process {
     ///
     /// If called twice.
     pub fn start(&mut self) -> Result<(), Dead> {
+        self.start_with(|| {})
+    }
+
+    /// Like [`Self::start`], but service pending work on the boot CPU between
+    /// scheduler steps. A runner's handshake can itself require a driver.
+    ///
+    /// # Errors
+    ///
+    /// The process died.
+    ///
+    /// # Panics
+    ///
+    /// If called twice.
+    pub fn start_with(&mut self, mut poll: impl FnMut()) -> Result<(), Dead> {
         assert!(!self.started, "process already started");
         self.started = true;
-        self.scheduler.run_until(|| self.owned.is_stopped());
+        self.scheduler.run_until(|| {
+            poll();
+            self.owned.is_stopped()
+        });
         self.claim().settle()?;
         Ok(())
     }
@@ -520,18 +610,41 @@ impl Drop for Process {
 }
 
 impl Inner {
+    fn association(&self) -> Option<&Association> {
+        match &self.profile {
+            Profile::Runner { association, .. } => Some(association),
+            Profile::Driver { .. } => None,
+        }
+    }
+
+    fn broker_handle(&self) -> &BrokerHandle {
+        match &self.profile {
+            Profile::Runner { association, .. } => association.broker(),
+            Profile::Driver { broker, .. } => broker,
+        }
+    }
+
+    fn poll_events(&self) {
+        match &self.profile {
+            Profile::Runner { association, .. } => association.poll_events(),
+            Profile::Driver { broker, .. } => {
+                broker.poll_devices();
+            }
+        }
+    }
+
     fn spawn(
         platform: &'static VmKernel,
         broker: &BrokerHandle,
         config: &ProcessConfig<'_>,
-        launch: Option<PendingRunnerAssociation>,
+        start: Start,
     ) -> Result<Self, SpawnError> {
         let address_space = platform.create_address_space();
         // Safety: the kernel holds no references into user memory.
         unsafe { platform.switch_address_space(address_space) }
             .expect("a freshly created address space is registered");
         let inner =
-            Self::populate(platform, address_space, broker, config, launch).inspect_err(|_| {
+            Self::populate(platform, address_space, broker, config, start).inspect_err(|_| {
                 // Safety: nothing references the half-built process's memory,
                 // and it never ran, so its frames are exclusively owned.
                 unsafe { release_address_space(platform, address_space) };
@@ -547,7 +660,7 @@ impl Inner {
         address_space: AddressSpaceId,
         broker: &BrokerHandle,
         config: &ProcessConfig<'_>,
-        launch: Option<PendingRunnerAssociation>,
+        start: Start,
     ) -> Result<Self, SpawnError> {
         let mappings = Mappings::new(platform);
         let runner = loader::load(config.runner, &mappings).map_err(SpawnError::Load)?;
@@ -565,34 +678,73 @@ impl Inner {
         };
         lazy(layout::UPCALL_STACK)?;
         lazy(layout::STACK)?;
-        lazy(layout::MESSAGE_WINDOW)?;
-        lazy(layout::HEAP)?;
+        let mut message_window = layout::MESSAGE_WINDOW;
+        let mut heap = layout::HEAP;
+        let (lockdown, broker_shared_memory, broker_control_ring) = match &start {
+            Start::Runner(_) => (
+                lockdown::Lockdown::OPEN,
+                layout::BROKER_SHARED_MEMORY,
+                layout::BROKER_CONTROL_RING,
+            ),
+            Start::Driver(endpoint) => {
+                message_window.len = u64::from(endpoint.message_pages().clamp(1, 17)) * PAGE_SIZE;
+                heap.len = u64::from(endpoint.heap_mib().clamp(1, 128)) * 1024 * 1024;
+                (
+                    lockdown::Lockdown::DRIVER,
+                    UserRange::default(),
+                    UserRange::default(),
+                )
+            }
+        };
+        lazy(message_window)?;
+        lazy(heap)?;
         let images = map_images(&mappings, config.images)?;
 
         let info = StartupInfo {
             abi_version: ABI_VERSION,
-            max_log_level: log::max_level() as u32,
+            max_log_level: if lockdown.permits_call(CallId::Log) {
+                log::max_level() as u32
+            } else {
+                log::LevelFilter::Off as u32
+            },
             clock_khz: config.clock_khz,
             wall_clock: config.wall_clock,
             identity: config.identity,
             images,
-            heap: layout::HEAP,
+            heap,
             stack: layout::STACK,
             upcall_stack: layout::UPCALL_STACK,
-            message_window: layout::MESSAGE_WINDOW,
-            broker_shared_memory: layout::BROKER_SHARED_MEMORY,
-            broker_control_ring: layout::BROKER_CONTROL_RING,
+            message_window,
+            broker_shared_memory,
+            broker_control_ring,
         };
         map_read_only(&mappings, layout::STARTUP_INFO, info.as_bytes())?;
         // Last: an association dropped after a later failure would leave its end
         // to a broker thread.
-        let (shared_memory, control_ring) =
-            pin_broker_memory(platform, address_space, &mappings, Placement::NoReplace)?;
-        let broker = broker
-            .associate(shared_memory, control_ring, launch)
-            .map_err(SpawnError::Map)?;
+        let profile = match start {
+            Start::Runner(launch) => {
+                let (shared_memory, control_ring) =
+                    pin_broker_memory(platform, address_space, &mappings, Placement::NoReplace)?;
+                Profile::runner(
+                    broker
+                        .associate(shared_memory, control_ring, launch)
+                        .map_err(SpawnError::Map)?,
+                )
+            }
+            Start::Driver(endpoint) => {
+                debug_assert!(!mappings.overlaps(&region_range(layout::BROKER_SHARED_MEMORY)));
+                debug_assert!(!mappings.overlaps(&region_range(layout::BROKER_CONTROL_RING)));
+                Profile::Driver {
+                    endpoint,
+                    broker: broker.clone(),
+                    unpolled: AtomicBool::new(false),
+                    message_limit: message_window.len,
+                }
+            }
+        };
 
         Ok(Self {
+            profile,
             platform,
             address_space,
             identity: config.identity,
@@ -600,7 +752,6 @@ impl Inner {
             gate: runner.gate,
             executable: runner.executable,
             mappings,
-            broker,
             timer: config.timer,
             started_runner_config: config.started_runner.map(|runner| ProcessConfig {
                 runner,
@@ -614,7 +765,7 @@ impl Inner {
                 give_up_once: config.give_up_once,
             }),
             state: RefCell::new(State::New),
-            lockdown: Cell::new(lockdown::Lockdown::OPEN),
+            lockdown: Cell::new(lockdown),
             entries: Cell::new(0),
             reflected: Cell::new(0),
             armed_deadline: Cell::new(None),
@@ -622,7 +773,6 @@ impl Inner {
             shared: Cell::new(false),
             threads: RefCell::new(alloc::vec![new_thread(Thread::main(layout::UPCALL_STACK))]),
             reaped_usage: Cell::new(usage::CpuUsage::default()),
-            broker_usage: Arc::default(),
             next_thread: Cell::new(thread::MAIN + 1),
             pending_clone: RefCell::new(None),
             next_clone: Cell::new(1),
@@ -668,8 +818,11 @@ impl Inner {
     }
 
     pub(crate) fn spawn_launched(&self, spawned: &mut Vec<Self>) {
-        let broker = self.broker.broker();
-        for launch in self.broker.take_pending_associations() {
+        let Some(association) = self.association() else {
+            return;
+        };
+        let broker = association.broker();
+        for launch in association.take_pending_associations() {
             if let Some(clone) = launch.clone_to_adopt() {
                 self.adopt(clone, launch);
                 continue;
@@ -680,7 +833,7 @@ impl Inner {
                 continue;
             };
             // `spawn` fails it if it cannot create the process.
-            match Self::spawn(self.platform, broker, config, Some(launch)) {
+            match Self::spawn(self.platform, broker, config, Start::Runner(Some(launch))) {
                 Ok(process) => spawned.push(process),
                 Err(error) => log::warn!("failed to spawn a launched process: {error}"),
             }
@@ -700,7 +853,9 @@ impl Drop for Inner {
             &mut self.mappings,
             Mappings::new(self.platform),
         ));
-        self.broker.release_objects();
+        if let Some(association) = self.association() {
+            association.release_objects();
+        }
         // Safety: the kernel holds no references into user memory, and the
         // process never runs again.
         unsafe { release_address_space(self.platform, self.address_space) };
@@ -921,23 +1076,33 @@ impl Inner {
             self.log_end(dead);
         }
         *self.state.borrow_mut() = State::Dead(dead);
-        self.broker.exited(match dead {
-            Dead::Exited(code) => ProcessExitStatus::Exited { code },
-            // As a host kills a runner process.
-            Dead::Killed(_) => ProcessExitStatus::Signaled {
-                signal: litebox_common_linux::signal::Signal::SIGKILL
-                    .as_i32()
-                    .cast_unsigned(),
-            },
-            // Its runner reported the guest's (see `Process::finish`).
-            Dead::Finished => ProcessExitStatus::Unknown,
-        });
+        match &self.profile {
+            Profile::Driver {
+                endpoint, broker, ..
+            } => {
+                endpoint.stopped();
+                broker.wake_source();
+            }
+            Profile::Runner { association, .. } => association.exited(match dead {
+                Dead::Exited(code) => ProcessExitStatus::Exited { code },
+                // As a host kills a runner process.
+                Dead::Killed(_) => ProcessExitStatus::Signaled {
+                    signal: litebox_common_linux::signal::Signal::SIGKILL
+                        .as_i32()
+                        .cast_unsigned(),
+                },
+                // Its runner reported the guest's (see `Process::finish`).
+                Dead::Finished => ProcessExitStatus::Unknown,
+            }),
+        }
         for thread in self.threads.borrow().iter() {
             thread.suspended.set(Suspended::No);
         }
         self.interrupt_running();
-        self.broker.abandon_wait();
-        fork::end_pending(self.pending_clone.take());
+        if let Some(association) = self.association() {
+            association.abandon_wait();
+            fork::end_pending(self.pending_clone.take());
+        }
     }
 
     fn is_dead(&self) -> bool {
@@ -947,7 +1112,11 @@ impl Inner {
     /// Kills the process if the broker asked to shut it down: see [`Self::die`]
     /// for what the caller must not do afterward.
     pub(crate) fn shut_down_if_requested(&self) {
-        if !self.is_dead() && self.broker.shutdown_requested() {
+        if !self.is_dead()
+            && self
+                .association()
+                .is_some_and(Association::shutdown_requested)
+        {
             self.die(Dead::Killed("shut down by the broker"));
         }
     }
@@ -1023,9 +1192,9 @@ impl Inner {
 
     /// Resumes where `thread` was suspended.
     fn resume(&self, thread: &Thread) -> ContinueOperation {
-        self.broker.poll_events();
+        self.poll_events();
         // The publication may find the notification ring corrupt.
-        if self.broker.has_failed() {
+        if self.association().is_some_and(Association::has_failed) {
             return self.kill_and_stop("broker association failed");
         }
         self.take_notified(thread);
@@ -1046,8 +1215,8 @@ impl Inner {
 
     fn resume_handshaken(&self, thread: &Thread, ctx: &mut PtRegs, slot: u64) -> ContinueOperation {
         let reply = self
-            .broker
-            .take_handshake_reply()
+            .association()
+            .and_then(Association::take_handshake_reply)
             .expect("a handshake's response is made");
         let result = reply.and_then(|reply| copy_to_user(slot, reply.as_bytes()));
         self.resume_call(thread, ctx, result)
@@ -1059,7 +1228,10 @@ impl Inner {
         };
         // A process clone's own handshake is exempt from its inherited lockdown while
         // its adoption's response is pending.
-        let exempt = id == CallId::BrokerHandshake && self.broker.adoption_pending();
+        let exempt = id == CallId::BrokerHandshake
+            && self
+                .association()
+                .is_some_and(Association::adoption_pending);
         if !self.lockdown.get().permits_call(id) && !exempt {
             return self.violation("call not allowed by the lockdown", id);
         }
@@ -1094,7 +1266,7 @@ impl Inner {
                     return Flow::Return(Err(Status::InvalidArgument));
                 }
                 let upcall_entry = (entry != 0).then_some(entry);
-                if self.broker.is_launched() {
+                if self.association().is_some_and(Association::is_launched) {
                     // It has no request: it serves until it exits.
                     *self.state.borrow_mut() = State::Serving { upcall_entry };
                     return respond(&ready, slot, Ok(Message { len: 0 }));
@@ -1112,11 +1284,11 @@ impl Inner {
                 let State::Serving { upcall_entry } = *self.state.borrow() else {
                     return Flow::Return(Err(Status::Denied));
                 };
-                if self.broker.is_launched() {
+                if self.association().is_some_and(Association::is_launched) {
                     // It has no request to reply to.
                     return Flow::Return(Err(Status::Denied));
                 }
-                match Self::complete(reply) {
+                match self.complete(reply) {
                     Ok(reply) => {
                         *self.state.borrow_mut() = State::Waiting {
                             waiter: Waiter {
@@ -1139,7 +1311,11 @@ impl Inner {
             Request::Map(r) => respond(&r, slot, self.map(&r)),
             Request::Unmap(r) => respond(&r, slot, self.unmap(&r)),
             Request::Protect(r) => respond(&r, slot, self.protect(&r)),
-            Request::BrokerHandshake(r) => match self.broker.handshake(&r.0) {
+            Request::BrokerHandshake(r) => match self
+                .association()
+                .ok_or(Status::Denied)
+                .and_then(|broker| broker.handshake(&r.0))
+            {
                 Ok(()) => {
                     thread
                         .suspended
@@ -1230,7 +1406,7 @@ impl Inner {
     /// Also at once for `thread` if it was kicked
     /// ([`CallId::InterruptThread`]).
     fn rearm_timer(&self, thread: &Thread) {
-        if self.broker.take_published() {
+        if self.association().is_some_and(Association::take_published) {
             self.notified.set(true);
         }
         self.arm_timer(
@@ -1246,8 +1422,8 @@ impl Inner {
     /// Unless it passed before `thread` was picked: preempting for it would only
     /// pick `thread` again.
     fn broker_deadline(&self, thread: &Thread) -> Option<Instant> {
-        self.broker
-            .next_timer_deadline()
+        self.broker_handle()
+            .next_deadline()
             .filter(|&deadline| deadline > thread.slice_start.get())
     }
 
@@ -1317,7 +1493,9 @@ impl Inner {
                 r.offset
                     .checked_add(r.range.len)
                     .ok_or(Status::InvalidArgument)?;
-                let Some(Object::Memory { memory, ceiling }) = self.broker.object(r.object) else {
+                let Some(Object::Memory { memory, ceiling }) =
+                    self.association().and_then(|a| a.object(r.object))
+                else {
                     return Err(Status::InvalidArgument);
                 };
                 // Lazy whatever `r.populate` says (see `Sharing::Memory`).
@@ -1339,7 +1517,7 @@ impl Inner {
     }
 
     fn release(&self, r: ReleaseRequest) -> Result<(), Status> {
-        let object = self.broker.release_object(r.handle);
+        let object = self.association().and_then(|a| a.release_object(r.handle));
         object.map(drop).ok_or(Status::InvalidArgument)
     }
 
@@ -1404,8 +1582,8 @@ impl Inner {
     }
 
     /// The reply, once its framing is checked.
-    fn complete(reply: Message) -> Result<Vec<u8>, Status> {
-        if reply.len > layout::MESSAGE_WINDOW.len {
+    fn complete(&self, reply: Message) -> Result<Vec<u8>, Status> {
+        if reply.len > self.profile.message_limit() {
             return Err(Status::InvalidArgument);
         }
         let bytes = copy_from_user(layout::MESSAGE_WINDOW.start, reply.len.trunc())?;
@@ -1671,8 +1849,8 @@ impl Inner {
     /// - on the upcall stack, the runner is still taking an earlier upcall
     ///   (which a nested one would overwrite), so this retries shortly.
     fn on_interrupt(&self, thread: &Thread, ctx: &mut PtRegs) -> ContinueOperation {
-        self.broker.poll_events();
-        if self.broker.take_published() {
+        self.poll_events();
+        if self.association().is_some_and(Association::take_published) {
             self.notified.set(true);
         }
         // Another may be due to run (see `sched`).
@@ -1741,7 +1919,7 @@ impl Inner {
         let every = self.timer.may_leave_passed_to_software();
         if every {
             // What the relax took (e.g., a device's interrupt), at once.
-            self.broker.poll_events();
+            self.poll_events();
             self.take_notified(thread);
             broker = self.broker_deadline(thread);
             now = self.platform.now();

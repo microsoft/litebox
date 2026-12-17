@@ -154,7 +154,10 @@ impl Inner {
     fn usage(&self) -> CpuUsage {
         let broker = CpuUsage {
             user: 0,
-            system: self.broker_usage.load(Ordering::Relaxed),
+            system: match &self.profile {
+                crate::Profile::Runner { usage, .. } => usage.load(Ordering::Relaxed),
+                crate::Profile::Driver { .. } => 0,
+            },
         };
         self.threads
             .borrow()
@@ -168,7 +171,10 @@ impl Inner {
     /// the host kills a runner process: see [`Self::die`] for what the caller
     /// must not do afterward.
     pub(crate) fn enforce_cpu_time_limit(&self) {
-        let seconds = self.broker.cpu_time_limit();
+        let Some(association) = self.association() else {
+            return;
+        };
+        let seconds = association.cpu_time_limit();
         if seconds == u64::MAX || self.is_dead() {
             return;
         }
@@ -189,11 +195,14 @@ impl Inner {
     /// association's thread awaits it, parked (which the scheduler commits
     /// only after charging its run).
     pub(crate) fn report_final_usage(&self, running: bool) {
-        if running || !self.is_dead() || !self.broker.awaits_usage() {
+        let Some(association) = self.association() else {
+            return;
+        };
+        if running || !self.is_dead() || !association.awaits_usage() {
             return;
         }
         let usage = self.usage();
-        self.broker.used(CpuTime {
+        association.used(CpuTime {
             user: Duration::from_nanos(usage.user),
             system: Duration::from_nanos(usage.system),
         });

@@ -18,7 +18,7 @@ use alloc::sync::Arc;
 use core::cell::{Cell, RefCell, RefMut};
 use core::sync::atomic::{AtomicU64, Ordering};
 use litebox::utils::TruncateExt as _;
-use litebox_broker_vm_kernel::{CONTROL_RING_LAYOUT, EnterError, WaitState};
+use litebox_broker_vm_kernel::{Association, CONTROL_RING_LAYOUT, EnterError, WaitState};
 use litebox_common_linux::PtRegs;
 use litebox_common_vm_abi::{
     CloneReply, CloneRequest, FutexOp, FutexReply, FutexRequest, InterruptThreadRequest, NewThread,
@@ -328,7 +328,10 @@ impl Inner {
     pub(crate) fn exit_thread(&self, thread: &Thread, clear: u64) {
         thread.exited.set(true);
         thread.suspended.set(Suspended::No);
-        if self.broker.has_notifications() {
+        if self
+            .association()
+            .is_some_and(Association::has_notifications)
+        {
             self.notified.set(true);
             self.interrupt_running();
         }
@@ -392,10 +395,13 @@ impl Inner {
         r: &FutexRequest,
         slot: u64,
     ) -> Result<Flow, EnterError> {
+        let association = self
+            .association()
+            .ok_or(EnterError::Status(Status::Denied))?;
         if r.op == FutexOp::Wait {
             let deadline = (r.deadline != 0).then(|| Instant::from_nanos(r.deadline));
-            let wait = self.broker.wait(offset, r.expected, deadline)?;
-            return match self.broker.poll_wait(&wait, self.live_threads() == 1) {
+            let wait = association.wait(offset, r.expected, deadline)?;
+            return match association.poll_wait(&wait, self.live_threads() == 1) {
                 WaitState::Ended(ended) => {
                     ended.map(|()| respond(r, slot, Ok(FutexReply { woken: 0 })))
                 }
@@ -403,7 +409,7 @@ impl Inner {
             };
         }
         // Replies before it wakes: one whose reply cannot be written wakes nobody.
-        let broker = self.broker.wake(offset, r.count)?;
+        let broker = association.wake(offset, r.count)?;
         // There, a Wake only publishes (see `litebox_common_vm_abi`).
         let rest = if offset == CONTROL_RING_LAYOUT.notifications().consumer_wake_offset() {
             0
@@ -415,7 +421,7 @@ impl Inner {
         let woken = u64::from(broker.is_some()) + waits;
         copy_to_user(slot, FutexReply { woken }.as_bytes()).map_err(EnterError::Status)?;
         // Not a success for a failed association.
-        if self.broker.has_failed() {
+        if association.has_failed() {
             return Err(EnterError::Failed);
         }
         for other in self
@@ -457,7 +463,7 @@ impl Inner {
     }
 
     pub(crate) fn poll_futex(&self, thread: &Thread, wait: &FutexWait) -> FutexState {
-        self.broker.poll_events();
+        self.poll_events();
         if self.take_interrupt(thread) {
             return FutexState::Ended(Err(Status::Interrupted));
         }
@@ -484,10 +490,13 @@ impl Inner {
         if thread.kicked.get() {
             return true;
         }
-        if self.broker.take_published() {
+        let Some(association) = self.association() else {
+            return false;
+        };
+        if association.take_published() {
             self.notified.set(true);
         }
-        if self.broker.has_notifications() {
+        if association.has_notifications() {
             // The runner receives them next.
             self.notified.set(false);
             return true;

@@ -7,27 +7,40 @@
 //! function, given with [`entry!`](crate::entry). Runners link with this
 //! crate's `x86_64_vm_userland.ld`, from `DEP_LITEBOX_PLATFORM_VM_USERLAND_LINKER_SCRIPT`.
 
-use crate::{KernelLogger, kcall};
+use crate::{DriverMailbox, KernelLogger, kcall};
+use core::ptr::NonNull;
 use litebox_common_vm_abi::{ABI_VERSION, LogLevel, StartupInfo, UserRange};
 
 /// A runner's exit code for its own failures; the service's go in its
 /// replies.
 pub const EXIT_FAILURE: u32 = 1;
 
-/// Defines the runner's main function, `fn(&StartupInfo) -> !`, which serves
-/// once the process is set up (see [`crate::start`]).
+/// Defines the runner's main function, `fn(&StartupInfo) -> !`, or, with
+/// `entry!(driver main)`, `fn(DriverMailbox) -> !` for a restricted driver.
 #[macro_export]
 macro_rules! entry {
     ($main:path) => {
         #[unsafe(no_mangle)]
-        fn __litebox_runner_main(info: &::litebox_common_vm_abi::StartupInfo) -> ! {
+        fn __litebox_runner_main(
+            info: &::litebox_common_vm_abi::StartupInfo,
+            _: Option<$crate::DriverMailbox>,
+        ) -> ! {
             $main(info)
+        }
+    };
+    (driver $main:path) => {
+        #[unsafe(no_mangle)]
+        fn __litebox_runner_main(
+            _: &::litebox_common_vm_abi::StartupInfo,
+            mailbox: Option<$crate::DriverMailbox>,
+        ) -> ! {
+            $main(mailbox.expect("driver requires a restricted process"))
         }
     };
 }
 
 unsafe extern "Rust" {
-    safe fn __litebox_runner_main(info: &StartupInfo) -> !;
+    safe fn __litebox_runner_main(info: &StartupInfo, mailbox: Option<DriverMailbox>) -> !;
 }
 
 /// `rdi`: the [`StartupInfo`] page; `rsp`: the top of the stack.
@@ -67,7 +80,17 @@ extern "C" fn runner_main(info: *const StartupInfo) -> ! {
         4 => log::LevelFilter::Debug,
         _ => log::LevelFilter::Trace,
     });
-    __litebox_runner_main(&info)
+    // Only driver processes have no broker mappings. This is the entry
+    // point's private copy of the kernel startup page, not user input.
+    let mailbox = (info.broker_control_ring == UserRange::default()
+        && info.broker_shared_memory == UserRange::default())
+    .then(|| {
+        let window = info.message_window;
+        let start = NonNull::new(window.start as *mut u8).expect("mapped message window");
+        let capacity = usize::try_from(window.len).expect("window length fits");
+        DriverMailbox(NonNull::slice_from_raw_parts(start, capacity))
+    });
+    __litebox_runner_main(&info, mailbox)
 }
 
 /// Largest single allocation: `1 << (HEAP_ORDER - 1)` bytes (128 MiB). A
@@ -111,9 +134,12 @@ unsafe fn init_heap(region: UserRange) {
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     use core::fmt::Write as _;
-    let mut message = Message::new();
-    let _ = write!(message, "runner panic: {info}");
-    kcall::log(LogLevel::Error, message.as_str());
+    // Restricted drivers must not issue a Log call, even on panic.
+    if log::max_level() != log::LevelFilter::Off {
+        let mut message = Message::new();
+        let _ = write!(message, "runner panic: {info}");
+        kcall::log(LogLevel::Error, message.as_str());
+    }
     kcall::exit(EXIT_FAILURE)
 }
 

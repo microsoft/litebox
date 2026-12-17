@@ -7,7 +7,7 @@
 //! environment, and the runner's arguments, each NUL-terminated. A reply's
 //! payload is an [`ExitReply`]. Each envelope is only its payload.
 
-use crate::envelope::{Envelope, Layout, PartKind, Protocol};
+use crate::envelope::Protocol;
 use alloc::ffi::CString;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -84,22 +84,12 @@ impl ExitReply {
 
 /// An envelope with `payload` as its only part.
 fn envelope(payload: &[u8]) -> Option<Vec<u8>> {
-    let layout = Layout::new(
-        Protocol::PROGRAM,
-        &[(PartKind::PAYLOAD, payload.len() as u64)],
-    )
-    .ok()?;
-    let mut message = alloc::vec![0u8; usize::try_from(layout.message_len()).ok()?];
-    layout.write_table(&mut message).ok()?;
-    message[layout.parts()[0].range()].copy_from_slice(payload);
-    Some(message)
+    Protocol::PROGRAM.wrap(payload)
 }
 
 /// The payload of a [`Protocol::PROGRAM`] envelope.
 fn payload(message: &[u8]) -> Option<&[u8]> {
-    let envelope = Envelope::parse(message).ok()?;
-    (envelope.protocol() == Protocol::PROGRAM && envelope.parts().len() == 1)
-        .then(|| envelope.payload())
+    Protocol::PROGRAM.single_payload(message)
 }
 
 /// `None` for a relative path, a path with a NUL, or too many strings.

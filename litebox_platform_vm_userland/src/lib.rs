@@ -70,6 +70,13 @@ const MANAGED_MIN: usize = RUNNER_MANAGED_MIN as usize;
 #[expect(clippy::cast_possible_truncation, reason = "x86-64 only")]
 const MANAGED_MAX: usize = RUNNER_MANAGED_MAX as usize;
 
+/// Exclusive access to a single-threaded driver's message window.
+///
+/// Only the platform entry point can issue this handle, from the kernel's
+/// startup page. A driver cannot create one from an arbitrary `StartupInfo`,
+/// clone it or send it to another thread. See [`DriverMailbox::serve`].
+pub struct DriverMailbox(core::ptr::NonNull<[u8]>);
+
 /// Guest pointers are confined to the runner-managed area, so the shim never
 /// accesses runner memory on the guest's behalf.
 pub struct VmUserland {

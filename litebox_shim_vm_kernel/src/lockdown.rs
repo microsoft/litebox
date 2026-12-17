@@ -18,6 +18,15 @@ impl Lockdown {
         prots: ProtSet::ALL,
     };
 
+    /// Installed before publishing a driver to any CPU. In particular no
+    /// broker handshake, cloning, key derivation, mapping or futex access.
+    pub(crate) const DRIVER: Self = Self {
+        calls: CallSet::EMPTY
+            .with(CallId::Ready)
+            .with(CallId::ReplyAndWait),
+        prots: ProtSet::EMPTY,
+    };
+
     /// # Errors
     ///
     /// [`Status::InvalidArgument`] for unknown bits.
@@ -56,6 +65,20 @@ impl core::fmt::Display for Lockdown {
 mod tests {
     use super::*;
     use zerocopy::{FromBytes as _, IntoBytes as _};
+
+    #[test]
+    fn drivers_can_only_exchange_messages_and_exit() {
+        assert_eq!(
+            Lockdown::DRIVER.calls,
+            CallSet::EMPTY
+                .with(CallId::Ready)
+                .with(CallId::ReplyAndWait)
+        );
+        assert!(Lockdown::DRIVER.permits_call(CallId::Exit));
+        assert!(!Lockdown::DRIVER.permits_call(CallId::BrokerHandshake));
+        assert!(!Lockdown::DRIVER.permits_call(CallId::Clone));
+        assert!(!Lockdown::DRIVER.permits_call(CallId::DeriveKey));
+    }
 
     #[test]
     fn narrowing_never_widens() {
