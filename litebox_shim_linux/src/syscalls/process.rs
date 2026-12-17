@@ -2665,8 +2665,6 @@ pub(crate) const RLIMIT_NOFILE_MAX: usize = ResourceLimit::MAX_OPEN_FILES;
 const RLIMIT_SIGPENDING: usize = 4096;
 
 /// A process's resource limits.
-///
-/// Linux shim limits. The broker keeps NOFILE and, when available, CPU and NPROC.
 pub(crate) struct ResourceLimits<Platform: ShimPlatform> {
     limits: RwLock<Platform, ResourceLimitValues>,
 }
@@ -2722,6 +2720,7 @@ fn litebox_resource_kind(resource: litebox_common_linux::RlimitResource) -> Opti
         RlimitResource::CPU => Some(ResourceKind::CpuTime),
         RlimitResource::NPROC => Some(ResourceKind::Tasks),
         RlimitResource::NOFILE => Some(ResourceKind::OpenFiles),
+        RlimitResource::FSIZE => Some(ResourceKind::FileSize),
         _ => None,
     }
 }

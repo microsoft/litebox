@@ -14,7 +14,7 @@ use core::sync::atomic::AtomicUsize;
 use litebox_broker_protocol::fs::{FileLockOperation, MAX_FILE_POSITION};
 
 use super::flock::LockKey;
-use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
+use litebox_platform::buffer::{Buffer as _, ReadBuffer, WriteBuffer};
 use litebox_platform::sync::RawSyncPrimitivesProvider;
 
 use super::composer::Composer;
@@ -1284,11 +1284,12 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         Ok(read)
     }
 
-    pub(crate) fn write_without_position_update(
+    pub(super) fn write_without_position_update(
         &self,
         entry: &ResolverEntry<Backend>,
         buf: &dyn WriteBuffer,
         offset: Option<usize>,
+        size_limit: Option<u64>,
     ) -> Result<(usize, usize), WriteError> {
         if entry.path_only {
             return Err(WriteError::NotForWriting);
@@ -1322,6 +1323,29 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                 offset.unwrap_or(entry.position)
             }
         };
+        let limited;
+        let buf = match size_limit {
+            Some(limit)
+                if !buf.is_empty()
+                    && matches!(
+                        seek_behavior,
+                        SeekBehavior::PositionBased | SeekBehavior::PositionBasedNonSeekable
+                    ) =>
+            {
+                let room = limit.saturating_sub(write_offset as u64);
+                if room == 0 {
+                    return Err(WriteError::SizeLimitExceeded);
+                }
+                match usize::try_from(room) {
+                    Ok(room) if room < buf.len() => {
+                        limited = buf.sub_buffer(0, room);
+                        &limited as &dyn WriteBuffer
+                    }
+                    _ => buf,
+                }
+            }
+            _ => buf,
+        };
         let written = self.backend.write(file, buf, write_offset)?;
         Ok((written, write_offset))
     }
@@ -1341,7 +1365,24 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         buf: &dyn WriteBuffer,
         offset: Option<usize>,
     ) -> Result<usize, WriteError> {
-        let (written, write_offset) = self.write_without_position_update(entry, buf, offset)?;
+        self.write_with_size_limit(entry, buf, offset, None)
+    }
+
+    /// As for [`Self::write`], but a write to a position-based file stops at `size_limit`, or
+    /// fails with [`WriteError::SizeLimitExceeded`] if it would start at or beyond the limit.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the updated file offset would overflow `usize`.
+    pub(super) fn write_with_size_limit(
+        &self,
+        entry: &mut ResolverEntry<Backend>,
+        buf: &dyn WriteBuffer,
+        offset: Option<usize>,
+        size_limit: Option<u64>,
+    ) -> Result<usize, WriteError> {
+        let (written, write_offset) =
+            self.write_without_position_update(entry, buf, offset, size_limit)?;
         if entry.uses_position() && offset.is_none() {
             entry.position = write_offset.checked_add(written).unwrap();
         }
@@ -1439,17 +1480,19 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         length: usize,
         reset_offset: bool,
     ) -> Result<(), TruncateError> {
-        self.truncate_without_position_update(entry, length)?;
+        self.truncate_without_position_update(entry, length, None)?;
         if reset_offset {
             entry.position = 0;
         }
         Ok(())
     }
 
-    pub(crate) fn truncate_without_position_update(
+    /// Growing the file beyond `size_limit` fails.
+    pub(super) fn truncate_without_position_update(
         &self,
         entry: &ResolverEntry<Backend>,
         length: usize,
+        size_limit: Option<u64>,
     ) -> Result<(), TruncateError> {
         let file = match &entry.handle {
             Handle::File(file) => file,
@@ -1461,9 +1504,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         if !entry.write_allowed {
             return Err(TruncateError::NotForWriting);
         }
-
-        self.backend.truncate(file, length)?;
-        Ok(())
+        self.backend.truncate(file, length, size_limit)
     }
 
     /// Flush the open object to stable storage.

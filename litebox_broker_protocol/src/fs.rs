@@ -255,6 +255,8 @@ wire_enum! {
         Interrupted,
         #[error("the object does not support synchronization to storage")]
         NotSyncable,
+        #[error("the operation exceeds the caller's file size limit")]
+        SizeLimitExceeded,
     }
 }
 

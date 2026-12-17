@@ -1259,7 +1259,13 @@ impl Backend for LocalFs {
         write_slice_at(file, &staged, offset).map_err(|_| WriteError::Io)
     }
 
-    fn truncate(&self, h: &FileHandle, length: usize) -> Result<(), TruncateError> {
+    fn truncate(
+        &self,
+        h: &FileHandle,
+        length: usize,
+        size_limit: Option<u64>,
+    ) -> Result<(), TruncateError> {
+        litebox_broker_core::fs::backend::check_truncate_limit(self, h, length, size_limit)?;
         let h = h.get_typed::<Self>();
         if !self.valid_file(h) {
             return Err(TruncateError::Io);

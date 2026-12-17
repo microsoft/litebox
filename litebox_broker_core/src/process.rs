@@ -378,6 +378,7 @@ struct ResourceLimits {
     cpu_time: ResourceLimit,
     tasks: ResourceLimit,
     open_files: ResourceLimit,
+    file_size: ResourceLimit,
 }
 
 impl ResourceLimits {
@@ -385,6 +386,7 @@ impl ResourceLimits {
         cpu_time: ResourceKind::CpuTime.default_limit(),
         tasks: ResourceKind::Tasks.default_limit(),
         open_files: ResourceKind::OpenFiles.default_limit(),
+        file_size: ResourceKind::FileSize.default_limit(),
     };
 
     fn get(&self, resource: ResourceKind) -> ResourceLimit {
@@ -392,6 +394,7 @@ impl ResourceLimits {
             ResourceKind::CpuTime => self.cpu_time,
             ResourceKind::Tasks => self.tasks,
             ResourceKind::OpenFiles => self.open_files,
+            ResourceKind::FileSize => self.file_size,
         }
     }
 
@@ -400,6 +403,7 @@ impl ResourceLimits {
             ResourceKind::CpuTime => &mut self.cpu_time,
             ResourceKind::Tasks => &mut self.tasks,
             ResourceKind::OpenFiles => &mut self.open_files,
+            ResourceKind::FileSize => &mut self.file_size,
         }
     }
 }
@@ -1691,6 +1695,12 @@ impl BrokerProcess {
         resource: ResourceKind,
     ) -> Result<ResourceLimit> {
         self.with_limits_of(target, |limits| limits.limits.get(resource))
+    }
+
+    /// Returns this process's soft limit on file size, or `None` if it is unlimited.
+    pub(crate) fn file_size_limit(&self) -> Option<u64> {
+        let limit = self.resource_limits.lock().limits.file_size.soft();
+        (limit != ResourceLimit::INFINITY).then_some(limit)
     }
 
     /// Replaces the limit on `resource` of this process or of its pending
@@ -5296,17 +5306,24 @@ mod tests {
             let enforced = Arc::clone(&enforced);
             Arc::new(move |resource, limit| enforced.lock().push((resource, limit)))
         });
-        assert_eq!(
-            *enforced.lock(),
-            [
+        {
+            let initial = enforced.lock();
+            let expected = [
                 (ResourceKind::CpuTime, cpu_limit),
                 (ResourceKind::Tasks, ResourceLimit::UNLIMITED),
                 (
                     ResourceKind::OpenFiles,
-                    ResourceKind::OpenFiles.default_limit()
+                    ResourceKind::OpenFiles.default_limit(),
                 ),
-            ]
-        );
+                (ResourceKind::FileSize, ResourceLimit::UNLIMITED),
+            ];
+            for pair in initial.iter() {
+                assert!(expected.contains(pair), "unexpected initial limit {pair:?}");
+            }
+            for pair in expected {
+                assert!(initial.contains(&pair), "missing initial limit {pair:?}");
+            }
+        }
 
         enforced.lock().clear();
         let task_limit = ResourceLimit::new(5, 6).unwrap();
@@ -6772,7 +6789,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            read_only_null.file.write(&[0], None),
+            read_only_null.file.write(&[0], None, None),
             Ok(Err(FileError::NotForWriting))
         );
 

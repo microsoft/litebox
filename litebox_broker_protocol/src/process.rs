@@ -185,19 +185,21 @@ wire_enum! {
         Tasks,
         /// Exclusive upper bound on the number assigned to a new descriptor.
         OpenFiles,
+        /// Size in bytes beyond which the process cannot grow a regular file.
+        FileSize,
     }
 }
 
 impl ResourceKind {
     /// Every kind.
-    pub const ALL: [Self; 3] = [Self::CpuTime, Self::Tasks, Self::OpenFiles];
+    pub const ALL: [Self; 4] = [Self::CpuTime, Self::Tasks, Self::OpenFiles, Self::FileSize];
 
     /// Limits of a process that no process created. Descriptor limits match Linux's
     /// `INR_OPEN_CUR` and `INR_OPEN_MAX`.
     #[must_use]
     pub const fn default_limit(self) -> ResourceLimit {
         match self {
-            Self::CpuTime | Self::Tasks => ResourceLimit::UNLIMITED,
+            Self::CpuTime | Self::Tasks | Self::FileSize => ResourceLimit::UNLIMITED,
             Self::OpenFiles => ResourceLimit {
                 soft: 1024,
                 hard: 4096,

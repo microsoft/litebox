@@ -1014,7 +1014,13 @@ where
         Ok(written)
     }
 
-    fn truncate(&self, h: &FileHandle, length: usize) -> Result<(), TruncateError> {
+    fn truncate(
+        &self,
+        h: &FileHandle,
+        length: usize,
+        size_limit: Option<u64>,
+    ) -> Result<(), TruncateError> {
+        super::backend::check_truncate_limit(self, h, length, size_limit)?;
         // Linux's `EFBIG`.
         let size = u64::try_from(length)
             .ok()

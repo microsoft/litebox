@@ -1039,6 +1039,7 @@ fn file_error_wire_values_are_stable_and_round_trip() {
         (FileError::QuotaExceeded, 31),
         (FileError::Interrupted, 32),
         (FileError::NotSyncable, 33),
+        (FileError::SizeLimitExceeded, 34),
     ] {
         let response = BrokerResponse {
             request_id: TEST_REQUEST_ID,

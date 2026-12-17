@@ -961,6 +961,7 @@ impl From<FileError> for WriteError {
             FileError::NotFile => Self::NotAFile,
             FileError::AccessNotAllowed | FileError::NotForWriting => Self::NotForWriting,
             FileError::NoSpace => Self::NoSpace,
+            FileError::SizeLimitExceeded => Self::SizeLimitExceeded,
             FileError::InvalidOffset => Self::InvalidOffset,
             _ => Self::Io,
         }

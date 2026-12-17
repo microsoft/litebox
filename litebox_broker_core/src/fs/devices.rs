@@ -499,7 +499,7 @@ impl Backend for Devices {
             // Note: matching Linux behavior, this does not actually perform any truncation, and
             // instead, it is silently ignored if you attempt to truncate upon opening a device.
             debug_assert!(matches!(
-                self.truncate(&item, 0),
+                self.truncate(&item, 0, None),
                 Err(TruncateError::IsTerminalDevice)
             ));
         }
@@ -634,7 +634,12 @@ impl Backend for Devices {
         })
     }
 
-    fn truncate(&self, _h: &FileHandle, _len: usize) -> Result<(), TruncateError> {
+    fn truncate(
+        &self,
+        _h: &FileHandle,
+        _len: usize,
+        _size_limit: Option<u64>,
+    ) -> Result<(), TruncateError> {
         Err(TruncateError::IsTerminalDevice)
     }
 

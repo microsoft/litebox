@@ -1672,6 +1672,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
         }
     }
 
+    pub(super) fn send_sigxfsz_and_return_efbig(&self) -> Errno {
+        self.send_signal(Signal::SIGXFSZ, self.siginfo_from_self(Signal::SIGXFSZ));
+        Errno::EFBIG
+    }
+
     /// Sends a process-directed signal (stored in shared_pending).
     pub(crate) fn send_shared_signal(&self, signal: Signal, siginfo: Siginfo) {
         // The parent's flag even in a `vfork` window, unlike [`Self::is_init_process`], since

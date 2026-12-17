@@ -1520,9 +1520,15 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
         self.backend(h.mount_index).write(&h.handle, buf, offset)
     }
 
-    fn truncate(&self, h: &FileHandle, length: usize) -> Result<(), TruncateError> {
+    fn truncate(
+        &self,
+        h: &FileHandle,
+        length: usize,
+        size_limit: Option<u64>,
+    ) -> Result<(), TruncateError> {
         let h = h.get_typed::<Self>();
-        self.backend(h.mount_index).truncate(&h.handle, length)
+        self.backend(h.mount_index)
+            .truncate(&h.handle, length, size_limit)
     }
 
     fn sync(&self, h: HandleRef<'_>, data_only: bool) -> Result<(), SyncError> {

@@ -725,11 +725,15 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
     /// Handle syscall `ftruncate`
     pub(crate) fn sys_ftruncate(&self, fd: i32, length: usize) -> Result<(), Errno> {
+        if length.cast_signed() < 0 {
+            return Err(Errno::EINVAL);
+        }
         self.fd_file_done(
             fd,
             FdFileOperation::Truncate(length as u64),
             |error| match error {
                 FileError::InvalidArgument => Errno::EINVAL,
+                FileError::SizeLimitExceeded => self.send_sigxfsz_and_return_efbig(),
                 error => TruncateError::from(error).into(),
             },
         )
@@ -944,6 +948,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         offset: Option<usize>,
         event_words: Option<&dyn Fn() -> Result<alloc::vec::Vec<u8>, FdIoError>>,
     ) -> Result<usize, Errno> {
+        // TODO: Apply RLIMIT_FSIZE before reporting EFAULT for bytes beyond the permitted write.
         let result = self.global.litebox.fd_write(
             self.pending_fd_child(),
             fd,
@@ -955,6 +960,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let sigpipe = matches!(result, Err(FdIoError::WriteClosed));
         let result = result.map_err(|error| match error {
             FdIoError::File(FileError::NonSeekable) => Errno::ESPIPE,
+            FdIoError::File(FileError::SizeLimitExceeded) => self.send_sigxfsz_and_return_efbig(),
             FdIoError::File(error) => WriteError::from(error).into(),
             error => fd_io_errno(error),
         });

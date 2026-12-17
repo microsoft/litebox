@@ -78,6 +78,9 @@ pub enum WriteError {
     WouldBlock,
     #[error("no space is left in the file storage")]
     NoSpace,
+    /// The write would start at or beyond the caller's file size limit.
+    #[error("the file would exceed the caller's size limit")]
+    SizeLimitExceeded,
     /// The broker failed the write itself, such as when copying from the
     /// caller's buffer faulted or it ran out of memory.
     #[error(transparent)]
@@ -122,6 +125,9 @@ pub enum TruncateError {
     Busy,
     #[error("no space is left in the file storage")]
     NoSpace,
+    /// Growing the file would exceed the caller's file size limit.
+    #[error("the file would exceed the caller's size limit")]
+    SizeLimitExceeded,
     #[error("I/O error")]
     Io,
 }
