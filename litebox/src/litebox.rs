@@ -189,8 +189,8 @@ impl<Platform: RawSyncPrimitivesProvider> LiteBox<Platform> {
     }
 
     /// Returns this process's presentation map: bytes the broker delivered
-    /// unchanged from the launch of the process tree, for the shim to decode.
-    /// It is empty without a broker.
+    /// unchanged from its launch (a child takes its creator's), for the shim
+    /// to decode. It is empty without a broker.
     #[must_use]
     pub fn presentation(&self) -> &[u8] {
         &self.x.presentation

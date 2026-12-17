@@ -2585,10 +2585,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
         let fs = self.fs.borrow().clone();
 
-        let litebox_thread = self
-            .global
-            .create_thread(self.broker_thread_id())
-            .map_err(|_| Errno::EAGAIN)?;
+        let litebox_thread = self.create_thread().map_err(|_| Errno::EAGAIN)?;
         let child_tid = i32::try_from(litebox_thread.id())
             .expect("the assigned thread ID must fit Linux pid_t");
 
@@ -5407,6 +5404,8 @@ mod tests {
     fn nonleader_exec_rebinds_identity_and_releases_old_thread_id() {
         use litebox::thread::CreateError;
         use litebox_broker_core::BrokerCoreLimits;
+        use litebox_broker_protocol::ThreadId;
+        use litebox_broker_protocol::security::{CommitScope, CredentialRef};
 
         let platform = crate::syscalls::tests::test_platform();
         let limits = BrokerCoreLimits::new(
@@ -5427,9 +5426,20 @@ mod tests {
         assert_ne!(old_tid, process_id);
         assert_eq!(task.sys_getpgid(old_tid), task.sys_getpgid(0));
         assert!(matches!(
-            task.global.create_thread(task.broker_thread_id()),
+            task.create_thread(),
             Err(CreateError::ResourceExhausted)
         ));
+
+        // The caller's own credential differs from the initial thread's.
+        let litebox = &task.global.litebox;
+        let own = CredentialRef::Thread(ThreadId(task.broker_thread_id()));
+        let initial = CredentialRef::Thread(ThreadId(leader.broker_thread_id()));
+        let (version, mut credential) = litebox.read_credential(own).unwrap();
+        credential.native = alloc::vec![1];
+        litebox
+            .commit_credential(own, version, CommitScope::Holder, &credential)
+            .unwrap()
+            .unwrap();
 
         let signal = litebox_common_linux::signal::Signal::SIGUSR1;
         task.send_signal(signal, crate::syscalls::signal::siginfo_kill(signal));
@@ -5437,6 +5447,8 @@ mod tests {
         task.rebind_exec_identity();
         task.signals.reset_for_exec();
         assert!(task.pending_signal_set().contains(signal));
+        // The initial thread took the caller's credential.
+        assert_eq!(litebox.read_credential(initial).unwrap().1, credential);
 
         task.set_test_signal_action(signal, litebox_common_linux::signal::SIG_IGN);
         assert!(!task.pending_signal_set().contains(signal));
@@ -5456,12 +5468,43 @@ mod tests {
         );
 
         let replacement = task
-            .global
-            .create_thread(task.broker_thread_id())
+            .create_thread()
             .expect("exec must release the old broker thread slot");
         replacement
             .exit()
             .expect("the replacement broker thread must exit");
+    }
+
+    #[test]
+    fn nonleader_threads_and_children_take_its_credential() {
+        use litebox_broker_protocol::ThreadId;
+        use litebox_broker_protocol::security::{CommitScope, CredentialRef};
+
+        let platform = crate::syscalls::tests::test_platform();
+        let (litebox, process_id, initial_thread) = crate::syscalls::test_broker::litebox(platform);
+        let shim_builder = crate::LinuxShimBuilder::new_with_litebox(platform, litebox, process_id);
+        let leader = shim_builder.build().0.new_test_task(initial_thread);
+        let task = leader.clone_for_test().unwrap();
+
+        // The creating thread's credential differs from the leader's.
+        let litebox = &task.global.litebox;
+        let own = CredentialRef::Thread(ThreadId(task.broker_thread_id()));
+        let (version, mut credential) = litebox.read_credential(own).unwrap();
+        credential.native = alloc::vec![1];
+        litebox
+            .commit_credential(own, version, CommitScope::Holder, &credential)
+            .unwrap()
+            .unwrap();
+
+        let new_thread = task.clone_for_test().unwrap();
+        let shared = CredentialRef::Thread(ThreadId(new_thread.broker_thread_id()));
+        assert_eq!(litebox.read_credential(shared).unwrap().1, credential);
+
+        let child = task
+            .allocate_child_process(super::ChildRelation::CHILD, false, false)
+            .unwrap();
+        let pending = CredentialRef::PendingChild(child.identity().process_id);
+        assert_eq!(litebox.read_credential(pending).unwrap().1, credential);
     }
 
     #[test]

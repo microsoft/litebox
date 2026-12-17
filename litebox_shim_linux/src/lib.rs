@@ -1930,14 +1930,11 @@ struct VforkState<Platform: ShimPlatform> {
     parent_signals: syscalls::signal::VforkParentSignals<Platform>,
 }
 
-impl<Platform: ShimPlatform> GlobalState<Platform> {
-    /// Creates a broker thread holding the credential of `creator`, the broker thread of the task
-    /// that creates it (see [`Task::broker_thread_id`]).
-    fn create_thread(
-        &self,
-        creator: u32,
-    ) -> Result<litebox::thread::Thread, litebox::thread::CreateError> {
-        self.litebox.create_thread(creator)
+impl<Platform: ShimPlatform> Task<Platform> {
+    /// Creates a broker thread for a new thread of this process, sharing the credential object
+    /// of this task's broker thread (see [`Task::broker_thread_id`]).
+    fn create_thread(&self) -> Result<litebox::thread::Thread, litebox::thread::CreateError> {
+        self.global.litebox.create_thread(self.broker_thread_id())
     }
 }
 
@@ -2010,7 +2007,7 @@ mod test_utils {
     impl<Platform: ShimPlatform> Task<Platform> {
         /// Returns a clone of this task with a new TID for testing.
         pub(crate) fn clone_for_test(&self) -> Option<Self> {
-            let litebox_thread = self.global.create_thread(self.broker_thread_id()).ok()?;
+            let litebox_thread = self.create_thread().ok()?;
             let tid = i32::try_from(litebox_thread.id())
                 .expect("the assigned thread ID must fit Linux pid_t");
             let signals = self.signals.clone_for_new_task();

@@ -184,16 +184,27 @@ fn litebox_reads_and_commits_broker_held_credentials() {
                     privileges: Privileges::READ_ANY,
                     ..changed.term.clone()
                 },
-                ..changed
+                ..changed.clone()
             }
         ),
         Err(CommitRejection::Refused(SecurityError::NotRestriction))
     );
 
-    // The initial thread goes on with the thread's credential.
+    // The initial thread goes on with the thread's credential, which its sibling still shares.
+    let sibling = litebox.create_thread(thread.id()).unwrap();
     thread.take_over_initial().unwrap();
     assert_eq!(read(initial_holder), Ok((launched, credential)));
     assert_eq!(read(thread_holder), Err(ErrorCode::UnknownObject));
+
+    // A shared commit changes the credential of every thread holding it.
+    let shared = litebox
+        .commit_credential(initial_holder, launched, CommitScope::Shared, &changed)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        read(CredentialRef::Thread(ThreadId(sibling.id()))),
+        Ok((shared, changed))
+    );
 }
 
 #[test]

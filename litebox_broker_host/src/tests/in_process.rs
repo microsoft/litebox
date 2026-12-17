@@ -68,7 +68,7 @@ fn dropping_active_channel_releases_remaining_thread_quota() {
     assert!(creates_thread(&second, creator));
 }
 
-/// Returns an active channel for a new root process, and its initial thread.
+/// Returns an active channel for a new root process, and the ID of its initial thread.
 fn active_channel(broker: &TestBroker) -> (InProcessBrokerChannel<TestSharedMemory>, ThreadId) {
     let process = broker
         .create_process(CallerCredential::Unauthenticated)

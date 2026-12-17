@@ -98,8 +98,10 @@ wire_struct! {
     /// Creates a pending child process and its initial thread.
     ///
     /// The child's initial thread holds a copy of the creating thread's credential, which the
-    /// caller reaches as [`CredentialRef::PendingChild`](crate::security::CredentialRef) until
-    /// the child starts. The broker discards the child if the creating thread exits first.
+    /// caller reaches as [`CredentialRef::PendingChild`] until it takes the child for startup. The
+    /// broker discards the child if the creating thread exits or is taken over first.
+    ///
+    /// [`CredentialRef::PendingChild`]: crate::security::CredentialRef::PendingChild
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct AllocateChildRequest {
         /// The caller's thread that creates the child.

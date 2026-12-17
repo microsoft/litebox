@@ -78,8 +78,8 @@ impl Thread {
     ///
     /// # Panics
     ///
-    /// Panics if the thread service returns an error that is invalid for thread
-    /// teardown.
+    /// Panics if this is the initial thread, or if the thread service returns
+    /// an error that is invalid for thread teardown.
     pub fn take_over_initial(self) -> Result<(), ExitError> {
         self.broker
             .take_over_initial_thread(self.id)

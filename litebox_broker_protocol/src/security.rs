@@ -4,8 +4,8 @@
 //! The guest-neutral security model: principals, rights, privileges, subjects and terms.
 //!
 //! Every guest's credentials and object security are encodings into these concepts, and the
-//! broker evaluates only them. The pattern and term algebra here is pure: shims compute meets and
-//! check terms with it, and the broker re-checks every commit with the same code. The access
+//! broker's access evaluator reads only them. The pattern and term algebra here is pure, so shims
+//! can compute changes with the same code the broker uses to re-check every commit. The access
 //! evaluator over descriptors lives in broker core.
 //!
 //! Variable-size values ([`PrincipalSet`], [`Pattern`], [`Subject`] and [`Term`]) can hold tens
@@ -61,8 +61,9 @@ pub const MAX_PRESENTATION_SIZE: usize = 4096;
 pub const MAX_CREDENTIAL_SIZE: u32 =
     MAX_SHARED_BUFFER_SEQUENCE_SLOTS as u32 * SHARED_BUFFER_SLOT_SIZE;
 
-/// Most ids a credential holds, counting each pattern, set and slot that holds an id
-/// separately: [`MAX_BINDING`] for each of a term's four parts and each slot's two sets.
+/// Most ids a credential's patterns and sets list in total, summed over every domain of each
+/// (an `AllBut` part's excluded ids included): room for [`MAX_BINDING`] in each of the term's
+/// three patterns and its binding, and in each slot's two sets.
 ///
 /// The encoding stores a shared id list once, so its size does not bound the decoded value;
 /// this does, so that decoding a payload never expands it by more than a few megabytes.
@@ -261,7 +262,7 @@ wire_enum! {
     /// A refused security-model value.
     ///
     /// The broker refuses a launch or a credential commit with one of these; a refusal names
-    /// what the guest asked for, not a transport or broker failure.
+    /// what the launch or commit asked for, not a transport or broker failure.
     #[derive(Clone, Copy, Debug, Error, PartialEq, Eq, Hash)]
     #[non_exhaustive]
     pub enum SecurityError {
@@ -295,9 +296,9 @@ wire_enum! {
         /// A launch's presentation map exceeds [`MAX_PRESENTATION_SIZE`].
         #[error("launch presentation exceeds MAX_PRESENTATION_SIZE")]
         PresentationTooLarge,
-        /// A credential's encoding exceeds [`MAX_CREDENTIAL_SIZE`], or it holds more than
-        /// [`MAX_CREDENTIAL_IDS`] ids.
-        #[error("credential is too large to encode")]
+        /// A credential's encoding exceeds [`MAX_CREDENTIAL_SIZE`], or its patterns and sets list
+        /// more than [`MAX_CREDENTIAL_IDS`] ids.
+        #[error("credential exceeds MAX_CREDENTIAL_SIZE or MAX_CREDENTIAL_IDS")]
         CredentialTooLarge,
         /// A term holds a privilege bit this protocol does not define.
         #[error("term holds an unknown privilege")]
@@ -325,7 +326,8 @@ pub enum SecurityCodecError {
     /// A tag, boolean, flag word or id-list index holds an unknown value.
     #[error("invalid security payload value")]
     InvalidValue,
-    /// The decoded value is one the model refuses.
+    /// The model refuses the value decoded or to encode. Decoding refuses a value as soon as it
+    /// lists more than [`MAX_CREDENTIAL_IDS`] ids, before reading the rest of the payload.
     #[error(transparent)]
     Refused(#[from] SecurityError),
     /// Allocating the encoded or decoded value failed.
@@ -339,8 +341,8 @@ pub enum SecurityCodecError {
 /// each of which its term admits.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Credential {
-    /// A principal every slot holds and the term offers as an owner, fixed for the credential's
-    /// life (an NT token's user), if any.
+    /// A principal fixed for the credential's life (an NT token's user), if any: every slot
+    /// holds it, and the term offers it as an owner and includes it in `grantable`.
     pub user: Option<Principal>,
     /// The bound on what the credential may become.
     pub term: Term,
@@ -422,9 +424,9 @@ wire_struct! {
 wire_struct! {
     /// Request to replace a credential holder's credential, if it still has the version read.
     ///
-    /// If the holder has another version, the broker writes the current credential's encoding
-    /// at the start of the buffer instead, so a buffer of [`MAX_CREDENTIAL_SIZE`] bytes always
-    /// suffices.
+    /// If the proposal is valid on its own but the holder has another version, the broker writes
+    /// the current credential's encoding at the start of the buffer instead, so a buffer of
+    /// [`MAX_CREDENTIAL_SIZE`] bytes always suffices.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct CommitCredentialRequest {
         /// The holder to change.
@@ -513,8 +515,8 @@ impl SlotSet {
 wire_struct! {
     /// The credential and slots a request acts as.
     ///
-    /// The broker checks that the holder belongs to the requesting process. A request never
-    /// supplies the subject it acts as, and nothing is acted as by default.
+    /// A request names a holder in its own process; it never supplies the subject it acts as, and
+    /// nothing is acted as by default.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct ActAs {
         /// The credential holder.
@@ -528,9 +530,9 @@ wire_struct! {
 wire_struct! {
     /// A file-system descriptor in its wire form: an owner, a group and mode bits.
     ///
-    /// Until a guest needs file entries, file descriptors cross the wire only as modes. The mode
-    /// keeps all twelve permission and special bits; decoding refuses others. Owner and group may
-    /// be `UNMAPPED`, as storage reports ids it cannot map.
+    /// Until a guest needs file entries, file-system descriptors cross the wire only as modes.
+    /// The mode keeps all twelve permission and special bits; decoding refuses others. Owner and
+    /// group may be `UNMAPPED`, as storage reports ids it cannot map.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct ModeDescriptor {
         /// Owner of the object.

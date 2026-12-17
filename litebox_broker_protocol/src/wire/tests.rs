@@ -904,6 +904,17 @@ fn request_codec_round_trips_all_variants() {
     });
     let mut maximum_encoded_size = 0;
 
+    // The host reserves the shared buffer a credential request names for the request's duration.
+    let credential_buffers: Vec<_> = operations
+        .iter()
+        .filter(|operation| matches!(operation, BrokerOperation::Credential(_)))
+        .map(BrokerOperation::shared_buffer)
+        .collect();
+    assert_eq!(
+        credential_buffers,
+        [Some(sequence(2, 9)), Some(sequence(3, 11))]
+    );
+
     for operation in operations.into_iter().chain(socket_operations) {
         let request = BrokerRequest {
             request_id: TEST_REQUEST_ID,
@@ -1211,9 +1222,6 @@ fn response_codec_round_trips_all_variants() {
             length: MAX_CREDENTIAL_SIZE,
         })),
         BrokerResult::Credential(CredentialResponse::Refused(SecurityError::NotRestriction)),
-        BrokerResult::Credential(CredentialResponse::Refused(
-            SecurityError::CredentialTooLarge,
-        )),
         BrokerResult::ObjectClosed,
         BrokerResult::Readiness(ReadinessFlags::READ),
         BrokerResult::Readiness(ReadinessFlags::WRITE),

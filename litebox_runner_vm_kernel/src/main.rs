@@ -233,7 +233,7 @@ fn guest_user_args(ids: Option<(u32, u32)>) -> Vec<CString> {
 ///
 /// # Panics
 ///
-/// If the launch is invalid, e.g., with more groups than a credential binds.
+/// If the launch is invalid, e.g., with more than [`launch::MAX_GROUPS`] distinct groups.
 fn guest_launch(ids: Option<(u32, u32)>, groups: &[u32]) -> Launch {
     let (uid, gid) = ids.unwrap_or((launch::DEFAULT_UID, launch::DEFAULT_GID));
     launch::posix_launch(GuestFlavor::Linux, PosixDomains::DEFAULT, uid, gid, groups)
