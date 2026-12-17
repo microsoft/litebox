@@ -178,7 +178,7 @@ pub fn check_below(source: &Path, below: &str, at: &str) -> Result<()> {
 /// Whether [`RootFs::build`] takes writable directory binds.
 #[derive(Clone, Copy, Debug)]
 pub enum WritableBinds {
-    /// Refused, with why, before the host changes.
+    /// Refused, with why and any remedy, before the host changes.
     Refused(&'static str),
     /// Taken; what the shim makes in them is the broker's user's, `(uid, gid)`, if not the
     /// daemon's.
@@ -644,7 +644,7 @@ impl RootFs {
             && !bind.read_only
         {
             return Err(unsupported(format!(
-                "the writable directory bind at {at} {why}: bind it read-only"
+                "the writable directory bind at {at} {why}"
             )));
         }
         // No path holds a NUL (see `add`), which the VM's `binds` ends its fields with.

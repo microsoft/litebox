@@ -626,6 +626,18 @@ impl LocalFs {
         self
     }
 
+    /// Another mount of this one's root whose files keep their identities, as a Linux bind mount's.
+    #[must_use]
+    pub fn alias(&self) -> Self {
+        Self {
+            root: self.root.clone(),
+            instance_tag: BackendInstanceTag::new(),
+            allocator: Arc::clone(&self.allocator),
+            identities: Arc::clone(&self.identities),
+            verbatim_links: self.verbatim_links,
+        }
+    }
+
     /// [`Self::check_dir`], with its failures mapped to path errors (else `io`).
     fn check_usable_dir<E: From<PathError> + core::fmt::Debug>(
         &self,
