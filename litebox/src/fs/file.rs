@@ -11,8 +11,8 @@ use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{FdFileOperation, FdOperation, FdRequest, FdResponse, GuestFd};
 use litebox_broker_protocol::fs::{
     DirectoryRecordBudget, FileAccessMode, FileDirectoryEntry, FileError, FileMode as Mode,
-    FileOpenFlags, FileSeekWhence as SeekWhence, FileStatus, FileStatusFlags, FileUser as UserInfo,
-    MAX_FILE_TRANSFER_SIZE, MountOperation, PathAnchor, SetFileTimes,
+    FileOpenFlags, FileSeekWhence as SeekWhence, FileStatus, FileStatusFlags, FileType,
+    FileUser as UserInfo, MAX_FILE_TRANSFER_SIZE, MountOperation, PathAnchor, SetFileTimes,
 };
 use litebox_broker_protocol::{ObjectHandle, ProcessId};
 
@@ -204,6 +204,9 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
     }
 
     /// Opens a file and installs it in the selected process's descriptor table.
+    ///
+    /// On [`FdResponse::OpenPending`], the descriptor is reserved but not yet
+    /// visible. Retry or cancel with [`litebox_broker_protocol::fd::FdOperation::ResumeOpen`].
     #[allow(clippy::too_many_arguments)]
     pub fn open_fd(
         &self,
@@ -409,10 +412,29 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
         path: &str,
         mode: Mode,
     ) -> Result<(), MkdirError> {
+        self.create_node_file(context, dir, path, mode, FileType::Directory)
+    }
+
+    /// Create a directory, or a non-directory node without opening it. See [`Self::open_file`]
+    /// for the rules on `dir`.
+    pub fn create_node_file<'a>(
+        &self,
+        context: &Context,
+        dir: impl Into<DirectoryAnchor<'a, Platform>>,
+        path: &str,
+        mode: Mode,
+        file_type: FileType,
+    ) -> Result<(), MkdirError> {
         let broker = self.broker_control().ok_or(MkdirError::Io)?;
         let dir = Self::path_anchor(&broker, dir, path)?;
         broker
-            .mkdir_file(dir, path, context.acting_user(), mode & Mode::SUPPORTED)
+            .create_node_file(
+                dir,
+                path,
+                context.acting_user(),
+                mode & Mode::SUPPORTED,
+                file_type,
+            )
             .map_err(|_| MkdirError::Io)?
             .map_err(MkdirError::from)
     }
@@ -1113,6 +1135,7 @@ impl From<FileError> for MkdirError {
             FileError::NoWritePermissions => Self::NoWritePerms,
             FileError::AlreadyExists => Self::AlreadyExists,
             FileError::ReadOnlyFs => Self::ReadOnlyFileSystem,
+            FileError::NotSupported => Self::NotSupported,
             _ => Self::Io,
         }
     }

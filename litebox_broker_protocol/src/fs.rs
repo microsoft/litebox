@@ -811,21 +811,6 @@ wire_struct! {
     }
 }
 
-wire_struct! {
-    /// Creates a directory by path.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct MkdirFileRequest {
-        /// Explicit path anchor.
-        pub dir: PathAnchor,
-        /// Shared-buffer region containing one UTF-8 path.
-        pub path: SharedBufferSequence,
-        /// Caller identity for permission checks.
-        pub user: FileUser,
-        /// New directory mode.
-        pub mode: FileMode,
-    }
-}
-
 wire_enum! {
     /// What a [`MountFileRequest`] mounts.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]

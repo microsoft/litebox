@@ -2004,3 +2004,15 @@ fn descriptor_chown_survives_replacement_and_unlink() {
         b"replacement"
     );
 }
+
+#[test]
+fn host_directories_do_not_create_fifos() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(temp.path().join("file"), b"").unwrap();
+    let resolver = Resolver::<TestPlatform, _>::new(backend(temp.path()));
+    let create =
+        |path| resolver.create_node(UserInfo::ROOT, None, path, Mode::RWXU, FileType::Fifo);
+    assert!(matches!(create("/pipe"), Err(MkdirError::NotSupported)));
+    assert!(matches!(create("/file"), Err(MkdirError::AlreadyExists)));
+    assert!(!temp.path().join("pipe").exists());
+}

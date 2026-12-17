@@ -238,6 +238,10 @@ impl<B: Backend> Backend for ReadOnly<B> {
         self.inner.readiness_source(h)
     }
 
+    fn fifo(&self, h: &FileHandle) -> Option<Arc<crate::pipe::Fifo>> {
+        self.inner.fifo(h)
+    }
+
     fn create_file_at(
         &self,
         _parent: ResolvedDir<'_>,

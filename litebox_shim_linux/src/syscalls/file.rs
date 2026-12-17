@@ -19,13 +19,14 @@ use litebox::{
 };
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
-    DupTarget, EpollControl, FdCreate, FdFileOperation, FdIoMode, FdOperation, FdPeer, FdRequest,
-    FdResponse, FileAttributeOperation, FileTarget, GuestFd,
+    DEFAULT_PIPE_ATOMIC_WRITE_SIZE, DEFAULT_PIPE_CAPACITY, DupTarget, EpollControl, FdCreate,
+    FdFileOperation, FdIoMode, FdOperation, FdPeer, FdRequest, FdResponse, FileAttributeOperation,
+    FileTarget, GuestFd,
 };
 use litebox_broker_protocol::fs::{
     DirectoryRecordBudget, FileAccessMode, FileError, FileLockOperation, FileMode as Mode,
     FileOpenFlags, FileSeekWhence as SeekWhence, FileStatus, FileStatusFlags, FileTimeUpdate,
-    FileTimestamp, FileUser, MountOperation, SetFileTimes,
+    FileTimestamp, FileType, FileUser, MountOperation, SetFileTimes,
 };
 use litebox_broker_protocol::readiness_queue::ReadinessQueueError;
 use litebox_broker_protocol::terminal::{
@@ -548,6 +549,27 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 flags.contains(OFlags::CLOEXEC),
             )
             .map_err(|error| fd_errno(error, Errno::ENOBUFS))??;
+        if let FdResponse::OpenPending(object) = response {
+            let cx = self.wait_cx();
+            let mut wait = self.global.litebox.fd_readiness_wait(&cx);
+            loop {
+                let sequence = wait.begin_scan();
+                let response = self.fd_request(FdOperation::ResumeOpen {
+                    object,
+                    cancel: false,
+                })?;
+                if response != FdResponse::OpenPending(object) {
+                    return Ok(installed_fds(response)?.0.0);
+                }
+                if let Err(error) = wait.wait(&cx, sequence, [(object, Events::IN)]) {
+                    self.fd_request(FdOperation::ResumeOpen {
+                        object,
+                        cancel: true,
+                    })?;
+                    return Err(fd_io_errno(error));
+                }
+            }
+        }
         Ok(installed_fds(response)?.0.0)
     }
 
@@ -898,24 +920,24 @@ impl<Platform: ShimPlatform> Task<Platform> {
         } else {
             InodeType::try_from(file_type).map_err(|_| Errno::EINVAL)?
         };
-        match file_type {
-            InodeType::File => {
-                let mode = Mode::from_u32_bits_truncate(mode_and_type & !FILE_TYPE_MASK);
-                drop(self.do_openat(
-                    dirfd,
-                    pathname,
-                    OFlags::CREAT | OFlags::EXCL | OFlags::WRONLY,
-                    mode,
-                )?);
+        let node_type = match file_type {
+            InodeType::File => FileType::RegularFile,
+            InodeType::NamedPipe => FileType::Fifo,
+            // TODO: Socket, block and char files are not supported
+            InodeType::Socket | InodeType::BlockDevice | InodeType::CharDevice | InodeType::Dir => {
+                return Err(Errno::EPERM);
             }
-            // TODO: Named pipe, socket, block and char files are not supported
-            InodeType::NamedPipe
-            | InodeType::Socket
-            | InodeType::BlockDevice
-            | InodeType::CharDevice
-            | InodeType::Dir => return Err(Errno::EPERM),
             InodeType::SymLink | InodeType::Anonymous => return Err(Errno::EINVAL),
-        }
+        };
+        let mode = Mode::from_u32_bits_truncate(mode_and_type & !FILE_TYPE_MASK);
+        let lookup = self.lookup_path_at(dirfd, pathname)?;
+        self.global.litebox.create_node_file(
+            &self.fs_context(),
+            lookup.anchor(self),
+            &lookup.path,
+            mode & !self.get_umask(),
+            node_type,
+        )?;
         Ok(())
     }
 
@@ -2130,8 +2152,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
             return Err(Errno::EOPNOTSUPP);
         }
         let object = FdCreate::Pipe {
-            capacity: 64 * 1024,
-            atomic_write_size: 4096,
+            capacity: DEFAULT_PIPE_CAPACITY as u64,
+            atomic_write_size: DEFAULT_PIPE_ATOMIC_WRITE_SIZE as u64,
             flags: status_flags_change(OFlags::NONBLOCK, flags).1,
         };
         self.create_fd_pair(
@@ -2995,6 +3017,32 @@ mod tests {
             core::str::from_utf8(&buf[..len - 1]).unwrap(),
             "/rel_parent"
         );
+    }
+
+    #[test]
+    fn mknodat_fifo_respects_dirfd_and_umask() {
+        use crate::syscalls::tests::{create_directory, init_platform};
+
+        let task = init_platform();
+        create_directory(&task, "/fifo_dir");
+        let dirfd = task
+            .sys_open(
+                "/fifo_dir",
+                OFlags::RDONLY | OFlags::DIRECTORY,
+                Mode::empty(),
+            )
+            .unwrap();
+        let dirfd = i32::try_from(dirfd).unwrap();
+        let _ = task.sys_umask(0o027);
+        let mode = InodeType::NamedPipe as u32 | 0o666;
+        task.sys_mknodat(dirfd, "fifo", mode, 0).unwrap();
+        let status = task.sys_stat("/fifo_dir/fifo").unwrap();
+        assert_eq!(
+            status.st_mode & 0o170777,
+            InodeType::NamedPipe as u32 | 0o640
+        );
+        assert_eq!(task.sys_mknodat(dirfd, "fifo", mode, 0), Err(Errno::EEXIST));
+        task.sys_close(dirfd).unwrap();
     }
 
     #[test]

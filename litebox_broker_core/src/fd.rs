@@ -172,6 +172,24 @@ impl<const N: usize> Drop for PendingFds<N> {
     }
 }
 
+impl PendingFds<1> {
+    fn install_file(
+        self,
+        caller: &BrokerProcess,
+        target: &BrokerProcess,
+        handle: ObjectHandle,
+        readiness: &Arc<dyn ReadinessSink>,
+    ) -> Result<FdResponse> {
+        let ([first], _) = self.install(caller, target, [(handle, FdKind::File)], readiness)?;
+        Ok(FdResponse::Installed {
+            first,
+            second: None,
+            installed: 0,
+            peer: None,
+        })
+    }
+}
+
 impl<const N: usize> PendingFds<N> {
     /// Installs the created handles. For a vfork child, move them off the calling association.
     pub fn install(
@@ -228,6 +246,79 @@ impl<const N: usize> PendingFds<N> {
 }
 
 impl BrokerProcess {
+    /// Installs a newly opened file, retaining the reserved number privately if the
+    /// endpoint must rendezvous with a peer first.
+    pub fn install_open_file(
+        &self,
+        target: &BrokerProcess,
+        handle: ObjectHandle,
+        pending: PendingFds<1>,
+        readiness: &Arc<dyn ReadinessSink>,
+    ) -> Result<FdResponse> {
+        if let Some(pipe) = self.fifo_endpoint(handle)?
+            && pipe.begin_open_wait()
+        {
+            let mut opens = self.pending_opens.lock();
+            if opens.try_reserve(1).is_err() {
+                drop(opens);
+                pipe.end_open_wait();
+                self.close_object_reference(handle)?;
+                return Err(BrokerError::OutOfMemory);
+            }
+            opens.insert(handle, pending);
+            return Ok(FdResponse::OpenPending(handle));
+        }
+        pending.install_file(self, target, handle, readiness)
+    }
+
+    /// Retries or cancels a pending open on its original reference and table.
+    pub fn resume_open(
+        &self,
+        target: &BrokerProcess,
+        handle: ObjectHandle,
+        cancel: bool,
+        readiness: &Arc<dyn ReadinessSink>,
+    ) -> Result<FdResponse> {
+        let pending = {
+            let mut opens = self.pending_opens.lock();
+            match opens.remove(&handle) {
+                Some(pending) if Arc::ptr_eq(&pending.table, &target.files) => pending,
+                Some(pending) => {
+                    opens.insert(handle, pending);
+                    return Err(BrokerError::UnknownObject);
+                }
+                None => return Err(BrokerError::UnknownObject),
+            }
+        };
+        let pipe = self
+            .fifo_endpoint(handle)?
+            .ok_or(BrokerError::InvalidArgument)?;
+        if cancel {
+            pipe.end_open_wait();
+            drop(pending);
+            self.close_object_reference(handle)?;
+            return Ok(FdResponse::Done);
+        }
+        if pipe.waiting_for_peer() {
+            // The entry's capacity remains reserved.
+            self.pending_opens.lock().insert(handle, pending);
+            return Ok(FdResponse::OpenPending(handle));
+        }
+        pipe.end_open_wait();
+        pending.install_file(self, target, handle, readiness)
+    }
+
+    /// The pipe endpoint of the FIFO a reference opens, if it opens one.
+    fn fifo_endpoint(&self, handle: ObjectHandle) -> Result<Option<Arc<crate::pipe::PipeObject>>> {
+        let object = self
+            .authorized_object_with_any_rights(handle, ObjectRights::WAIT | ObjectRights::WRITE)?;
+        let object = object.read();
+        Ok(match &*object {
+            ObjectEntry::File(file) => file.pipe().cloned(),
+            _ => None,
+        })
+    }
+
     fn fd_limit(&self) -> Result<u64> {
         Ok(self
             .get_resource_limit(self.id(), ResourceKind::OpenFiles)?
@@ -647,11 +738,18 @@ impl BrokerProcess {
         );
         let (kind, fs_file) = {
             let object = file.object.read();
-            let fs_file = match &*object {
-                ObjectEntry::File(file) => Some(file.clone()),
-                _ => None,
-            };
-            (object.transferred_fd_kind(), fs_file)
+            match &*object {
+                ObjectEntry::File(file) if file.pipe().is_some() => {
+                    let kind = if write {
+                        FdKind::PipeWrite
+                    } else {
+                        FdKind::PipeRead
+                    };
+                    (Some(kind), None)
+                }
+                ObjectEntry::File(file) => (Some(FdKind::File), Some(file.clone())),
+                _ => (object.transferred_fd_kind(), None),
+            }
         };
         if let FdIoMode::EmptyVector { write } = mode {
             return if fs_file.is_none() && file.offset.is_some() {
@@ -779,7 +877,12 @@ impl BrokerProcess {
         }
         let result = (|| {
             let mut object = file.object.write();
-            if let ObjectEntry::Pipe(pipe) = &*object {
+            let pipe = match &*object {
+                ObjectEntry::Pipe(pipe) => Some(pipe),
+                ObjectEntry::File(file) => file.pipe().map(|pipe| &**pipe),
+                _ => None,
+            };
+            if let Some(pipe) = pipe {
                 file.require(if write {
                     ObjectRights::WRITE
                 } else {

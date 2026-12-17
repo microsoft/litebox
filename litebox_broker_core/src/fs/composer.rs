@@ -1604,6 +1604,11 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
         self.backend(h.mount_index).readiness_source(&h.handle)
     }
 
+    fn fifo(&self, h: &FileHandle) -> Option<Arc<crate::pipe::Fifo>> {
+        let h = h.get_typed::<Self>();
+        self.backend(h.mount_index).fifo(&h.handle)
+    }
+
     fn resolved_status(
         &self,
         caller: Caller<'_>,
@@ -1679,6 +1684,28 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
                 self.checked_child_path(path, name, SymlinkError::ReadOnlyFileSystem)?;
                 self.backend(mount_index)
                     .symlink_at(handle, name, target, metadata)
+            }
+        }
+    }
+
+    fn mkfifo_at(
+        &self,
+        dir: ResolvedDir<'_>,
+        name: &str,
+        metadata: CreationMetadata,
+    ) -> Result<(), MkdirError> {
+        match dir.into_typed::<Self>().inner {
+            ComposerWalkingDirHandleInner::Virtual { .. } => Err(MkdirError::ReadOnlyFileSystem),
+            ComposerWalkingDirHandleInner::Mounted {
+                path,
+                mount_index,
+                target,
+            } => {
+                let ResolvedTarget::Dir(handle) = target else {
+                    unreachable!()
+                };
+                self.checked_child_path(path, name, MkdirError::ReadOnlyFileSystem)?;
+                self.backend(mount_index).mkfifo_at(handle, name, metadata)
             }
         }
     }

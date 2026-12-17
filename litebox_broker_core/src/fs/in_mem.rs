@@ -50,6 +50,38 @@ pub struct InMem<Platform: sync::RawSyncPrimitivesProvider> {
 }
 
 impl<Platform: sync::RawSyncPrimitivesProvider> InMem<Platform> {
+    /// Links a new non-directory named `name` into `dir`.
+    fn insert_file<E: From<PathError>>(
+        &self,
+        dir: ResolvedDir<'_>,
+        name: &str,
+        metadata: super::backend::CreationMetadata,
+        contents: FileContents,
+        already_exists: E,
+    ) -> Result<FileNode<Platform>, E> {
+        // TODO(jayb): Nothing checks write permission on the parent directory before creating;
+        // the resolver should do so before calling this.
+        let parent = dir.into_typed::<Self>();
+        let mut parent = parent.dir.write();
+        parent.ensure_linked()?;
+        if parent.children.contains_key(name) {
+            return Err(already_exists);
+        }
+        let file = Arc::new(sync::RwLock::new(FileData {
+            perms: Permissions {
+                mode: metadata.mode,
+                userinfo: metadata.owner,
+            },
+            contents,
+            node_info: self.inode_allocator.next(),
+            times: None,
+        }));
+        parent
+            .children
+            .insert(name.into(), Node::File(file.clone()));
+        Ok(file)
+    }
+
     fn resolved_dir<'a>(dir: InMemDirHandle<Platform>) -> ResolvedDir<'a> {
         let permissions = dir.dir.read().perms.permission_check();
         ResolvedDir::from_typed::<Self>(dir, permissions)
@@ -462,7 +494,9 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
         };
         match &file.contents {
             FileContents::Symlink(target) => Ok(target.clone()),
-            FileContents::Regular(_) => Err(PathError::InvalidPathname.into()),
+            FileContents::Regular(_) | FileContents::Fifo(_) => {
+                Err(PathError::InvalidPathname.into())
+            }
         }
     }
 
@@ -647,8 +681,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
     ) -> Result<(), TruncateError> {
         let mut file = h.get_typed::<Self>().file.write();
         let FileContents::Regular(storage) = &mut file.contents else {
-            // XXX(jayb): consider a `TruncateError::NotAFile` variant.
-            unreachable!("symlinks are only opened path-only, which the resolver never truncates")
+            return Err(TruncateError::NotRegularFile);
         };
         if size_limit.is_some_and(|limit| length as u64 > limit) && length > storage.len()? {
             return Err(TruncateError::SizeLimitExceeded);
@@ -665,8 +698,19 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
         Ok(())
     }
 
-    fn seek_behavior(&self, _h: &super::backend::FileHandle) -> super::backend::SeekBehavior {
-        super::backend::SeekBehavior::PositionBased
+    fn seek_behavior(&self, h: &super::backend::FileHandle) -> super::backend::SeekBehavior {
+        if self.fifo(h).is_some() {
+            super::backend::SeekBehavior::NonSeekable
+        } else {
+            super::backend::SeekBehavior::PositionBased
+        }
+    }
+
+    fn fifo(&self, h: &super::backend::FileHandle) -> Option<Arc<crate::pipe::Fifo>> {
+        match &h.get_typed::<Self>().file.read().contents {
+            FileContents::Fifo(fifo) => Some(Arc::clone(fifo)),
+            _ => None,
+        }
     }
 
     fn status(
@@ -729,27 +773,13 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
         name: &str,
         metadata: super::backend::CreationMetadata,
     ) -> Result<super::backend::FileHandle, OpenError> {
-        // TODO(jayb): Nothing checks write permission on the parent directory before creating;
-        // the resolver should do so before calling this.
-        let parent = dir.into_typed::<Self>();
-        let mut parent = parent.dir.write();
-        parent.ensure_linked()?;
-        if parent.children.contains_key(name) {
-            return Err(OpenError::AlreadyExists);
-        }
-        let file = Arc::new(sync::RwLock::new(FileData {
-            perms: Permissions {
-                mode: metadata.mode,
-                userinfo: metadata.owner,
-            },
-            contents: FileContents::regular(Vec::new().into()),
-            node_info: self.inode_allocator.next(),
-            times: None,
-        }));
-        let old = parent
-            .children
-            .insert(name.into(), Node::File(file.clone()));
-        assert!(old.is_none());
+        let file = self.insert_file(
+            dir,
+            name,
+            metadata,
+            FileContents::regular(Vec::new().into()),
+            OpenError::AlreadyExists,
+        )?;
         Ok(super::backend::FileHandle::from_typed::<Self>(
             InMemFileHandle { file },
         ))
@@ -762,23 +792,30 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
         target: &str,
         metadata: super::backend::CreationMetadata,
     ) -> Result<(), SymlinkError> {
-        let parent = dir.into_typed::<Self>();
-        let mut parent = parent.dir.write();
-        parent.ensure_linked()?;
-        if parent.children.contains_key(name) {
-            return Err(SymlinkError::AlreadyExists);
-        }
-        let file = Arc::new(sync::RwLock::new(FileData {
-            perms: Permissions {
-                mode: metadata.mode,
-                userinfo: metadata.owner,
-            },
-            contents: FileContents::Symlink(target.into()),
-            node_info: self.inode_allocator.next(),
-            times: None,
-        }));
-        parent.children.insert(name.into(), Node::File(file));
-        Ok(())
+        self.insert_file(
+            dir,
+            name,
+            metadata,
+            FileContents::Symlink(target.into()),
+            SymlinkError::AlreadyExists,
+        )
+        .map(drop)
+    }
+
+    fn mkfifo_at(
+        &self,
+        dir: ResolvedDir<'_>,
+        name: &str,
+        metadata: super::backend::CreationMetadata,
+    ) -> Result<(), MkdirError> {
+        self.insert_file(
+            dir,
+            name,
+            metadata,
+            FileContents::Fifo(Arc::default()),
+            MkdirError::AlreadyExists,
+        )
+        .map(drop)
     }
 
     fn mkdir_at(
@@ -1033,7 +1070,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
     fn get_static_backing_data(&self, h: &super::backend::FileHandle) -> Option<&'static [u8]> {
         match &h.get_typed::<Self>().file.read().contents {
             FileContents::Regular(storage) => storage.static_bytes(),
-            FileContents::Symlink(_) => None,
+            FileContents::Symlink(_) | FileContents::Fifo(_) => None,
         }
     }
 
@@ -1213,6 +1250,7 @@ impl FileData {
         match self.contents {
             FileContents::Regular(_) => FileType::RegularFile,
             FileContents::Symlink(_) => FileType::SymbolicLink,
+            FileContents::Fifo(_) => FileType::Fifo,
         }
     }
 }
@@ -1220,6 +1258,7 @@ impl FileData {
 enum FileContents {
     Regular(Box<dyn FileStorageMut>),
     Symlink(String),
+    Fifo(Arc<crate::pipe::Fifo>),
 }
 
 impl FileContents {
@@ -1231,6 +1270,7 @@ impl FileContents {
         match self {
             Self::Regular(storage) => storage.len(),
             Self::Symlink(target) => Ok(target.len()),
+            Self::Fifo(_) => Ok(0),
         }
     }
 }
@@ -1268,6 +1308,136 @@ mod tests {
         group: 1000,
     };
     const ALL: Mode = Mode::RWXU.union(Mode::RWXG).union(Mode::RWXO);
+
+    #[test]
+    fn fifo_identity_survives_rename_but_not_recreation() {
+        let allocators = InodeAllocators::new();
+        let overlay = Overlay::<TestPlatform>::new(
+            InMem::<TestPlatform>::new(allocators.next()),
+            InMem::<TestPlatform>::new(allocators.next()),
+            allocators.next(),
+        );
+        let fs = Resolver::<TestPlatform, _>::new(
+            Composer::<TestPlatform>::builder()
+                .mount("/", |_| overlay)
+                .build()
+                .unwrap(),
+        );
+        let root = UserInfo::ROOT;
+        fs.mkdir(root, None, "/tmp", ALL).unwrap();
+        fs.mount_in_mem(root, "/tmp").unwrap();
+        for path in ["/", "/tmp"] {
+            let dir = fs.open(root, None, path, OFlags::RDONLY, ALL).unwrap();
+            let anchor = || Some(dir.anchor());
+            fs.create_node(root, anchor(), "pipe", Mode::RWXU, FileType::Fifo)
+                .unwrap();
+            let open = |name, flags| fs.open(root, anchor(), name, flags, ALL).unwrap();
+            let first = open("pipe", OFlags::RDWR | OFlags::TRUNC);
+            let fifo = fs.fifo(&first).unwrap();
+            assert!(matches!(
+                fs.truncate_without_position_update(&first, 0, None),
+                Err(TruncateError::NotRegularFile)
+            ));
+            let status = fs.handle_status(Caller::default(), &first).unwrap();
+            assert_eq!(status.file_type, FileType::Fifo);
+            assert_eq!(status.size, 0);
+            assert!(
+                fs.read_dir(Caller::default(), &dir)
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.name == "pipe"
+                        && e.file_type == FileType::Fifo
+                        && e.ino_info == Some(status.node_info))
+            );
+            fs.rename(root, anchor(), "pipe", anchor(), "moved")
+                .unwrap();
+            let moved = open("moved", OFlags::PATH);
+            assert!(fs.fifo(&moved).is_none());
+            let reopened = fs
+                .reopen(root.into(), &moved, OFlags::RDWR | OFlags::TRUNC)
+                .unwrap();
+            assert!(Arc::ptr_eq(&fifo, &fs.fifo(&reopened).unwrap()));
+            fs.unlink(root, anchor(), "moved").unwrap();
+            fs.create_node(root, anchor(), "moved", ALL, FileType::Fifo)
+                .unwrap();
+            assert!(!Arc::ptr_eq(
+                &fifo,
+                &fs.fifo(&open("moved", OFlags::RDONLY)).unwrap()
+            ));
+            assert!(Arc::ptr_eq(&fifo, &fs.fifo(&first).unwrap()));
+        }
+    }
+
+    #[test]
+    fn fifo_permissions_and_creation_errors() {
+        let fs = Resolver::<TestPlatform, _>::new(InMem::<TestPlatform>::new(
+            InodeAllocators::new().next(),
+        ));
+        assert!(matches!(
+            fs.create_node(OWNER, None, "/pipe", ALL, FileType::Fifo),
+            Err(MkdirError::NoWritePerms)
+        ));
+        fs.mkdir(UserInfo::ROOT, None, "/dir", ALL).unwrap();
+        let path = "/dir/pipe";
+        assert!(matches!(
+            fs.create_node(OWNER, None, "/dir/pipe/", ALL, FileType::Fifo),
+            Err(MkdirError::PathError(PathError::NoSuchFileOrDirectory))
+        ));
+        fs.create_node(OWNER, None, path, Mode::RUSR, FileType::Fifo)
+            .unwrap();
+        assert!(matches!(
+            fs.create_node(OWNER, None, path, ALL, FileType::Fifo),
+            Err(MkdirError::AlreadyExists)
+        ));
+        let status = fs.file_status(OWNER, None, path, false).unwrap();
+        assert_eq!(status.file_type, FileType::Fifo);
+        assert_eq!(status.owner, OWNER);
+        assert_eq!(status.mode, Mode::RUSR);
+        assert!(matches!(
+            fs.open(OWNER, None, path, OFlags::WRONLY, ALL),
+            Err(OpenError::AccessNotAllowed)
+        ));
+        fs.open(OWNER, None, path, OFlags::RDONLY | OFlags::TRUNC, ALL)
+            .unwrap();
+    }
+
+    #[test]
+    fn regular_node_is_created_without_opening() {
+        let fs = Resolver::<TestPlatform, _>::new(InMem::<TestPlatform>::new(
+            InodeAllocators::new().next(),
+        ));
+        fs.mkdir(UserInfo::ROOT, None, "/dir", ALL).unwrap();
+        let path = "/dir/file";
+        assert!(matches!(
+            fs.create_node(OWNER, None, "/dir/file/", ALL, FileType::RegularFile),
+            Err(MkdirError::PathError(PathError::NoSuchFileOrDirectory))
+        ));
+        // Creation does not need write permission on the new file itself.
+        fs.create_node(OWNER, None, path, Mode::RUSR, FileType::RegularFile)
+            .unwrap();
+        for path in [path, "/dir/file/"] {
+            assert!(matches!(
+                fs.create_node(OWNER, None, path, ALL, FileType::RegularFile),
+                Err(MkdirError::AlreadyExists)
+            ));
+        }
+        let status = fs.file_status(OWNER, None, path, false).unwrap();
+        assert_eq!(status.file_type, FileType::RegularFile);
+        assert_eq!(
+            (status.owner, status.mode, status.size),
+            (OWNER, Mode::RUSR, 0)
+        );
+        for file_type in [FileType::Socket, FileType::CharacterDevice] {
+            assert!(matches!(
+                fs.create_node(OWNER, None, "/dir/other", ALL, file_type),
+                Err(MkdirError::NotSupported)
+            ));
+        }
+        fs.create_node(OWNER, None, "/dir/sub/", ALL, FileType::Directory)
+            .unwrap();
+        let status = fs.file_status(OWNER, None, "/dir/sub", false).unwrap();
+        assert_eq!(status.file_type, FileType::Directory);
+    }
 
     #[test]
     fn mounted_ancestor_files_are_unreachable_without_mutation() {

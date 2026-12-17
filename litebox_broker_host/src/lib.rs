@@ -32,8 +32,8 @@ use litebox_broker_core::{
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fs::{
     ChmodFileRequest, ChownFileRequest, FileError, FilePathResponse, HandleFilePathRequest,
-    HandleFileStatusRequest, MAX_FILE_TRANSFER_SIZE, MkdirFileRequest, MountFileRequest,
-    MountOperation, OpenFileRequest, OpenFileResponse, PathFileStatusRequest, ReadDirectoryRequest,
+    HandleFileStatusRequest, MAX_FILE_TRANSFER_SIZE, MountFileRequest, MountOperation,
+    OpenFileRequest, OpenFileResponse, PathFileStatusRequest, ReadDirectoryRequest,
     ReadFileRequest, ReadFileResponse, ReadLinkFileRequest, RenameFileRequest, RmdirFileRequest,
     SeekFileRequest, SeekFileResponse, SetTimesFileRequest, SymlinkFileRequest, UnlinkFileRequest,
     WriteFileRequest, WriteFileResponse,
@@ -952,18 +952,21 @@ fn handle_file_request<Memory: SharedMemory>(
                 },
             )
         }
-        FileRequest::Mkdir(MkdirFileRequest {
+        FileRequest::CreateNode {
             dir,
             path,
             user,
             mode,
-        }) => {
+            file_type,
+        } => {
             let path = read_file_path(shared_buffers, path)?;
             Ok(
-                match litebox_broker_core::fs::mkdir(process, dir, &path, user, mode)
-                    .map_err(RequestFailure::from)?
+                match litebox_broker_core::fs::create_node(
+                    process, dir, &path, user, mode, file_type,
+                )
+                .map_err(RequestFailure::from)?
                 {
-                    Ok(()) => FileResponse::Mkdir,
+                    Ok(()) => FileResponse::CreateNode,
                     Err(error) => FileResponse::Failed(error),
                 },
             )

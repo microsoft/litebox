@@ -15,11 +15,11 @@ use crate::fs::{
     ChmodFileRequest, ChownFileRequest, DirectoryRecordBudget, FileAccessMode, FileError,
     FileLockOperation, FileMode, FileNodeInfo, FileOpenFlags, FilePathResponse, FileSeekWhence,
     FileStatus, FileStatusFlags, FileTimeUpdate, FileTimestamp, FileTimestamps, FileType, FileUser,
-    HandleFilePathRequest, HandleFileStatusRequest, MapFileResponse, MkdirFileRequest,
-    MountFileRequest, MountOperation, OpenFileRequest, OpenFileResponse, PathAnchor,
-    PathFileStatusRequest, ReadDirectoryRequest, ReadDirectoryResponse, ReadFileRequest,
-    ReadFileResponse, ReadLinkFileRequest, RenameFileRequest, RmdirFileRequest, SeekFileRequest,
-    SeekFileResponse, SetFileTimes, SetStatusFlagsRequest, SetTimesFileRequest, SymlinkFileRequest,
+    HandleFilePathRequest, HandleFileStatusRequest, MapFileResponse, MountFileRequest,
+    MountOperation, OpenFileRequest, OpenFileResponse, PathAnchor, PathFileStatusRequest,
+    ReadDirectoryRequest, ReadDirectoryResponse, ReadFileRequest, ReadFileResponse,
+    ReadLinkFileRequest, RenameFileRequest, RmdirFileRequest, SeekFileRequest, SeekFileResponse,
+    SetFileTimes, SetStatusFlagsRequest, SetTimesFileRequest, SymlinkFileRequest,
     UnlinkFileRequest, WriteFileRequest, WriteFileResponse,
 };
 use crate::message::{
@@ -216,6 +216,10 @@ fn request_codec_round_trips_all_variants() {
             },
         }),
         fd(FdOperation::CancelIo(u64::MAX)),
+        fd(FdOperation::ResumeOpen {
+            object: ObjectHandle(3),
+            cancel: false
+        }),
         fd(FdOperation::Poll {
             nfds: 3,
             bitmap_len: 1,
@@ -483,12 +487,27 @@ fn request_codec_round_trips_all_variants() {
             path: sequence(8, 9),
             user: FileUser { user: 2, group: 3 },
         })),
-        BrokerOperation::File(FileRequest::Mkdir(MkdirFileRequest {
+        BrokerOperation::File(FileRequest::CreateNode {
             dir: PathAnchor::Object(handle),
             path: sequence(9, 9),
             user: FileUser { user: 2, group: 3 },
             mode: FileMode::from_bits(0o750).unwrap(),
-        })),
+            file_type: FileType::Directory,
+        }),
+        BrokerOperation::File(FileRequest::CreateNode {
+            dir: PathAnchor::Object(handle),
+            path: sequence(9, 9),
+            user: FileUser { user: 2, group: 3 },
+            mode: FileMode::from_bits(0o640).unwrap(),
+            file_type: FileType::Fifo,
+        }),
+        BrokerOperation::File(FileRequest::CreateNode {
+            dir: PathAnchor::None,
+            path: sequence(9, 9),
+            user: FileUser { user: 2, group: 3 },
+            mode: FileMode::from_bits(0o600).unwrap(),
+            file_type: FileType::RegularFile,
+        }),
         BrokerOperation::File(FileRequest::Rmdir(RmdirFileRequest {
             dir: PathAnchor::Object(handle),
             path: sequence(10, 9),
@@ -1200,6 +1219,7 @@ fn response_codec_round_trips_all_variants() {
             retry: Some(u64::MAX),
         }),
         BrokerResult::Fd(FdResponse::Io(8)),
+        BrokerResult::Fd(FdResponse::OpenPending(ObjectHandle(3))),
         BrokerResult::Fd(FdResponse::WouldBlock {
             object: handle,
             retry: u64::MAX,
@@ -1420,7 +1440,7 @@ fn response_codec_round_trips_all_variants() {
         BrokerResult::File(FileResponse::Chmod),
         BrokerResult::File(FileResponse::Chown),
         BrokerResult::File(FileResponse::Unlink),
-        BrokerResult::File(FileResponse::Mkdir),
+        BrokerResult::File(FileResponse::CreateNode),
         BrokerResult::File(FileResponse::Mount),
         BrokerResult::File(FileResponse::Chdir),
         BrokerResult::File(FileResponse::GetCwd(FilePathResponse { length: 1 })),

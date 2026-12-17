@@ -15,8 +15,8 @@ use litebox_broker_protocol::fd::{
 };
 use litebox_broker_protocol::fs::{
     DirectoryRecordBudget, FileAccessMode, FileDirectoryEntry, FileError, FileMode, FileOpenFlags,
-    FileSeekWhence, FileStatus, FileStatusFlags, FileUser, MAX_FILE_TRANSFER_SIZE, MountOperation,
-    OpenFileRequest, PathAnchor, ReadDirectoryResponse, SetFileTimes,
+    FileSeekWhence, FileStatus, FileStatusFlags, FileType, FileUser, MAX_FILE_TRANSFER_SIZE,
+    MountOperation, OpenFileRequest, PathAnchor, ReadDirectoryResponse, SetFileTimes,
 };
 use litebox_broker_protocol::process::{
     AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest, HostName,
@@ -424,12 +424,14 @@ pub(crate) trait BrokerControl: SegmentControl {
         user: FileUser,
     ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError>;
 
-    fn mkdir_file(
+    /// See `BrokerLocal::create_node_file`.
+    fn create_node_file(
         &self,
         dir: PathAnchor,
         path: &str,
         user: FileUser,
         mode: FileMode,
+        file_type: FileType,
     ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError>;
 
     /// See `BrokerLocal::mount`.
@@ -1375,15 +1377,18 @@ where
         })
     }
 
-    fn mkdir_file(
+    fn create_node_file(
         &self,
         dir: PathAnchor,
         path: &str,
         user: FileUser,
         mode: FileMode,
+        file_type: FileType,
     ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError> {
         let lease = self.acquire_file_path_buffer(path)?;
-        self.request(|local| local.mkdir_file(lease.sequence(), dir, path, user, mode))
+        self.request(|local| {
+            local.create_node_file(lease.sequence(), dir, path, user, mode, file_type)
+        })
     }
 
     fn mount(

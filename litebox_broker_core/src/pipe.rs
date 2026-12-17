@@ -3,12 +3,18 @@
 
 //! Broker-owned byte pipe operations.
 
-use alloc::{collections::VecDeque, sync::Arc};
-use core::sync::atomic::{AtomicUsize, Ordering};
+use alloc::{
+    collections::VecDeque,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use litebox_broker_protocol::ObjectHandle;
-use litebox_broker_protocol::fd::MAX_FD_IO_SIZE;
-use litebox_broker_protocol::fs::{FileAccessMode, FileOpenFlags, FileStatusFlags};
+use litebox_broker_protocol::fd::{
+    DEFAULT_PIPE_ATOMIC_WRITE_SIZE, DEFAULT_PIPE_CAPACITY, MAX_FD_IO_SIZE,
+};
+use litebox_broker_protocol::fs::{FileAccessMode, FileError, FileOpenFlags, FileStatusFlags};
 use litebox_broker_protocol::readiness::ReadinessFlags;
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 use spin::rwlock::RwLock;
@@ -16,7 +22,7 @@ use spin::rwlock::RwLock;
 #[cfg(test)]
 use crate::object::ObjectRights;
 use crate::object::{ObjectEntry, StatusFlags};
-use crate::readiness::{ReadinessRegistration, ReadinessWatchers};
+use crate::readiness::{ReadinessRegistration, ReadinessSource, ReadinessWatchers};
 use crate::transfer::{append_to_queue, take_from_queue};
 use crate::{BrokerError, BrokerProcess, Result};
 
@@ -45,28 +51,48 @@ pub fn create(
         return Err(BrokerError::ResourceExhausted);
     }
 
-    let capacity_reservation = PipeCapacityReservation::new(process, capacity)?;
-    let mut data = VecDeque::new();
-    data.try_reserve_exact(capacity)
-        .map_err(|_| BrokerError::OutOfMemory)?;
-    let state = Arc::new(RwLock::new(PipeState {
-        data,
-        capacity,
-        atomic_write_size,
-        read_open: true,
-        write_open: true,
-        readers: ReadinessWatchers::default(),
-        writers: ReadinessWatchers::default(),
-        _capacity_reservation: capacity_reservation,
-    }));
-    process.create_object_reference_pair(
-        ObjectEntry::Pipe(PipeObject::new(
-            Arc::clone(&state),
-            PipeEndpoint::Read,
-            status,
-        )),
-        ObjectEntry::Pipe(PipeObject::new(state, PipeEndpoint::Write, status)),
-    )
+    let state = PipeState::new(process, capacity, atomic_write_size)?;
+    let read = PipeObject::new(&state, FileAccessMode::ReadOnly, status)?;
+    let write = PipeObject::new(&state, FileAccessMode::WriteOnly, status)?;
+    process.create_object_reference_pair(ObjectEntry::Pipe(read), ObjectEntry::Pipe(write))
+}
+
+/// Inode-local rendezvous point. Only open descriptions keep the buffer and quota alive.
+#[derive(Default, Debug)]
+pub struct Fifo(spin::Mutex<Weak<RwLock<PipeState>>>);
+
+impl Fifo {
+    pub(crate) fn open(
+        &self,
+        process: &BrokerProcess,
+        flags: FileStatusFlags,
+    ) -> Result<crate::fs::FileResult<Arc<PipeObject>>> {
+        let status = StatusFlags::new(flags.flags)?;
+        // A nonblocking writer needs an existing reader.
+        let needs_reader = flags.access == FileAccessMode::WriteOnly && status.nonblocking();
+        let mut slot = self.0.lock();
+        let state = match slot.upgrade() {
+            Some(state) => state,
+            None if needs_reader => return Ok(Err(FileError::NoSuchDevice)),
+            None => {
+                let state = PipeState::new(
+                    process,
+                    DEFAULT_PIPE_CAPACITY,
+                    DEFAULT_PIPE_ATOMIC_WRITE_SIZE,
+                )?;
+                *slot = Arc::downgrade(&state);
+                state
+            }
+        };
+        drop(slot);
+        let mut inner = state.write();
+        if needs_reader && inner.readers == 0 {
+            return Ok(Err(FileError::NoSuchDevice));
+        }
+        let pipe = PipeObject::attach(&state, &mut inner, flags.access, status)?;
+        drop(inner);
+        Ok(Ok(Arc::new(pipe)))
+    }
 }
 
 /// Reads bytes from a broker-owned pipe into the start of `output`, and
@@ -108,49 +134,100 @@ impl ObjectEntry {
 /// One endpoint of a pipe, whose references share its status flags.
 pub(crate) struct PipeObject {
     state: Arc<RwLock<PipeState>>,
-    endpoint: PipeEndpoint,
-    status: StatusFlags,
+    endpoint: Arc<Endpoint>,
+    status: RwLock<StatusFlags>,
 }
 
 impl PipeObject {
-    fn new(state: Arc<RwLock<PipeState>>, endpoint: PipeEndpoint, status: StatusFlags) -> Self {
-        Self {
-            state,
-            endpoint,
-            status,
+    fn new(
+        state: &Arc<RwLock<PipeState>>,
+        access: FileAccessMode,
+        status: StatusFlags,
+    ) -> Result<Self> {
+        Self::attach(state, &mut state.write(), access, status)
+    }
+
+    /// Adds an endpoint to `state`, whose lock `inner` is held.
+    fn attach(
+        state: &Arc<RwLock<PipeState>>,
+        inner: &mut PipeState,
+        access: FileAccessMode,
+        status: StatusFlags,
+    ) -> Result<Self> {
+        inner
+            .endpoints
+            .retain(|endpoint| endpoint.strong_count() != 0);
+        inner
+            .endpoints
+            .try_reserve(1)
+            .map_err(|_| BrokerError::OutOfMemory)?;
+        if access != FileAccessMode::WriteOnly {
+            inner.readers += 1;
+            inner.reader_opens += 1;
         }
+        if access != FileAccessMode::ReadOnly {
+            inner.writers += 1;
+            inner.writer_opens += 1;
+        }
+        let met_peer = inner.readers != 0 && inner.writers != 0;
+        let endpoint = Arc::new(Endpoint {
+            access,
+            peer_opens: (!met_peer).then(|| inner.peer_opens(access)),
+            watchers: spin::Mutex::default(),
+            opening: AtomicBool::new(false),
+        });
+        inner.publish(access);
+        inner.endpoints.push(Arc::downgrade(&endpoint));
+        Ok(Self {
+            state: Arc::clone(state),
+            endpoint,
+            status: RwLock::new(status),
+        })
+    }
+
+    /// Whether a blocking open still waits for its first peer.
+    pub(crate) fn waiting_for_peer(&self) -> bool {
+        !self.nonblocking() && !self.endpoint.met_peer(&self.state.read())
+    }
+
+    /// Starts a blocking open's wait for a peer, returning `false` if it need not wait. Until
+    /// [`Self::end_open_wait`], the endpoint reports readable once a peer has opened.
+    pub(crate) fn begin_open_wait(&self) -> bool {
+        // Under the state lock, so a peer arriving later publishes the open's readiness.
+        let state = self.state.read();
+        let waiting = !self.nonblocking() && !self.endpoint.met_peer(&state);
+        self.endpoint.opening.store(waiting, Ordering::Relaxed);
+        waiting
+    }
+
+    /// Ends a blocking open's wait, so the endpoint reports its I/O readiness.
+    pub(crate) fn end_open_wait(&self) {
+        self.endpoint.opening.store(false, Ordering::Relaxed);
     }
 
     /// Returns whether this is the read end.
     pub(crate) fn is_read_end(&self) -> bool {
-        matches!(self.endpoint, PipeEndpoint::Read)
+        self.endpoint.access == FileAccessMode::ReadOnly
     }
 
     /// Returns the endpoint's access mode and status flags.
     pub(crate) fn get_status_flags(&self) -> FileStatusFlags {
-        self.status.get(match self.endpoint {
-            PipeEndpoint::Read => FileAccessMode::ReadOnly,
-            PipeEndpoint::Write => FileAccessMode::WriteOnly,
-        })
+        self.status.read().get(self.endpoint.access)
     }
 
     /// Changes the status flags in `mask` to their values in `flags`.
-    pub(crate) fn set_status_flags(&mut self, mask: FileOpenFlags, flags: FileOpenFlags) {
-        self.status.set(mask, flags);
+    pub(crate) fn set_status_flags(&self, mask: FileOpenFlags, flags: FileOpenFlags) {
+        self.status.write().set(mask, flags);
     }
 
     /// Publishes this endpoint's readiness changes through `registration`
     /// until every clone of `registration` drops.
     pub(crate) fn watch(&self, registration: &ReadinessRegistration) -> Result<()> {
-        let mut state = self.state.write();
-        match self.endpoint {
-            PipeEndpoint::Read => state.readers.watch(registration),
-            PipeEndpoint::Write => state.writers.watch(registration),
-        }
+        self.endpoint.watchers.lock().watch(registration)
     }
 
     pub(crate) fn read(&self, output: &mut (impl ReadBuffer + ?Sized)) -> Result<usize> {
-        if !matches!(self.endpoint, PipeEndpoint::Read) {
+        if self.endpoint.access == FileAccessMode::WriteOnly {
             return Err(BrokerError::InvalidRights);
         }
         if output.is_empty() {
@@ -159,8 +236,8 @@ impl PipeObject {
 
         let mut state = self.state.write();
         if state.data.is_empty() {
-            return if state.write_open {
-                Err(BrokerError::would_block(self.status.nonblocking()))
+            return if state.writers != 0 {
+                Err(BrokerError::would_block(self.nonblocking()))
             } else {
                 Ok(0)
             };
@@ -168,65 +245,109 @@ impl PipeObject {
 
         let read_len = output.len().min(state.data.len());
         take_from_queue(&mut state.data, read_len, output)?;
-        state.publish(PipeEndpoint::Write);
+        state.publish(FileAccessMode::ReadOnly);
         Ok(read_len)
     }
 
     pub(crate) fn nonblocking(&self) -> bool {
-        self.status.nonblocking()
+        self.status.read().nonblocking()
     }
 
     pub(crate) fn write(&self, data: &(impl WriteBuffer + ?Sized)) -> Result<usize> {
-        if !matches!(self.endpoint, PipeEndpoint::Write) {
+        if self.endpoint.access == FileAccessMode::ReadOnly {
             return Err(BrokerError::InvalidRights);
         }
         if data.is_empty() {
             return Ok(0);
         }
         let mut state = self.state.write();
-        if !state.read_open {
+        if state.readers == 0 {
             return Err(BrokerError::PeerClosed);
         }
 
         let available = state.capacity - state.data.len();
         if available == 0 || (data.len() <= state.atomic_write_size && available < data.len()) {
-            return Err(BrokerError::would_block(self.status.nonblocking()));
+            return Err(BrokerError::would_block(self.nonblocking()));
         }
 
         let write_len = available.min(data.len());
         append_to_queue(&mut state.data, write_len, data)?;
-        state.publish(PipeEndpoint::Read);
+        state.publish(FileAccessMode::WriteOnly);
         Ok(write_len)
     }
 
     pub(crate) fn readiness(&self) -> ReadinessFlags {
-        self.state.read().readiness(self.endpoint)
+        self.endpoint.readiness(&self.state.read())
+    }
+}
+
+impl ReadinessSource for PipeObject {
+    fn watch(&self, registration: &ReadinessRegistration) -> Result<()> {
+        self.watch(registration)
+    }
+
+    fn readiness(&self) -> ReadinessFlags {
+        self.readiness()
     }
 }
 
 impl Drop for PipeObject {
     fn drop(&mut self) {
         let mut state = self.state.write();
-        match self.endpoint {
-            PipeEndpoint::Read => state.read_open = false,
-            PipeEndpoint::Write => state.write_open = false,
+        if self.endpoint.access != FileAccessMode::WriteOnly {
+            state.readers -= 1;
         }
-        state.publish(self.endpoint.peer());
+        if self.endpoint.access != FileAccessMode::ReadOnly {
+            state.writers -= 1;
+        }
+        if state.readers == 0 && state.writers == 0 {
+            state.data.clear();
+        }
+        state.publish(self.endpoint.access);
     }
 }
 
-#[derive(Clone, Copy)]
-enum PipeEndpoint {
-    Read,
-    Write,
+struct Endpoint {
+    access: FileAccessMode,
+    /// The opposite direction's open count when this endpoint opened without a peer, or `None`
+    /// if it had one. A reader that has never met a writer reports no hangup.
+    peer_opens: Option<u64>,
+    watchers: spin::Mutex<ReadinessWatchers>,
+    /// Set while a blocking open waits for its first peer.
+    opening: AtomicBool,
 }
 
-impl PipeEndpoint {
-    const fn peer(self) -> Self {
-        match self {
-            Self::Read => Self::Write,
-            Self::Write => Self::Read,
+impl Endpoint {
+    /// Whether a peer has been open at the same time as this endpoint.
+    fn met_peer(&self, state: &PipeState) -> bool {
+        self.peer_opens
+            .is_none_or(|opens| state.peer_opens(self.access) != opens)
+    }
+
+    fn readiness(&self, state: &PipeState) -> ReadinessFlags {
+        let met_peer = self.met_peer(state);
+        // A pending descriptor waits for the open, not for data in the queue.
+        if self.opening.load(Ordering::Relaxed) && met_peer {
+            return ReadinessFlags::READ;
         }
+        let mut flags = ReadinessFlags::default();
+        if self.access != FileAccessMode::WriteOnly {
+            if !state.data.is_empty() {
+                flags = flags | ReadinessFlags::READ;
+            }
+            if state.writers == 0 && met_peer {
+                flags = flags | ReadinessFlags::CLOSED;
+            }
+        }
+        if self.access != FileAccessMode::ReadOnly {
+            if state.data.len() < state.capacity {
+                flags = flags | ReadinessFlags::WRITE;
+            }
+            if state.readers == 0 {
+                flags = flags | ReadinessFlags::ERROR;
+            }
+        }
+        flags
     }
 }
 
@@ -290,50 +411,55 @@ struct PipeState {
     data: VecDeque<u8>,
     capacity: usize,
     atomic_write_size: usize,
-    read_open: bool,
-    write_open: bool,
-    /// Registrations of the read endpoint's references in every process.
-    readers: ReadinessWatchers,
-    /// Registrations of the write endpoint's references in every process.
-    writers: ReadinessWatchers,
+    readers: usize,
+    writers: usize,
+    /// How many read and write endpoints have ever opened.
+    reader_opens: u64,
+    writer_opens: u64,
+    endpoints: Vec<Weak<Endpoint>>,
     _capacity_reservation: PipeCapacityReservation,
 }
 
 impl PipeState {
-    /// Wakes the watchers of `endpoint` after a change that may make it ready.
-    ///
-    /// Callers hold the state lock, so publications follow the changes in
-    /// order.
-    fn publish(&self, endpoint: PipeEndpoint) {
-        let watchers = match endpoint {
-            PipeEndpoint::Read => &self.readers,
-            PipeEndpoint::Write => &self.writers,
-        };
-        watchers.publish(self.readiness(endpoint));
+    fn new(
+        process: &BrokerProcess,
+        capacity: usize,
+        atomic_write_size: usize,
+    ) -> Result<Arc<RwLock<Self>>> {
+        let reservation = PipeCapacityReservation::new(process, capacity)?;
+        let mut data = VecDeque::new();
+        data.try_reserve_exact(capacity)
+            .map_err(|_| BrokerError::OutOfMemory)?;
+        Ok(Arc::new(RwLock::new(Self {
+            data,
+            capacity,
+            atomic_write_size,
+            readers: 0,
+            writers: 0,
+            reader_opens: 0,
+            writer_opens: 0,
+            endpoints: Vec::new(),
+            _capacity_reservation: reservation,
+        })))
     }
 
-    fn readiness(&self, endpoint: PipeEndpoint) -> ReadinessFlags {
-        match endpoint {
-            PipeEndpoint::Read => {
-                let mut readiness = ReadinessFlags::default();
-                if !self.data.is_empty() {
-                    readiness = readiness | ReadinessFlags::READ;
-                }
-                if !self.write_open {
-                    readiness = readiness | ReadinessFlags::CLOSED;
-                }
-                readiness
+    /// How many endpoints of the direction opposite `access` have ever opened.
+    fn peer_opens(&self, access: FileAccessMode) -> u64 {
+        match access {
+            FileAccessMode::ReadOnly => self.writer_opens,
+            FileAccessMode::WriteOnly => self.reader_opens,
+            // A duplex endpoint is its own peer.
+            _ => 0,
+        }
+    }
+
+    /// Wake only the opposite direction, including duplex endpoints.
+    fn publish(&self, changed: FileAccessMode) {
+        for endpoint in self.endpoints.iter().filter_map(Weak::upgrade) {
+            if endpoint.access == changed && changed != FileAccessMode::ReadWrite {
+                continue;
             }
-            PipeEndpoint::Write => {
-                let mut readiness = ReadinessFlags::default();
-                if self.data.len() < self.capacity {
-                    readiness = readiness | ReadinessFlags::WRITE;
-                }
-                if !self.read_open {
-                    readiness = readiness | ReadinessFlags::ERROR;
-                }
-                readiness
-            }
+            endpoint.watchers.lock().publish(endpoint.readiness(self));
         }
     }
 }

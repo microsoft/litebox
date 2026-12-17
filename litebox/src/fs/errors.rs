@@ -322,7 +322,7 @@ pub enum RenameError {
     PathError(#[from] PathError),
 }
 
-/// Possible errors from [`crate::LiteBox::mkdir_file`].
+/// Possible errors from [`crate::LiteBox::mkdir_file`] and [`crate::LiteBox::create_node_file`].
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum MkdirError {
@@ -332,6 +332,8 @@ pub enum MkdirError {
     AlreadyExists,
     #[error("the named file resides on a read-only filesystem")]
     ReadOnlyFileSystem,
+    #[error("the filesystem cannot create this type of node")]
+    NotSupported,
     #[error("I/O error")]
     Io,
     #[error(transparent)]

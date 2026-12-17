@@ -121,6 +121,8 @@ pub enum TruncateError {
     NotOpenForWriting,
     #[error("file descriptor points to a terminal device")]
     IsTerminalDevice,
+    #[error("only a regular file can be truncated")]
+    NotRegularFile,
     #[error("the file cannot shrink while it is mapped")]
     Busy,
     #[error("no space is left in the file storage")]
@@ -295,7 +297,8 @@ pub enum RenameError {
     PathError(#[from] PathError),
 }
 
-/// Possible errors from [`super::resolver::Resolver::mkdir`]
+/// Possible errors from [`super::resolver::Resolver::mkdir`] and
+/// [`super::resolver::Resolver::create_node`]
 #[derive(Error, Debug)]
 pub enum MkdirError {
     #[error("the parent directory does not allow write permission")]
@@ -306,8 +309,21 @@ pub enum MkdirError {
     ReadOnlyFileSystem,
     #[error("I/O error")]
     Io,
+    #[error("the requested node type cannot be created")]
+    NotSupported,
     #[error(transparent)]
     PathError(#[from] PathError),
+}
+
+/// Maps a failure to create a non-directory through an open-style backend call.
+pub(super) fn open_to_mkdir_error(error: OpenError) -> MkdirError {
+    match error {
+        OpenError::PathError(error) => MkdirError::PathError(error),
+        OpenError::AlreadyExists => MkdirError::AlreadyExists,
+        OpenError::ReadOnlyFileSystem => MkdirError::ReadOnlyFileSystem,
+        OpenError::NoWritePerms => MkdirError::NoWritePerms,
+        _ => MkdirError::Io,
+    }
 }
 
 /// Possible errors from [`super::resolver::Resolver::rmdir`]

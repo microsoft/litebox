@@ -59,6 +59,7 @@ const DUPLICATING_C_TESTS: &[&str] = &[
     "fork_interrupt_parent.c",
     "fork_parent.c",
     "fork_threads_parent.c",
+    "mkfifo.c",
     "parent_death_signal.c",
     "pidfd_parent.c",
     "prctl_flags.c",

@@ -877,6 +877,23 @@ fn test_nine_p_broken_open() {
     assert!(matches!(result, Err(OpenError::Io)));
 }
 
+#[test]
+fn a_host_fifo_is_not_opened_as_a_regular_file() {
+    let server = DiodServer::start();
+    assert!(
+        Command::new("mkfifo")
+            .arg(server.export_path().join("pipe"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    let fs = connect_9p(&server);
+    assert!(matches!(
+        fs.open(USER, None, "/pipe", OFlags::RDWR, Mode::empty()),
+        Err(OpenError::NotSupported)
+    ));
+}
+
 /// Reading from an fd obtained before the break should fail.
 #[test]
 fn test_nine_p_broken_read() {
@@ -890,9 +907,9 @@ fn test_nine_p_broken_read() {
     )
     .unwrap();
 
-    // 4 writes: version + attach + walk (reused by the open) + lopen.
+    // 5 writes: version + attach + walk + getattr (type check) + lopen.
     // Then read will fail.
-    let fs = connect_9p_broken(&server, 4);
+    let fs = connect_9p_broken(&server, 5);
     let mut fd = fs
         .open(
             USER,
@@ -918,9 +935,9 @@ fn test_nine_p_broken_read_after_progress() {
         .collect();
     std::fs::write(server.export_path().join("read_me.bin"), &data).unwrap();
 
-    // 5 writes: version + attach + walk (reused by the open) + lopen + the first Tread.
+    // 6 writes: version + attach + walk + getattr (type check) + lopen + the first Tread.
     // The second Tread fails.
-    let fs = connect_9p_broken(&server, 5);
+    let fs = connect_9p_broken(&server, 6);
     let mut fd = fs
         .open(USER, None, "/read_me.bin", OFlags::RDONLY, Mode::empty())
         .expect("open should succeed before break");
@@ -1057,9 +1074,9 @@ fn test_nine_p_broken_truncate() {
 
     std::fs::write(server.export_path().join("to_trunc.txt"), b"some data").unwrap();
 
-    // 4 writes: version + attach + walk (reused by the open) + lopen.
+    // 5 writes: version + attach + walk + getattr (type check) + lopen.
     // Then truncate will fail.
-    let fs = connect_9p_broken(&server, 4);
+    let fs = connect_9p_broken(&server, 5);
     let mut fd = fs
         .open(USER, None, "/to_trunc.txt", OFlags::RDWR, Mode::empty())
         .expect("open should succeed before break");
@@ -1075,9 +1092,9 @@ fn test_nine_p_broken_seek() {
 
     std::fs::write(server.export_path().join("to_seek.txt"), b"data").unwrap();
 
-    // 4 writes: version + attach + walk (reused by the open) + lopen.
+    // 5 writes: version + attach + walk + getattr (type check) + lopen.
     // Then the getattr for seek will fail.
-    let fs = connect_9p_broken(&server, 4);
+    let fs = connect_9p_broken(&server, 5);
     let mut fd = fs
         .open(USER, None, "/to_seek.txt", OFlags::RDONLY, Mode::empty())
         .expect("open should succeed before break");

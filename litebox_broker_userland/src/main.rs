@@ -855,7 +855,7 @@ mod cli_tests {
         use litebox_broker_platform_linux_userland::LinuxSyncPrimitivesProvider as Platform;
         #[cfg(windows)]
         use litebox_broker_platform_windows_userland::WindowsSyncPrimitivesProvider as Platform;
-        use litebox_broker_protocol::fs::FileError;
+        use litebox_broker_protocol::fs::{FileError, FileType};
 
         let writable = tempfile::tempdir().unwrap();
         let read_only = tempfile::tempdir().unwrap();
@@ -881,11 +881,23 @@ mod cli_tests {
         .unwrap();
 
         assert!(matches!(
-            fs.mkdir(None, "/rw/new", UserInfo::ROOT.into(), Mode::RWXU),
+            fs.create_node(
+                None,
+                "/rw/new",
+                UserInfo::ROOT.into(),
+                Mode::RWXU,
+                FileType::Directory
+            ),
             Ok(Ok(()))
         ));
         assert!(matches!(
-            fs.mkdir(None, "/ro/new", UserInfo::ROOT.into(), Mode::RWXU),
+            fs.create_node(
+                None,
+                "/ro/new",
+                UserInfo::ROOT.into(),
+                Mode::RWXU,
+                FileType::Directory
+            ),
             Ok(Err(FileError::ReadOnlyFs))
         ));
         assert!(writable.path().join("new").is_dir());

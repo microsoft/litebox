@@ -42,6 +42,9 @@ pub(super) fn handle<Memory: SharedMemory>(
             FdOperation::Create { object, cloexec } => {
                 create(process, target, object, cloexec, buffers, readiness)?
             }
+            FdOperation::ResumeOpen { object, cancel } => {
+                process.resume_open(target, object, cancel, readiness)?
+            }
             FdOperation::Socket { socket, operation } => {
                 let limit = match operation {
                     FdSocketOperation::Receive { receive, .. } if receive.options.peek => {
@@ -267,11 +270,8 @@ fn create<Memory: SharedMemory>(
     buffers: &SharedBufferPool<Memory>,
     readiness: &Arc<dyn ReadinessSink>,
 ) -> RequestResult<FdResponse> {
-    let (operation, kind) = match object {
-        FdCreate::Open(request) => (
-            BrokerOperation::File(FileRequest::Open(request)),
-            FdKind::File,
-        ),
+    let operation = match object {
+        FdCreate::Open(request) => BrokerOperation::File(FileRequest::Open(request)),
         FdCreate::Pipe {
             capacity,
             atomic_write_size,
@@ -399,7 +399,7 @@ fn create<Memory: SharedMemory>(
     let write_file = matches!(&operation, BrokerOperation::File(FileRequest::Open(request))
         if !request.flags.contains(FileOpenFlags::PATH) && matches!(request.access, FileAccessMode::WriteOnly | FileAccessMode::ReadWrite));
     let result = handle_request(process, operation, buffers, readiness)?;
-    let (handle, peer) = match result {
+    let handle = match result {
         BrokerResult::File(FileResponse::Open(response)) => {
             if write_file {
                 let result = litebox_broker_core::fs::handle_status(process, response.handle);
@@ -419,18 +419,12 @@ fn create<Memory: SharedMemory>(
                     return Ok(FdResponse::FileFailed(error));
                 }
             }
-            (response.handle, None)
+            response.handle
         }
         BrokerResult::File(FileResponse::Failed(error)) => {
             return Ok(FdResponse::FileFailed(error));
         }
         _ => unreachable!(),
     };
-    let ([first], _) = pending.install(process, target, [(handle, kind)], readiness)?;
-    Ok(FdResponse::Installed {
-        first,
-        second: None,
-        installed: 0,
-        peer,
-    })
+    Ok(process.install_open_file(target, handle, pending, readiness)?)
 }

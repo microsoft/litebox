@@ -12,7 +12,7 @@ use litebox_broker_protocol::fd::{
 };
 use litebox_broker_protocol::fs::{
     DirectoryRecordBudget, DirectoryTransferError, FileAccessMode, FileError, FileLockOperation,
-    FileMode, FileOpenFlags, FileSeekWhence, FileStatus, FileStatusFlags, FileUser,
+    FileMode, FileOpenFlags, FileSeekWhence, FileStatus, FileStatusFlags, FileType, FileUser,
     MAX_FILE_TRANSFER_SIZE, PathAnchor, ReadDirectoryResponse, SetFileTimes,
     encode_directory_entries_chunk,
 };
@@ -105,6 +105,11 @@ impl File {
             .terminal
             .clone()
             .map(|terminal| (terminal, readable(status.access))))
+    }
+
+    /// The pipe endpoint of an open FIFO.
+    pub(crate) fn pipe(&self) -> Option<&Arc<crate::pipe::PipeObject>> {
+        self.state.pipe()
     }
 
     pub(crate) fn get_status_flags(&self) -> FileStatusFlags {
@@ -262,6 +267,12 @@ enum DirectoryReadMode {
 }
 
 trait OpenFile: Send + Sync {
+    fn fifo(&self) -> Option<Arc<crate::pipe::Fifo>> {
+        None
+    }
+    fn pipe(&self) -> Option<&Arc<crate::pipe::PipeObject>> {
+        None
+    }
     fn is_directory(&self) -> bool;
     fn reopen(
         &self,
@@ -431,10 +442,124 @@ struct ResolverFile<Platform: RawSyncPrimitivesProvider, Backend: super::backend
     resolver: Arc<Resolver<Platform, Backend>>,
 }
 
+/// An open FIFO: pipe I/O through its endpoint, and inode metadata through `node`.
+struct FifoFile {
+    node: Arc<dyn OpenFile>,
+    pipe: Arc<crate::pipe::PipeObject>,
+}
+
+impl OpenFile for FifoFile {
+    fn pipe(&self) -> Option<&Arc<crate::pipe::PipeObject>> {
+        Some(&self.pipe)
+    }
+
+    fn is_directory(&self) -> bool {
+        false
+    }
+
+    fn reopen(
+        &self,
+        context: Context<'_>,
+        flags: OFlags,
+        controlling_terminal: &dyn Fn() -> Option<Arc<dyn TerminalEndpoint>>,
+    ) -> ServiceResult<File> {
+        self.node.reopen(context, flags, controlling_terminal)
+    }
+
+    fn read(&self, output: &mut dyn ReadBuffer, offset: Option<u64>) -> ServiceResult<usize> {
+        if offset.is_some() {
+            return Ok(Err(FileError::NonSeekable));
+        }
+        self.pipe.read(output).map(Ok)
+    }
+
+    // RLIMIT_FSIZE limits only regular files.
+    fn write(
+        &self,
+        input: &dyn WriteBuffer,
+        offset: Option<u64>,
+        _size_limit: Option<u64>,
+    ) -> ServiceResult<usize> {
+        if offset.is_some() {
+            return Ok(Err(FileError::NonSeekable));
+        }
+        self.pipe.write(input).map(Ok)
+    }
+
+    fn seek(&self, _offset: i64, _whence: FileSeekWhence) -> ServiceResult<u64> {
+        Ok(Err(FileError::NonSeekable))
+    }
+
+    fn truncate(&self, _length: u64, _size_limit: Option<u64>) -> ServiceResult<()> {
+        Ok(Err(FileError::InvalidArgument))
+    }
+
+    fn sync(&self, _data_only: bool) -> ServiceResult<()> {
+        Ok(Err(FileError::NotSyncable))
+    }
+
+    fn map_shared(&self) -> ServiceResult<SharedMapping> {
+        Ok(Err(FileError::NoSuchDevice))
+    }
+
+    fn lock(self: Arc<Self>, _operation: FileLockOperation) -> ServiceResult<()> {
+        // XXX: Like anonymous pipes, FIFOs accept but do not track advisory locks.
+        Ok(Ok(()))
+    }
+
+    fn read_directory(
+        &self,
+        _caller: Caller<'_>,
+        _output: &mut dyn ReadBuffer,
+        _mode: DirectoryReadMode,
+    ) -> ServiceResult<ReadDirectoryResponse> {
+        Ok(Err(FileError::NotDirectory))
+    }
+
+    fn handle_status(&self, caller: Caller<'_>) -> ServiceResult<FileStatus> {
+        self.node.handle_status(caller)
+    }
+
+    fn handle_path(&self, caller: Caller<'_>) -> ServiceResult<String> {
+        self.node.handle_path(caller)
+    }
+
+    fn get_status_flags(&self) -> FileStatusFlags {
+        self.pipe.get_status_flags()
+    }
+
+    fn set_status_flags(&self, mask: FileOpenFlags, flags: FileOpenFlags) -> Result<()> {
+        self.pipe.set_status_flags(mask, flags);
+        Ok(())
+    }
+
+    fn set_times(&self, context: Context<'_>, times: &SetFileTimes) -> ServiceResult<()> {
+        self.node.set_times(context, times)
+    }
+
+    fn chmod_handle(&self, context: Context<'_>, mode: FileMode) -> ServiceResult<()> {
+        self.node.chmod_handle(context, mode)
+    }
+
+    fn chown_handle(
+        &self,
+        context: Context<'_>,
+        user: Option<u32>,
+        group: Option<u32>,
+    ) -> ServiceResult<()> {
+        self.node.chown_handle(context, user, group)
+    }
+
+    // Services identify the node, e.g. as a (non-directory) path anchor.
+    fn as_any(&self) -> &dyn Any {
+        self.node.as_any()
+    }
+}
+
 mod private {
     use super::{
         Any, Arc, AtomicUsize, BrokerError, Context, DirAnchor, File, FileAccessMode, FileMode,
-        FileOpenFlags, FileStatus, HeldFile, ServiceResult, String, TerminalEndpoint,
+        FileOpenFlags, FileStatus, FileType, HeldFile, ServiceResult, String, TerminalEndpoint,
     };
 
     // `Any` lets an open file find whether the service of the process using it is a view of its own.
@@ -528,12 +653,13 @@ mod private {
             Err(BrokerError::UnsupportedOperation)
         }
 
-        fn mkdir(
+        fn create_node(
             &self,
             _directory: Option<&File>,
             _path: &str,
             _context: Context<'_>,
             _mode: FileMode,
+            _file_type: FileType,
         ) -> ServiceResult<()> {
             Err(BrokerError::UnsupportedOperation)
         }
@@ -805,19 +931,21 @@ where
         .map_err(file_rename_error))
     }
 
-    fn mkdir(
+    fn create_node(
         &self,
         directory: Option<&File>,
         path: &str,
         context: Context<'_>,
         mode: FileMode,
+        file_type: FileType,
     ) -> ServiceResult<()> {
-        Ok(Resolver::mkdir(
+        Ok(Resolver::create_node(
             self,
             context.with_service(self),
             self.directory_anchor(directory)?,
             path,
             mode & FileMode::SUPPORTED,
+            file_type,
         )
         .map_err(file_mkdir_error))
     }
@@ -946,6 +1074,10 @@ where
     Backend: super::backend::Backend,
     Platform: RawSyncPrimitivesProvider,
 {
+    fn fifo(&self) -> Option<Arc<crate::pipe::Fifo>> {
+        self.resolver.fifo(&self.entry.read())
+    }
+
     fn is_directory(&self) -> bool {
         self.entry.read().is_directory()
     }
@@ -1318,7 +1450,7 @@ pub fn open(
     let rights = process.require_object_rights(open_required_rights(access, flags)?)?;
     with_path_anchor(process, directory, path, |directory| {
         let mut reference = process.reserve_object_reference(rights)?;
-        let HeldFile { file, rights } = match process.file_service()?.open(
+        let HeldFile { mut file, rights } = match process.file_service()?.open(
             directory,
             path,
             Context::new(user, Caller::new(process)),
@@ -1330,6 +1462,17 @@ pub fn open(
             Ok(file) => file,
             Err(error) => return Ok(Err(error)),
         };
+        if let Some(fifo) = file.state.fifo() {
+            let pipe = match fifo.open(process, file.get_status_flags())? {
+                Ok(pipe) => pipe,
+                Err(error) => return Ok(Err(error)),
+            };
+            file.readiness = Some(pipe.clone());
+            file.state = Arc::new(FifoFile {
+                node: file.state,
+                pipe,
+            });
+        }
         let readiness = file.watch(reference.handle(), readiness_sink)?;
         let terminal = file.terminal.clone().filter(|_| {
             !flags.contains(FileOpenFlags::NO_CONTROLLING_TERMINAL) && readable(access)
@@ -2112,20 +2255,25 @@ pub fn rename(
     })
 }
 
-/// Creates a directory, resolving a relative `path` from `directory`.
-/// `directory` must be given exactly when `path` is relative.
-pub fn mkdir(
+/// Creates a directory, or a non-directory node without opening it, resolving a relative `path`
+/// from `directory`. `directory` must be given exactly when `path` is relative.
+pub fn create_node(
     process: &BrokerProcess,
     directory: impl Into<PathAnchor>,
     path: &str,
     user: FileUser,
     mode: FileMode,
+    file_type: FileType,
 ) -> Result<FileResult<()>> {
     process.require_object_rights(ObjectRights::WRITE)?;
     with_path_anchor(process, directory, path, |dir| {
-        process
-            .file_service()?
-            .mkdir(dir, path, Context::new(user, Caller::new(process)), mode)
+        process.file_service()?.create_node(
+            dir,
+            path,
+            Context::new(user, Caller::new(process)),
+            mode,
+            file_type,
+        )
     })
 }
 
@@ -2443,6 +2591,7 @@ fn file_truncate_error(error: TruncateError) -> FileError {
         TruncateError::NotForWriting => FileError::NotForWriting,
         TruncateError::NotOpenForWriting => FileError::PathOnly,
         TruncateError::IsTerminalDevice => FileError::IsTerminalDevice,
+        TruncateError::NotRegularFile => FileError::InvalidArgument,
         TruncateError::Busy => FileError::Busy,
         TruncateError::NoSpace => FileError::NoSpace,
         TruncateError::SizeLimitExceeded => FileError::SizeLimitExceeded,
@@ -2552,6 +2701,7 @@ fn file_mkdir_error(error: MkdirError) -> FileError {
         MkdirError::ReadOnlyFileSystem => FileError::ReadOnlyFs,
         MkdirError::PathError(error) => file_path_error(error),
         MkdirError::Io => FileError::Io,
+        MkdirError::NotSupported => FileError::NotSupported,
     }
 }
 
@@ -2593,6 +2743,16 @@ pub(super) fn file_walk_error(error: WalkError) -> FileError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mkdir(
+        process: &BrokerProcess,
+        directory: impl Into<PathAnchor>,
+        path: &str,
+        user: FileUser,
+        mode: FileMode,
+    ) -> Result<FileResult<()>> {
+        create_node(process, directory, path, user, mode, FileType::Directory)
+    }
     use crate::CallerCredential;
     use crate::fs::{in_mem::InMem, inode_allocator::InodeAllocators};
     use crate::test_platform::TestPlatform;

@@ -35,7 +35,7 @@ use super::errors::{
     ReadDirError, ReadError, RenameError, ResolutionError, RmdirError, SymlinkError, SyncError,
     TruncateError, UnlinkError, WalkError, WriteError,
 };
-use super::errors::{open_to_walk_error, walk_error_or};
+use super::errors::{open_to_mkdir_error, open_to_walk_error, walk_error_or};
 use super::inode_allocator::InodeAllocator;
 use super::shared_storage::SharedFile;
 use super::{DirEntry, FileStatus, FileType, Mode, NodeInfo, OFlags, UserInfo};
@@ -877,6 +877,7 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
                 MkdirError::ReadOnlyFileSystem => OpenError::ReadOnlyFileSystem,
                 MkdirError::NoWritePerms => OpenError::NoWritePerms,
                 MkdirError::Io => OpenError::Io,
+                MkdirError::NotSupported => OpenError::NotSupported,
             })?;
         self.finish_copy_up(layer, parent, name, &status, None)?;
         Ok(child)
@@ -937,6 +938,44 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
         };
         let (layer, backend, handle) = self.owning_dir(&layers).ok_or(WalkError::Io)?;
         Ok(f(layer, backend, handle))
+    }
+
+    /// Publish a non-directory in the upper layer, rolling back on whiteout removal failure.
+    fn create_non_dir<T, E: From<PathError>>(
+        &self,
+        dir: ScopedDir<'_>,
+        name: &str,
+        map_error: fn(OpenError) -> E,
+        create: impl FnOnce(ScopedDir<'_>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        if !valid(name) {
+            return Err(PathError::InvalidPathname.into());
+        }
+        let OverlayWalkingDir {
+            path,
+            resolved,
+            locked,
+        } = dir.into_typed::<Self>();
+        let path = linked_path_or_enoent(path)?;
+        if self.entry(&resolved, name).map_err(map_error)?.is_some() {
+            return Err(map_error(OpenError::AlreadyExists));
+        }
+        let upper = self.ensure_upper_dir(&locked, &path).map_err(map_error)?;
+        let result = create(
+            self.upper
+                .walking_dir_at(&upper)
+                .map_err(OpenError::from)
+                .map_err(map_error)?,
+        )?;
+        if let Err(error) = self.remove_marker(&locked, &upper, &whiteout(name)) {
+            let _rollback_result = self
+                .upper
+                .walking_dir_at(&upper)
+                .map_err(walk_error_or(UnlinkError::Io))
+                .and_then(|dir| self.upper.unlink_at(dir, name));
+            return Err(map_error(unlink_to_open_error(error)));
+        }
+        Ok(result)
     }
 
     fn with_file<R>(
@@ -1453,7 +1492,9 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
             let ResolvedTarget::File(file) = target else {
                 unreachable!()
             };
-            let writing = !flags.contains(OFlags::PATH)
+            // A FIFO write changes only the live pipe, not the lower layer.
+            let writing = status.file_type != FileType::Fifo
+                && !flags.contains(OFlags::PATH)
                 && flags.intersects(OFlags::WRONLY | OFlags::RDWR | OFlags::APPEND | OFlags::TRUNC);
             let lower_flags = if writing {
                 OFlags::RDONLY
@@ -1498,7 +1539,9 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         let file = file.into_typed::<Self>();
         let layer = self.with_file(&file, |layer, backend, handle| {
             if let Some(layer) = layer {
-                if flags.intersects(OFlags::WRONLY | OFlags::RDWR | OFlags::TRUNC) {
+                if flags.intersects(OFlags::WRONLY | OFlags::RDWR | OFlags::TRUNC)
+                    && backend.fifo(handle).is_none()
+                {
                     // XXX: Copying up a held lower file for writing needs its current overlay
                     // entry (if it still has one), not its open-time name.
                     return Err(OpenError::NotSupported);
@@ -1681,6 +1724,12 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         })
     }
 
+    fn fifo(&self, h: &FileHandle) -> Option<Arc<crate::pipe::Fifo>> {
+        self.with_file(h.get_typed::<Self>(), |_, backend, handle| {
+            backend.fifo(handle)
+        })
+    }
+
     fn status(&self, _caller: Caller<'_>, h: HandleRef<'_>) -> Result<FileStatus, FileStatusError> {
         match h {
             HandleRef::File(handle) => {
@@ -1735,32 +1784,9 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         name: &str,
         metadata: CreationMetadata,
     ) -> Result<FileHandle, OpenError> {
-        if !valid(name) {
-            return Err(PathError::InvalidPathname.into());
-        }
-        let OverlayWalkingDir {
-            path,
-            resolved,
-            locked,
-        } = dir.into_typed::<Self>();
-        let path = linked_path_or_enoent(path)?;
-        if self.entry(&resolved, name)?.is_some() {
-            return Err(OpenError::AlreadyExists);
-        }
-        let upper = self.ensure_upper_dir(&locked, &path)?;
-        let file = self.upper.create_file_at(
-            self.upper.walking_dir_at(&upper).map_err(OpenError::from)?,
-            name,
-            metadata,
-        )?;
-        if let Err(error) = self.remove_marker(&locked, &upper, &whiteout(name)) {
-            let _rollback_result = self
-                .upper
-                .walking_dir_at(&upper)
-                .map_err(walk_error_or(UnlinkError::Io))
-                .and_then(|dir| self.upper.unlink_at(dir, name));
-            return Err(unlink_to_open_error(error));
-        }
+        let file = self.create_non_dir(dir, name, core::convert::identity, |dir| {
+            self.upper.create_file_at(dir, name, metadata)
+        })?;
         Ok(FileHandle::from_typed::<Self>(OverlayFile {
             layer: OverlayFileLayer::Upper(file),
         }))
@@ -1782,44 +1808,20 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
                 _ => SymlinkError::Io,
             }
         }
-        if !valid(name) {
-            return Err(PathError::InvalidPathname.into());
-        }
-        let OverlayWalkingDir {
-            path,
-            resolved,
-            locked,
-        } = dir.into_typed::<Self>();
-        let path = linked_path_or_enoent(path)?;
-        if self
-            .entry(&resolved, name)
-            .map_err(open_to_symlink_error)?
-            .is_some()
-        {
-            return Err(SymlinkError::AlreadyExists);
-        }
-        let upper = self
-            .ensure_upper_dir(&locked, &path)
-            .map_err(open_to_symlink_error)?;
-        self.upper.symlink_at(
-            self.upper
-                .walking_dir_at(&upper)
-                .map_err(walk_error_or(SymlinkError::Io))?,
-            name,
-            target,
-            metadata,
-        )?;
-        // Like a regular file, a replacement link clears its whiteout but
-        // needs no opaque marker: only directories can merge with lower entries.
-        if let Err(error) = self.remove_marker(&locked, &upper, &whiteout(name)) {
-            let _rollback_result = self
-                .upper
-                .walking_dir_at(&upper)
-                .map_err(walk_error_or(UnlinkError::Io))
-                .and_then(|dir| self.upper.unlink_at(dir, name));
-            return Err(open_to_symlink_error(unlink_to_open_error(error)));
-        }
-        Ok(())
+        self.create_non_dir(dir, name, open_to_symlink_error, |dir| {
+            self.upper.symlink_at(dir, name, target, metadata)
+        })
+    }
+
+    fn mkfifo_at(
+        &self,
+        dir: ScopedDir<'_>,
+        name: &str,
+        metadata: CreationMetadata,
+    ) -> Result<(), MkdirError> {
+        self.create_non_dir(dir, name, open_to_mkdir_error, |dir| {
+            self.upper.mkfifo_at(dir, name, metadata)
+        })
     }
 
     fn mkdir_at(
@@ -1828,15 +1830,6 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         name: &str,
         metadata: CreationMetadata,
     ) -> Result<DirHandle, MkdirError> {
-        fn open_to_mkdir_error(error: OpenError) -> MkdirError {
-            match error {
-                OpenError::PathError(error) => MkdirError::PathError(error),
-                OpenError::AlreadyExists => MkdirError::AlreadyExists,
-                OpenError::ReadOnlyFileSystem => MkdirError::ReadOnlyFileSystem,
-                OpenError::NoWritePerms => MkdirError::NoWritePerms,
-                _ => MkdirError::Io,
-            }
-        }
         if !valid(name) {
             return Err(PathError::InvalidPathname.into());
         }

@@ -385,6 +385,8 @@ impl From<litebox::fs::errors::MkdirError> for Errno {
             litebox::fs::errors::MkdirError::PathError(path_error) => path_error.into(),
             litebox::fs::errors::MkdirError::AlreadyExists => Errno::EEXIST,
             litebox::fs::errors::MkdirError::ReadOnlyFileSystem => Errno::EROFS,
+            // As for `mknod` of a node type the filesystem does not support.
+            litebox::fs::errors::MkdirError::NotSupported => Errno::EPERM,
             litebox::fs::errors::MkdirError::NoWritePerms => Errno::EACCES,
             litebox::fs::errors::MkdirError::Io => Errno::EIO,
             _ => unimplemented!(),

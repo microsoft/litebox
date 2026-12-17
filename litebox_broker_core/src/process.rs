@@ -311,6 +311,9 @@ pub struct BrokerProcess {
     // shim clients borrow them and never issue Drop RPCs.
     pending_fd_access: Option<(ProcessKey, Arc<AtomicBool>)>,
     pending_fd_calls: AtomicUsize,
+    /// Descriptor numbers reserved by blocking opens waiting for a peer, by the reference
+    /// handle of the opened object.
+    pub(crate) pending_opens: Mutex<HashMap<ObjectHandle, crate::fd::PendingFds<1>>>,
     /// Authoritative broker threads owned by this process, by their IDs in its
     /// namespace; each is counted in the core's active thread count.
     ///
@@ -778,6 +781,7 @@ impl BrokerProcess {
             pending_fd_access: creator
                 .map(|creator| (creator.key, Arc::new(AtomicBool::new(true)))),
             pending_fd_calls: AtomicUsize::new(0),
+            pending_opens: Mutex::new(HashMap::new()),
             threads: Mutex::new(HashMap::new()),
             ended_thread_ids: Mutex::new(Vec::new()),
             reserved_pipe_capacity: Arc::new(AtomicUsize::new(0)),
@@ -3527,6 +3531,8 @@ impl BrokerProcess {
         self.segments.lock().close(self);
         self.revoke_pending_fd_access();
         self.retire_fds();
+        let pending_opens = core::mem::take(&mut *self.pending_opens.lock());
+        drop(pending_opens);
         let mut invariant_fault = self.references.lock().pending_handles != 0;
         loop {
             let Some(handle) = self.references.lock().handles.pop() else {
@@ -4113,12 +4119,26 @@ mod tests {
             .unwrap();
         let child = parent.take_child_process(child_id).unwrap();
         child.complete_start().unwrap();
-        fs::mkdir(&parent, None, "/container", ROOT, FileMode::RWXU)
-            .unwrap()
-            .unwrap();
-        fs::mkdir(&parent, None, "/container/data", ROOT, FileMode::RWXU)
-            .unwrap()
-            .unwrap();
+        fs::create_node(
+            &parent,
+            None,
+            "/container",
+            ROOT,
+            FileMode::RWXU,
+            FileType::Directory,
+        )
+        .unwrap()
+        .unwrap();
+        fs::create_node(
+            &parent,
+            None,
+            "/container/data",
+            ROOT,
+            FileMode::RWXU,
+            FileType::Directory,
+        )
+        .unwrap()
+        .unwrap();
         fs::mount_in_mem(&child, "/container/data", ROOT)
             .unwrap()
             .unwrap();
@@ -4166,9 +4186,16 @@ mod tests {
         let child = parent.take_child_process(child_id).unwrap();
         child.complete_start().unwrap();
         for dir in ["/shared", "/private"] {
-            fs::mkdir(&parent, None, dir, ROOT, FileMode::RWXU)
-                .unwrap()
-                .unwrap();
+            fs::create_node(
+                &parent,
+                None,
+                dir,
+                ROOT,
+                FileMode::RWXU,
+                FileType::Directory,
+            )
+            .unwrap()
+            .unwrap();
         }
         fs::mount_in_mem(&parent, "/shared", ROOT).unwrap().unwrap();
         child
@@ -4185,12 +4212,26 @@ mod tests {
             child.pid_namespace()
         ));
         fs::mount_in_mem(&child, "/private", ROOT).unwrap().unwrap();
-        fs::mkdir(&child, None, "/private/child", ROOT, FileMode::RWXU)
-            .unwrap()
-            .unwrap();
-        fs::mkdir(&parent, None, "/shared/parent", ROOT, FileMode::RWXU)
-            .unwrap()
-            .unwrap();
+        fs::create_node(
+            &child,
+            None,
+            "/private/child",
+            ROOT,
+            FileMode::RWXU,
+            FileType::Directory,
+        )
+        .unwrap()
+        .unwrap();
+        fs::create_node(
+            &parent,
+            None,
+            "/shared/parent",
+            ROOT,
+            FileMode::RWXU,
+            FileType::Directory,
+        )
+        .unwrap()
+        .unwrap();
         // The copy keeps the earlier mount shared, and the later one only in the child's view.
         assert!(
             fs::path_status(&child, None, "/shared/parent", ROOT, true)

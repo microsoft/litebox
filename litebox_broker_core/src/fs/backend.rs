@@ -337,6 +337,21 @@ pub trait Backend: Send + Sync + Any {
         None
     }
 
+    /// Broker-local pipe state shared by all opens of this FIFO inode.
+    fn fifo(&self, _h: &FileHandle) -> Option<Arc<crate::pipe::Fifo>> {
+        None
+    }
+
+    /// Create a FIFO inode without opening it.
+    fn mkfifo_at(
+        &self,
+        _parent: ResolvedDir<'_>,
+        _name: &str,
+        _metadata: CreationMetadata,
+    ) -> Result<(), MkdirError> {
+        Err(MkdirError::NotSupported)
+    }
+
     /// Create a new file within `parent`.
     fn create_file_at(
         &self,

@@ -22,7 +22,7 @@ use super::errors::{
     ChmodError, ChownError, FileStatusError, MapSharedError, MkdirError, OpenError, PathError,
     ReadDirError, ReadError, RenameError, ResolutionError, RmdirError, SeekError, SetTimesError,
     SymlinkError, SyncError, TruncateError, UnlinkError, WalkError, WriteError,
-    open_object_walk_error, walk_error_or,
+    open_object_walk_error, open_to_mkdir_error, walk_error_or,
 };
 use super::service::HeldObject;
 use super::{FileService, SeekWhence, UserInfo};
@@ -1095,10 +1095,10 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                     }
                     .into());
                 }
-                // O_TRUNC needs write permission even with O_RDONLY.
                 if flags.contains(OFlags::DIRECTORY) {
                     return Err(PathError::ComponentNotADirectory.into());
                 }
+                let flags = without_fifo_truncation(flags, file.file_type() == FileType::Fifo);
                 let wants_write = write_allowed || flags.contains(OFlags::TRUNC);
                 if !path_only && let PermissionCheck::ByResolver(permissions) = &file.permissions {
                     if wants_write && permissions.on_read_only_fs {
@@ -1163,7 +1163,10 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         entry: &ResolverEntry<Backend>,
         flags: OFlags,
     ) -> Result<ResolverEntry<Backend>, OpenError> {
-        let flags = path_open_flags(flags);
+        let flags = without_fifo_truncation(
+            path_open_flags(flags),
+            matches!(&entry.handle, Handle::File(file) if self.backend.fifo(file).is_some()),
+        );
         let (read, write) = open_access(flags);
         let write = write || flags.contains(OFlags::TRUNC);
         if entry.is_directory() {
@@ -2108,7 +2111,40 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         // A failed mkdir may roll back a temporarily visible directory. Neither this resolver nor
         // a copy of it may mount on that directory between creation and rollback.
         let _mount_lock = self.composer().map(|c| c.mount_lock.lock());
-        let context = context.into();
+        self.create_entry(context.into(), anchor, path, mode, FileType::Directory)
+    }
+
+    /// Create a directory, or a regular file or FIFO without opening it. Other types fail with
+    /// [`MkdirError::NotSupported`].
+    pub fn create_node<'a>(
+        &self,
+        context: impl Into<Context<'a>>,
+        anchor: Option<DirAnchor>,
+        path: &str,
+        mode: Mode,
+        file_type: FileType,
+    ) -> Result<(), MkdirError> {
+        if path.as_bytes().contains(&0) {
+            return Err(PathError::InvalidPathname.into());
+        }
+        match file_type {
+            // Directories need `mkdir`'s mount lock.
+            FileType::Directory => self.mkdir(context, anchor, path, mode),
+            FileType::RegularFile | FileType::Fifo => {
+                self.create_entry(context.into(), anchor, path, mode, file_type)
+            }
+            _ => Err(MkdirError::NotSupported),
+        }
+    }
+
+    fn create_entry(
+        &self,
+        context: Context<'_>,
+        anchor: Option<DirAnchor>,
+        path: &str,
+        mode: Mode,
+        file_type: FileType,
+    ) -> Result<(), MkdirError> {
         let Some((parent, name)) = self
             .parent_dir_and_name(&context, anchor.clone(), path)
             .map_err(walk_error_or(MkdirError::Io))?
@@ -2117,6 +2153,19 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         };
         if matches!(name.as_str(), "." | "..") {
             return Err(MkdirError::AlreadyExists);
+        }
+        // Only directories may be named with a trailing slash.
+        if file_type != FileType::Directory && path.ends_with('/') {
+            return Err(
+                if self
+                    .name_exists(&context, parent, &name)
+                    .map_err(walk_error_or(MkdirError::Io))?
+                {
+                    MkdirError::AlreadyExists
+                } else {
+                    PathError::NoSuchFileOrDirectory.into()
+                },
+            );
         }
         if let Err(error) = Self::check_dir_entries_change(
             &context,
@@ -2132,19 +2181,22 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                 },
             );
         }
-        let result = self
-            .backend
-            .mkdir_at(
-                parent,
-                &name,
-                CreationMetadata {
-                    mode,
-                    owner: context.acting_user(),
-                },
-            )
-            .map(|_| ());
-        // Backends refuse writes without checking the name.
-        if let Err(MkdirError::ReadOnlyFileSystem) = result
+        let metadata = CreationMetadata {
+            mode,
+            owner: context.acting_user(),
+        };
+        let result = match file_type {
+            FileType::Directory => self.backend.mkdir_at(parent, &name, metadata).map(|_| ()),
+            FileType::RegularFile => self
+                .backend
+                .create_file_at(parent, &name, metadata)
+                .map(drop)
+                .map_err(open_to_mkdir_error),
+            FileType::Fifo => self.backend.mkfifo_at(parent, &name, metadata),
+            _ => Err(MkdirError::NotSupported),
+        };
+        // Backends refuse writes and unsupported node types without checking the name.
+        if let Err(MkdirError::ReadOnlyFileSystem | MkdirError::NotSupported) = result
             && let Ok(Some((parent, name))) = self.parent_dir_and_name(&context, anchor, path)
             && let Ok(true) = self.name_exists(&context, parent, &name)
         {
@@ -2375,6 +2427,15 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         }
     }
 
+    /// The shared FIFO inode state for I/O. Path-only opens do not join the pipe.
+    #[must_use]
+    pub fn fifo(&self, entry: &ResolverEntry<Backend>) -> Option<Arc<crate::pipe::Fifo>> {
+        match &entry.handle {
+            Handle::File(file) if !entry.path_only => self.backend.fifo(file),
+            Handle::File(_) | Handle::Dir(_) => None,
+        }
+    }
+
     /// Get static backing data for a file, if available and supported.
     ///
     /// This method returns the (entire) underlying static byte slice if the file's contents are
@@ -2416,6 +2477,11 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             writable: entry.write_allowed,
         })
     }
+}
+
+/// FIFOs ignore `O_TRUNC`, so it needs no write permission and never reaches the backend.
+fn without_fifo_truncation(flags: OFlags, fifo: bool) -> OFlags {
+    if fifo { flags - OFlags::TRUNC } else { flags }
 }
 
 fn path_open_flags(flags: OFlags) -> OFlags {
