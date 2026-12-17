@@ -8,14 +8,14 @@
 //! read-only root file system, and the program to run, a file of that root
 //! file system rewritten ahead of time by `litebox_syscall_rewriter`. The
 //! crate holds no program: linking it with one makes an image, and the link
-//! must define [`LITEBOX_MAGNETAR_PACKAGE`] (see `README.md`). Magnetar fixes
+//! must define [`LITEBOX_MAGNETAR_PACKAGE_V1`] (see `README.md`). Magnetar fixes
 //! all code before a run, so that link places the program's code in the
 //! image's text, and LiteBox executes it in place (see
 //! `litebox_platform_magnetar`).
 //!
-//! The program runs with only its path as its argument, `PATH=/bin` as its
-//! environment, an empty standard input, and wall-clock time starting at the
-//! Unix epoch. Its standard output and error go to the console, which the
+//! The program runs with the arguments, environment and working directory that
+//! the package holds, an empty standard input, and wall-clock time starting at
+//! the Unix epoch. Its standard output and error go to the console, which the
 //! host can read from the final memory; when it exits, the output frame
 //! attests its exit status and the length and SHA-256 of its standard output
 //! (see `README.md`). If it cannot be started, the image exits with status
@@ -32,7 +32,8 @@ use alloc::ffi::CString;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
-use alloc::vec;
+use alloc::vec::Vec;
+use core::ffi::CStr;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
@@ -41,7 +42,7 @@ use litebox_broker_core::random::{RandomProvider, RandomProviderError};
 use litebox_broker_core::stdio::{StdioOutputStream, StdioProvider, StdioProviderError};
 use litebox_broker_core::{ObjectRights, PolicyEngine};
 use litebox_broker_in_process::InProcessBrokerBuilder;
-use litebox_common_linux::program_startup::PendingSignalQueues;
+use litebox_common_linux::program_startup::{InheritedCwd, PendingSignalQueues};
 use litebox_common_linux::signal::SigSet;
 use litebox_common_linux::{PtRegs, TaskParams};
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
@@ -51,7 +52,15 @@ use litebox_platform_magnetar::platform::MagnetarPlatform;
 use litebox_platform_magnetar::sha256::Sha256;
 use litebox_platform_magnetar::xip::XipRegion;
 
-/// The program and its root file system, which the image's link provides.
+/// The user that the program runs as, which owns every file of a root file
+/// system that `litebox_packager` makes, as `litebox_runner_linux_userland`'s
+/// guest does.
+const GUEST_UID: u32 = 1000;
+/// The program's group, which owns those files too.
+const GUEST_GID: u32 = 1000;
+
+/// The program, how to start it, and its root file system, which the image's
+/// link provides.
 #[repr(C)]
 pub struct Package {
     /// A readable copy of the guest code, which starts the image's text at
@@ -60,8 +69,15 @@ pub struct Package {
     pub guest_code: Bytes,
     /// The root file system, a tar archive that the broker can mount (`TarRo`).
     pub rootfs: Bytes,
-    /// The program's absolute path in the root file system, in UTF-8.
+    /// The program's absolute path in the root file system, in UTF-8; it may
+    /// name the program through symbolic links.
     pub program: Bytes,
+    /// The program's arguments, at least one: each string followed by a NUL.
+    pub argv: Bytes,
+    /// The program's environment: each string followed by a NUL.
+    pub envp: Bytes,
+    /// The program's working directory, an absolute path in UTF-8.
+    pub cwd: Bytes,
 }
 
 /// Bytes in the image's read-only data.
@@ -84,8 +100,10 @@ impl Bytes {
 // SAFETY: The image's link defines the package as a `Package`, in the image's
 // read-only data, which nothing writes.
 unsafe extern "C" {
-    /// The package, which the image's link must define.
-    pub safe static LITEBOX_MAGNETAR_PACKAGE: Package;
+    /// The package, which the image's link must define. The suffix versions
+    /// [`Package`]'s layout, so that a link with a package of another layout
+    /// fails: change it whenever the layout changes.
+    pub safe static LITEBOX_MAGNETAR_PACKAGE_V1: Package;
 }
 
 /// Exit status when the program cannot be started.
@@ -98,7 +116,7 @@ const _: () = assert!(EXIT_PAYLOAD_BYTES <= MAX_FRAME_PAYLOAD);
 
 #[unsafe(no_mangle)]
 extern "C" fn litebox_magnetar_main() -> ! {
-    let package = &LITEBOX_MAGNETAR_PACKAGE;
+    let package = &LITEBOX_MAGNETAR_PACKAGE_V1;
     let xip = Box::leak(Box::new([XipRegion {
         start: TEXT_START,
         mirror: package.guest_code.get(),
@@ -137,6 +155,24 @@ fn run(
 ) -> Result<u32, String> {
     let program =
         str::from_utf8(package.program.get()).map_err(|_| "the program path is not UTF-8")?;
+    if !program.starts_with('/') || program.contains('\0') {
+        return Err(format!(
+            "the program path {program:?} is not an absolute path"
+        ));
+    }
+    let argv = strings(package.argv.get()).ok_or("the arguments do not end with NUL")?;
+    if argv.is_empty() {
+        return Err("the program has no arguments".into());
+    }
+    let envp = strings(package.envp.get()).ok_or("the environment does not end with NUL")?;
+    let cwd = str::from_utf8(package.cwd.get())
+        .map_err(|_| "the working directory is not UTF-8")?
+        .to_string();
+    if !cwd.starts_with('/') || cwd.contains('\0') {
+        return Err(format!(
+            "the working directory {cwd:?} is not an absolute path"
+        ));
+    }
     let broker = InProcessBrokerBuilder::new(
         PolicyEngine::with_host_guaranteed_rights(ObjectRights::all()),
         package.rootfs.get(),
@@ -153,22 +189,20 @@ fn run(
         litebox_shim_linux::LinuxShimBuilder::new_with_litebox(platform, litebox, pid).build();
     let task = TaskParams {
         pid,
-        uid: 0,
-        euid: 0,
-        gid: 0,
-        egid: 0,
+        uid: GUEST_UID,
+        euid: GUEST_UID,
+        gid: GUEST_GID,
+        egid: GUEST_GID,
         blocked_signals: SigSet::empty(),
         ignored_signals: SigSet::empty(),
         pending_signals: PendingSignalQueues::default(),
         inherited: false,
-        cwd: None,
+        cwd: Some(InheritedCwd::Path(cwd)),
         umask: None,
         resource_limits: None,
         no_new_privs: false,
         execfn: None,
     };
-    let argv = vec![CString::new(program).map_err(|_| "the program path holds NUL")?];
-    let envp = vec![CString::from(c"PATH=/bin")];
     let program = shim
         .load_program(task, initial_thread, program, argv, envp)
         .map_err(|error| describe(&format!("cannot load {program}"), &error))?;
@@ -181,6 +215,15 @@ fn run(
         .process
         .wait_for_unix_shell_exit_code()
         .cast_unsigned())
+}
+
+/// The strings of `bytes`, each followed by a NUL, or `None` if `bytes` is
+/// not empty and does not end with NUL.
+fn strings(bytes: &[u8]) -> Option<Vec<CString>> {
+    bytes
+        .split_inclusive(|&byte| byte == 0)
+        .map(|string| CStr::from_bytes_with_nul(string).ok().map(CString::from))
+        .collect()
 }
 
 /// `context`, then `error` and each error that caused it, leaving out a

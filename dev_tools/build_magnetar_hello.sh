@@ -87,7 +87,7 @@ cargo run --quiet --release -p litebox_syscall_rewriter -- "$stage/hello" \
     -o "$stage/rootfs/bin/hello"
 # Fix the archive's metadata so that the image depends only on the sources,
 # not on the umask, inherited set-group-ID bits, the user or the build time.
-tar --format=ustar --owner=0 --group=0 --numeric-owner --mtime=@0 \
+tar --format=ustar --owner=1000 --group=1000 --numeric-owner --mtime=@0 \
     --mode=u=rwX,go=rX,ug-s --sort=name -C "$stage/rootfs" -cf "$stage/rootfs.tar" bin
 
 image=$out/image

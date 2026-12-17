@@ -2812,7 +2812,8 @@ dependencies = [
  "litebox_platform_magnetar",
  "litebox_trampoline",
  "object",
- "tar-core",
+ "oci-spec 0.9.0",
+ "tar",
  "tempfile",
 ]
 
