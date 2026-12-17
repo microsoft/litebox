@@ -43,7 +43,7 @@ pub const REPLAY_KEY: &str = "litebox.replay";
 pub const RUNNER: &str = "linux-runner.elf";
 
 /// The payload's `policy` (see `litebox_broker_vm_kernel`'s docs); without
-/// it, sockets reach only the guest network.
+/// it, sockets reach only the guest network, and its clients none.
 pub const POLICY: &str = "policy";
 
 /// The payload's `binds` (see `litebox_broker_vm_kernel`'s docs): the

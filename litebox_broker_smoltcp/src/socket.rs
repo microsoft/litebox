@@ -179,13 +179,10 @@ impl PlatformSocket for SmoltcpSocket {
         destination: Option<SocketAddrV4>,
         egress: SocketEgressVerdict,
     ) -> BrokerResult<SocketOutcome<usize>> {
-        // The stack keeps no senders to reply to, so it serves no destination that policy denies.
-        if egress == SocketEgressVerdict::ServedOnly {
-            return Ok(SocketOutcome::Failed(SocketError::PolicyDenied));
-        }
+        let reply_only = egress == SocketEgressVerdict::ServedOnly;
         self.run(|stack| match stack.parts(self.id)?.0 {
             Kind::Tcp(_) => Ok(invalid()),
-            Kind::Udp(_) => stack.send_udp(self.id, data, destination),
+            Kind::Udp(_) => stack.send_udp(self.id, data, destination, reply_only),
         })
     }
 
