@@ -110,6 +110,7 @@ impl ObjectEntry {
                 ino: 0,
                 rdev: None,
             },
+            link_count: 1,
             blksize: 4096,
             times: None,
         })

@@ -357,6 +357,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Transport> Fuse<Pl
                 group: attr.gid,
             },
             node_info: self.node_info(attr.ino),
+            link_count: attr.nlink.into(),
             blksize: attr.blksize.into(),
             times: Some(super::FileTimestamps {
                 accessed: time(attr.atime),

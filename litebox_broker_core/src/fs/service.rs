@@ -3220,6 +3220,10 @@ mod tests {
             Ok(Err(FileError::ComponentNotDirectory))
         );
         unlink(&owner, None, "/bin/program", user).unwrap().unwrap();
+        let program_status = FileStatus {
+            link_count: 0,
+            ..program_status
+        };
         assert!(matches!(read_exe(&child, self_exe), Ok(Ok(_))));
         assert_eq!(
             path_status(&child, None, self_exe, user, true),
@@ -4021,6 +4025,7 @@ mod tests {
                 ino: u64::MAX - 1,
                 rdev: NonZeroU64::new(u64::MAX),
             },
+            link_count: 1,
             blksize: u64::MAX,
             times: None,
         };
