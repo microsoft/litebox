@@ -55,8 +55,8 @@ use litebox_broker_protocol::process::{
 };
 use litebox_broker_protocol::random::MAX_RANDOM_TRANSFER_SIZE;
 use litebox_broker_protocol::security::{
-    CommitCredentialRequest, Credential, CredentialSnapshot, MAX_CREDENTIAL_SIZE,
-    ReadCredentialRequest, SecurityCodecError, SecurityError,
+    CommitCredentialRequest, Credential, CredentialCodecError, CredentialSnapshot,
+    MAX_CREDENTIAL_SIZE, ReadCredentialRequest,
 };
 use litebox_broker_protocol::shared_buffer::{
     SHARED_BUFFER_LAYOUT, SHARED_BUFFER_SLOT_COUNT, SHARED_BUFFER_SLOT_SIZE, SharedBufferSequence,
@@ -598,15 +598,10 @@ fn handle_credential_request<Memory: SharedMemory>(
             // encoding is a broken local endpoint.
             let credential = match Credential::from_bytes(&data) {
                 Ok(credential) => credential,
-                Err(SecurityCodecError::Refused(error)) => {
+                Err(CredentialCodecError::Refused(error)) => {
                     return Ok(CredentialResponse::Refused(error));
                 }
-                Err(SecurityCodecError::TooLarge) => {
-                    return Ok(CredentialResponse::Refused(
-                        SecurityError::CredentialTooLarge,
-                    ));
-                }
-                Err(SecurityCodecError::OutOfMemory) => {
+                Err(CredentialCodecError::OutOfMemory) => {
                     return Err(RequestFailure::Respond(ErrorCode::OutOfMemory));
                 }
                 Err(_) => return Err(RequestFailure::Abort(ErrorCode::MalformedRequest)),
@@ -632,7 +627,7 @@ fn write_credential<Memory: SharedMemory>(
     // The broker holds only valid credentials, which encode within
     // `MAX_CREDENTIAL_SIZE`.
     let bytes = held.credential.to_bytes().map_err(|error| match error {
-        SecurityCodecError::OutOfMemory => RequestFailure::Respond(ErrorCode::OutOfMemory),
+        CredentialCodecError::OutOfMemory => RequestFailure::Respond(ErrorCode::OutOfMemory),
         _ => RequestFailure::Abort(ErrorCode::Internal),
     })?;
     let length =
