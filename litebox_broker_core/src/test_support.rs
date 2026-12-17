@@ -16,7 +16,7 @@ use litebox_broker_protocol::fd::{FdIoMode, FdKind, FdResponse, GuestFd};
 use litebox_broker_protocol::fs::FileError;
 use litebox_broker_protocol::process::HostNames;
 use litebox_broker_protocol::readiness::ReadinessFlags;
-use litebox_broker_protocol::security::{DomainId, Launch, Pattern, Principal, Subject, Term};
+use litebox_broker_protocol::security::{DomainId, Launch, Principal, PrincipalSet, Subject, Term};
 use litebox_broker_protocol::socket::{ReceiveFlags, ReceiveFromFlags, SocketOutcome};
 use litebox_broker_protocol::terminal::{
     TerminalEvents, TerminalOperation, TerminalResponse, TerminalSettings, WindowSize,
@@ -121,8 +121,8 @@ pub fn test_launch() -> Launch {
     let group = Principal::new(DomainId(2), 1);
     Launch {
         term: Term {
-            owners: Pattern::principal(owner),
-            groups: Pattern::principal(group),
+            owners: PrincipalSet::principal(owner),
+            groups: PrincipalSet::principal(group),
             ..Term::default()
         },
         subject: Subject::new(owner, group),

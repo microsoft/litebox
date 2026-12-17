@@ -6,8 +6,8 @@
 
 use super::ids;
 use super::{
-    DomainId, MAX_BINDING, Pattern, Principal, PrincipalSet, Privileges, SecurityError, Subject,
-    Term,
+    DomainId, MAX_BINDING, Principal, PrincipalList, PrincipalSet, Privileges, SecurityError,
+    Subject, Term,
 };
 
 impl Subject {
@@ -16,8 +16,8 @@ impl Subject {
         Self {
             owner,
             group,
-            identities: PrincipalSet::new(),
-            deny_only: PrincipalSet::new(),
+            identities: PrincipalList::new(),
+            deny_only: PrincipalList::new(),
             privileges: Privileges::empty(),
         }
     }
@@ -57,7 +57,7 @@ impl Term {
     /// nothing else.
     pub fn run_as_owner(owner: Principal) -> Self {
         Self {
-            owners: Pattern::principal(owner),
+            owners: PrincipalSet::principal(owner),
             ..Self::default()
         }
     }
@@ -66,7 +66,7 @@ impl Term {
     /// nothing else.
     pub fn run_as_group(group: Principal) -> Self {
         Self {
-            groups: Pattern::principal(group),
+            groups: PrincipalSet::principal(group),
             ..Self::default()
         }
     }
@@ -95,7 +95,7 @@ impl Term {
         let defaults = [subject.owner, subject.group];
         self.owners.contains(subject.owner)
             && self.groups.contains(subject.group)
-            && self.grantable.contains_set(&subject.identities)
+            && self.grantable.contains_list(&subject.identities)
             && defaults
                 .iter()
                 .all(|&default| !self.binding.contains(default) || self.grantable.contains(default))
@@ -113,18 +113,18 @@ impl Term {
     }
 
     /// The term's deny-only memberships: those it binds but cannot grant.
-    pub fn deny_only_memberships(&self) -> PrincipalSet {
-        self.binding.difference_pattern(&self.grantable)
+    pub fn deny_only_memberships(&self) -> PrincipalList {
+        self.binding.difference_set(&self.grantable)
     }
 
     /// The owner choices the term offers: `owners` without its deny-only memberships.
-    pub fn offered_owners(&self) -> Pattern {
-        self.owners.difference_set(&self.deny_only_memberships())
+    pub fn offered_owners(&self) -> PrincipalSet {
+        self.owners.difference_list(&self.deny_only_memberships())
     }
 
     /// The group choices the term offers: `groups` without its deny-only memberships.
-    pub fn offered_groups(&self) -> Pattern {
-        self.groups.difference_set(&self.deny_only_memberships())
+    pub fn offered_groups(&self) -> PrincipalSet {
+        self.groups.difference_list(&self.deny_only_memberships())
     }
 
     /// Whether `self ⊑ old`: `owners`, `groups`, `grantable` and `privileges` are within `old`'s,
@@ -164,10 +164,10 @@ impl Term {
     /// That is `grantable \ binding`, without the credential's `user`, and without the offered
     /// owner (or group) choices if the term offers at most [`MAX_BINDING`] of them, since every
     /// slot holds `user`, one owner choice and one group choice.
-    pub fn release(&self, user: Option<Principal>) -> Pattern {
-        let mut release = self.grantable.difference_set(&self.binding);
+    pub fn release(&self, user: Option<Principal>) -> PrincipalSet {
+        let mut release = self.grantable.difference_list(&self.binding);
         if let Some(user) = user {
-            release = release.difference(&Pattern::principal(user));
+            release = release.difference(&PrincipalSet::principal(user));
         }
         for offered in [self.offered_owners(), self.offered_groups()] {
             if offered.finite_len().is_some_and(|len| len <= MAX_BINDING) {
@@ -185,7 +185,7 @@ impl Term {
             owners: self.offered_owners(),
             groups: self.offered_groups(),
             grantable: self.release(user),
-            binding: PrincipalSet::new(),
+            binding: PrincipalList::new(),
             privileges: self.privileges,
             no_elevation: false,
         }
@@ -206,7 +206,7 @@ impl Term {
             && grant
                 .groups
                 .difference(&self.offered_groups())
-                .to_set()
+                .to_list()
                 .is_some_and(|extra| {
                     extra.iter().all(|group| {
                         !group.is_unmapped()
