@@ -16,7 +16,7 @@ use tar::{Builder, Header};
 
 /// Package Linux ELF programs for execution under LiteBox.
 ///
-/// Discovers shared library dependencies, rewrites all ELF files using the
+/// Discovers shared library dependencies, rewrites ELF files using the
 /// syscall rewriter, and produces a .tar suitable for use with
 /// `litebox-broker-userland --fs-initial-files`.
 ///
@@ -25,8 +25,9 @@ use tar::{Builder, Header};
 ///   `ldd`, rewrites syscalls, and produces a tar.
 /// - **OCI mode** (`--oci-image` or `--oci-archive`): Pulls a container image
 ///   from a registry or reads it from a local OCI image layout archive, merges
-///   its layers, rewrites all executable ELFs, and produces a tar that keeps
-///   the image's directories, symlinks and hard links.
+///   its layers, rewrites the executable ELFs built for `--target-arch`, and
+///   produces a tar that keeps the image's directories, symlinks and hard
+///   links.
 #[derive(Parser, Debug)]
 #[command(name = "litebox-packager")]
 pub struct CliArgs {
@@ -46,7 +47,7 @@ pub struct CliArgs {
 
     /// Package an OCI container image from a local OCI image layout archive
     /// instead of local files: a tar of `oci-layout`, `index.json` and
-    /// `blobs/`, as `docker buildx build --output type=oci,dest=FILE` or
+    /// `blobs/`, as `docker buildx build --output type=oci,dest=FILE .` or
     /// `buildah push IMAGE oci-archive:FILE` writes.
     #[arg(
         long = "oci-archive",
@@ -448,7 +449,8 @@ fn run_oci(
 
 /// Add the image's raw OCI config JSON, `config_json`, as `litebox/config.json`,
 /// and `litebox/config_and_run.sh`, generated from `config`, to `rootfs`. Fails
-/// if the image already has either file, or a parent of one is not a directory.
+/// if the image already has either file, or a parent of one is not a directory
+/// or does not resolve; missing parents are created.
 fn add_image_files(
     rootfs: &mut oci::Rootfs,
     config: &oci::ImageConfig,
@@ -848,12 +850,17 @@ fn rewrite_elf(
             Some(rewritten)
         }
         Err(e) => {
-            // Include the file as-is when rewriting fails. This can happen for
-            // ELFs with unsupported architectures (e.g., aarch64 binaries in an
-            // x86_64 image) or unusual ELF layouts. The runtime patcher or
-            // platform syscall interception will handle these at execution time.
+            // Include the file as-is when rewriting fails, as for unusual ELF
+            // layouts. On x86-64 and AArch64, the runtime patcher or platform
+            // syscall interception may still run it; the RISC-V loader refuses
+            // unpatched binaries, so it cannot run there.
+            let note = if target_arch == CliTargetArch::Riscv64 {
+                ", although RISC-V binaries cannot run unrewritten"
+            } else {
+                ""
+            };
             eprintln!(
-                "  warning: failed to rewrite {}: {e}; including as-is",
+                "  warning: failed to rewrite {}: {e}; including as-is{note}",
                 path.display()
             );
             None

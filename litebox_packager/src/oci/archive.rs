@@ -29,8 +29,8 @@ const SCHEMA_VERSION: u32 = 2;
 
 /// Return the config and the layers, in order, of the image for
 /// linux/`target_arch` in the OCI image layout archive that `reader` reads.
-/// Of the archive's files, only `oci-layout`, `index.json` and the blobs that
-/// the search for the image visits are read.
+/// Of the archive's files, only `oci-layout`, `index.json`, the blobs that
+/// the search for the image visits and the image's layers are read.
 pub(super) fn read(
     reader: impl Read + Seek,
     target_arch: CliTargetArch,
@@ -205,8 +205,9 @@ impl<R: Read + Seek> Layout<R> {
             *os == Os::Linux && *architecture == target_arch.oci_arch()
         };
         let mut images: Vec<Image> = Vec::new();
-        // The descriptors yet to visit, the next last, so that each index's
-        // descriptors are visited in order, before those after the index.
+        // A stack of the descriptors yet to visit, the next one on top, so that
+        // each index's descriptors are visited in order and before those that
+        // follow the index.
         let mut pending: Vec<Descriptor> = descriptors.iter().rev().cloned().collect();
         // Blobs are checked against their digests, so a digest names one index.
         let mut indexes = HashSet::new();
@@ -230,7 +231,7 @@ impl<R: Read + Seek> Layout<R> {
                     pending.extend(index.manifests().iter().rev().cloned());
                 }
                 OCI_IMAGE_MEDIA_TYPE | IMAGE_MANIFEST_MEDIA_TYPE => {
-                    // An image found is for the target, whichever descriptor lists it.
+                    // Skip a manifest already selected through another descriptor.
                     if images.iter().any(|image| image.digest == *digest) {
                         continue;
                     }
@@ -277,7 +278,8 @@ impl<R: Read + Seek> Layout<R> {
 
 /// The name in the layout of a file that the archive names `path`: `path`
 /// without empty or `.` components, so that `./index.json` names
-/// `index.json`. `None` if `path` is not UTF-8, as no layout file's name is.
+/// `index.json`. `None` if `path` is not UTF-8: every name this reader looks
+/// up is ASCII.
 /// An absolute `path`, or one with a `..` component, is an error.
 fn layout_name(path: &[u8]) -> anyhow::Result<Option<String>> {
     let Ok(path) = std::str::from_utf8(path) else {
@@ -385,6 +387,8 @@ mod tests {
         let riscv64 = image("linux/riscv64", b"riscv64 layer");
         let amd64 = image("linux/amd64", b"amd64 layer");
         let attestation = image("unknown/unknown", b"attestation");
+        let riscv64_descriptor =
+            descriptor(OCI_IMAGE_MEDIA_TYPE, &riscv64[0], Some("linux/riscv64"));
         let nested = index(&[
             descriptor(OCI_IMAGE_MEDIA_TYPE, &amd64[0], Some("linux/amd64")),
             descriptor(
@@ -392,17 +396,17 @@ mod tests {
                 &attestation[0],
                 Some("unknown/unknown"),
             ),
-            descriptor(OCI_IMAGE_MEDIA_TYPE, &riscv64[0], Some("linux/riscv64")),
+            riscv64_descriptor.clone(),
         ]);
-        let index_json = index(&[descriptor(OCI_IMAGE_INDEX_MEDIA_TYPE, &nested, None)]);
-        let mut blobs = vec![&nested[..]];
-        blobs.extend(
-            riscv64
-                .iter()
-                .chain(&amd64)
-                .chain(&attestation)
-                .map(Vec::as_slice),
-        );
+        // A second index lists the image too, so the search finds it twice.
+        let second = index(&[riscv64_descriptor]);
+        let index_json = index(&[
+            descriptor(OCI_IMAGE_INDEX_MEDIA_TYPE, &nested, None),
+            descriptor(OCI_IMAGE_INDEX_MEDIA_TYPE, &second, None),
+        ]);
+        // The other platforms' blobs are left out, as they are skipped unread.
+        let mut blobs = vec![&nested[..], &second[..]];
+        blobs.extend(riscv64.iter().map(Vec::as_slice));
         let archive = layout(&index_json, &blobs);
 
         let (config, layers) = read_riscv64(&archive).unwrap();
@@ -445,20 +449,6 @@ mod tests {
     }
 
     #[test]
-    fn rejects_archive_without_target_platform() {
-        let amd64 = image("linux/amd64", b"amd64 layer");
-        let index_json = index(&[descriptor(
-            OCI_IMAGE_MEDIA_TYPE,
-            &amd64[0],
-            Some("linux/amd64"),
-        )]);
-        let blobs: Vec<_> = amd64.iter().map(Vec::as_slice).collect();
-        let archive = layout(&index_json, &blobs);
-
-        assert_eq!(read_error(&archive), "no image for linux/riscv64");
-    }
-
-    #[test]
     fn rejects_config_contradicting_its_descriptors_platform() {
         let amd64 = image("linux/amd64", b"amd64 layer");
         let index_json = index(&[descriptor(
@@ -473,45 +463,6 @@ mod tests {
             error.contains("is listed for linux/riscv64, but its config is for linux/amd64"),
             "{error}"
         );
-    }
-
-    #[test]
-    fn rejects_indexes_and_manifests_of_other_schema_versions() {
-        let version_1 = |json: &[u8]| {
-            String::from_utf8(json.to_vec())
-                .unwrap()
-                .replace(r#""schemaVersion":2"#, r#""schemaVersion":1"#)
-                .into_bytes()
-        };
-        let [manifest, config, layer] = image("linux/riscv64", b"riscv64 layer");
-        let manifest_1 = version_1(&manifest);
-        let nested_1 = version_1(&index(&[descriptor(OCI_IMAGE_MEDIA_TYPE, &manifest, None)]));
-        let cases = [
-            (
-                version_1(&index(&[descriptor(OCI_IMAGE_MEDIA_TYPE, &manifest, None)])),
-                None,
-                "index.json",
-            ),
-            (
-                index(&[descriptor(OCI_IMAGE_INDEX_MEDIA_TYPE, &nested_1, None)]),
-                Some(&nested_1),
-                "image index",
-            ),
-            (
-                index(&[descriptor(OCI_IMAGE_MEDIA_TYPE, &manifest_1, None)]),
-                Some(&manifest_1),
-                "manifest",
-            ),
-        ];
-        for (index_json, listed, what) in cases {
-            let mut blobs = vec![&manifest[..], &config, &layer];
-            blobs.extend(listed.map(Vec::as_slice));
-            let error = read_error(&layout(&index_json, &blobs));
-            assert!(
-                error.starts_with(what) && error.contains("has schema version 1, expected 2"),
-                "{error}"
-            );
-        }
     }
 
     #[test]

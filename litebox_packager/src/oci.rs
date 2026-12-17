@@ -145,19 +145,19 @@ pub fn pull_image(
 /// layers into a [`Rootfs`].
 ///
 /// The archive is a tar of an [OCI image layout] (`oci-layout`, `index.json`
-/// and `blobs/`), as `docker buildx build --output type=oci,dest=FILE` writes,
+/// and `blobs/`), as `docker buildx build --output type=oci,dest=FILE .` writes,
 /// whose regular files must not be sparse, nor have absolute names or names
 /// with `..` components.
 /// The image is the one manifest for linux/`target_arch` reachable from
 /// `index.json`, directly or through nested image indexes, each read once.
 /// Manifests whose descriptor names another platform, such as buildx
-/// attestation manifests (`unknown/unknown`), are skipped; a manifest whose
-/// descriptor names no platform is selected by its config's, and one whose
-/// config contradicts its descriptor's platform is an error. Indexes and
-/// manifests must have schema version 2. Only the blobs that this search
-/// visits, and the image's layers, are read from the archive, and each is
-/// checked against its descriptor's size and SHA-256 digest. The layers are
-/// then merged as [`pull_image`] merges them.
+/// attestation manifests (`unknown/unknown`), are skipped unread; a manifest
+/// whose descriptor names no platform is selected by its config's platform,
+/// and one whose descriptor names linux/`target_arch` must have a config for
+/// linux/`target_arch` too. Indexes and manifests must have schema version 2.
+/// Only the blobs that this search visits, and the image's layers, are read
+/// from the archive, and each is checked against its descriptor's size and
+/// SHA-256 digest. The layers are then merged as [`pull_image`] merges them.
 ///
 /// [OCI image layout]: https://github.com/opencontainers/image-spec/blob/main/image-layout.md
 pub fn read_archive(
@@ -367,7 +367,8 @@ impl Rootfs {
     /// directory's own entry precedes the whiteouts inside it.
     fn apply_layer(&mut self, data: &[u8], media_type: &str, verbose: bool) -> anyhow::Result<()> {
         let changes = if media_type.contains("gzip") || is_gzip_data(data) {
-            read_layer(flate2::read::GzDecoder::new(data), verbose)?
+            // A gzip layer may have several members, as eStargz layers do.
+            read_layer(flate2::read::MultiGzDecoder::new(data), verbose)?
         } else {
             read_layer(data, verbose)?
         };
@@ -929,6 +930,33 @@ mod tests {
                 ("usr/lib/libfoo.so", "file foo".into()),
                 ("usr/up", "symlink ../../..".into()),
             ]
+        );
+    }
+
+    #[test]
+    fn gzip_layers_may_have_several_members() {
+        use std::io::Write as _;
+        // tar's two 512-byte end-of-archive blocks.
+        const END_OF_ARCHIVE: usize = 1024;
+        let first = layer(&[Entry::File("a", b"1")]);
+        let second = layer(&[Entry::File("b", b"2")]);
+        // One member per entry, as eStargz writes: the first member ends where
+        // the second entry begins.
+        let mut data = Vec::new();
+        for member in [&first[..first.len() - END_OF_ARCHIVE], &second[..]] {
+            let mut encoder =
+                flate2::write::GzEncoder::new(&mut data, flate2::Compression::default());
+            encoder.write_all(member).unwrap();
+            encoder.finish().unwrap();
+        }
+
+        let mut rootfs = Rootfs::default();
+        rootfs
+            .apply_layer(&data, "application/vnd.oci.image.layer.v1.tar+gzip", false)
+            .unwrap();
+        assert_eq!(
+            describe(&rootfs),
+            [("a", "file 1".into()), ("b", "file 2".into())]
         );
     }
 }
