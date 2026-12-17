@@ -315,31 +315,25 @@ wire_enum! {
 }
 
 /// Error decoding or encoding a credential payload.
+///
+/// Its variants are the outcomes a receiver treats differently: the sender corrects a refusal,
+/// a malformed payload means a broken sender, and an allocation failure is local.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum SecurityCodecError {
-    /// The payload, or the value's encoding, is longer than [`MAX_CREDENTIAL_SIZE`].
-    #[error("security payload exceeds MAX_CREDENTIAL_SIZE")]
-    TooLarge,
-    /// The payload ends before the value does, or a count exceeds the bytes that remain.
-    #[error("truncated security payload")]
-    Truncated,
-    /// Bytes remain after the value.
-    #[error("trailing security payload bytes")]
-    TrailingBytes,
-    /// Domains, ids or id lists are unsorted or repeated, a domain has no ids where it needs
-    /// some, or an id list is unused.
-    #[error("non-canonical security payload")]
-    NonCanonical,
-    /// A tag, boolean, flag word or id-list index holds an unknown value.
-    #[error("invalid security payload value")]
-    InvalidValue,
-    /// The model refuses the value decoded or to encode. Decoding refuses a value as soon as it
-    /// holds more than [`MAX_CREDENTIAL_IDS`] ids, before reading the rest of the payload.
+pub enum CredentialCodecError {
+    /// The payload is not the canonical encoding of one credential: it is truncated, has
+    /// trailing bytes, holds an unknown tag, flag or index, or holds domains, ids or id lists
+    /// out of order, repeated, empty or unused.
+    #[error("malformed credential payload")]
+    Malformed,
+    /// The model refuses the credential decoded or to encode. A payload or encoding longer than
+    /// [`MAX_CREDENTIAL_SIZE`] is refused with [`SecurityError::CredentialTooLarge`], as is a
+    /// payload as soon as its credential holds more than [`MAX_CREDENTIAL_IDS`] ids, before
+    /// decoding reads the rest.
     #[error(transparent)]
     Refused(#[from] SecurityError),
     /// Allocating the encoded or decoded value failed.
-    #[error("security payload allocation failed")]
+    #[error("credential payload allocation failed")]
     OutOfMemory,
 }
 
