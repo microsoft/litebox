@@ -9,7 +9,9 @@
 //! bound socket whose binding can reach it (not to a loopback address) has
 //! a smoltcp socket on the Ethernet interface; unconnected, it takes
 //! datagrams from there only from the destinations it sent to, as the
-//! userland broker's.
+//! userland broker's, and, bound to a published port (see
+//! [`super::Publishing`]) at [`GUEST_IPV4_ADDRESS`], from the sources, whose
+//! most recent senders it may reply to, though policy denies them.
 //!
 //! ICMP errors about datagrams to the peer (e.g., port unreachable) become
 //! the socket's pending error, as on Linux.
@@ -34,7 +36,7 @@ use smoltcp::iface::SocketHandle;
 use smoltcp::socket::udp::{self, PacketBuffer, PacketMetadata, UdpMetadata};
 use smoltcp::wire::{IpEndpoint, IpListenEndpoint};
 
-use super::{Kind, Run, Sockets, Stack, is_broadcast, socket_address, zeroed};
+use super::{Kind, Publishing, Run, Sockets, Stack, admits, is_broadcast, socket_address, zeroed};
 
 pub(super) const PACKETS: usize = 32;
 
@@ -61,6 +63,11 @@ const MAX_RECEIVED_BYTES_FROM_PROCESS: usize = 2 * MAX_UDP_DATAGRAM_SIZE as usiz
 /// this many destinations it sent to, as the userland broker's unconnected
 /// sockets' peers: a send to another evicts the one sent to least recently.
 pub(super) const MAX_UDP_CONTACTED: usize = 64;
+
+/// A socket on a published port may reply to at most this many of its
+/// senders, as the userland broker's: another's datagram evicts the one heard
+/// from least recently.
+pub(super) const MAX_UDP_REPLY_PEERS: usize = 1024;
 
 struct Datagram {
     data: Vec<u8>,
@@ -89,6 +96,10 @@ pub(super) struct Udp {
     /// datagrams it takes, least recently sent to first; at most
     /// [`MAX_UDP_CONTACTED`].
     contacted: Vec<SocketAddrV4>,
+    /// While unconnected, on a published port, the senders of the sources it
+    /// took datagrams from, which it may reply to, least recently heard from
+    /// first; at most [`MAX_UDP_REPLY_PEERS`].
+    reply_peers: Vec<SocketAddrV4>,
 }
 
 /// Whether `socket` surely takes a datagram of `size`: a free packet slot,
@@ -132,6 +143,7 @@ impl Udp {
             read_shutdown: false,
             write_shutdown: false,
             contacted: Vec::new(),
+            reply_peers: Vec::new(),
         }
     }
 
@@ -178,6 +190,21 @@ impl Udp {
         }
         self.binding = Some(binding);
         Ok(SocketOutcome::Completed(address))
+    }
+
+    /// Whether `publishing` serves the device's datagrams from `source` to this
+    /// socket.
+    fn admits(&self, publishing: &Publishing, source: SocketAddrV4) -> bool {
+        let Some(binding) = &self.binding else {
+            return false;
+        };
+        let port = binding.local_address().port();
+        // A port the broker chose is a client's, as on the userland broker.
+        self.external.is_some()
+            && !binding.is_automatic()
+            && publishing.udp_ports.contains(&port)
+            && binding.covers(SocketAddrV4::new(GUEST_IPV4_ADDRESS, port))
+            && admits(&publishing.udp_sources, source)
     }
 
     /// Whether the guest datagrams sent to `destination` are this socket's.
@@ -254,22 +281,33 @@ impl Udp {
     /// Queues what arrived from outside, as `room` in the memory budget
     /// allows; the rest waits in smoltcp's queue. What the socket would not
     /// receive is dropped, as from guest sockets.
-    pub(super) fn sift(&mut self, sockets: &mut Sockets, room: &mut usize) {
+    pub(super) fn sift(
+        &mut self,
+        sockets: &mut Sockets,
+        publishing: &Publishing,
+        room: &mut usize,
+    ) {
         let Some(handle) = self.external else {
             return;
         };
         loop {
             let socket = sockets.udp(handle);
+            // smoltcp gives a socket bound to an address broadcasts too; Linux does not.
+            let bound = socket.endpoint().addr;
             let Ok((payload, meta)) = socket.peek() else {
                 break;
             };
             let source = socket_address(meta.endpoint);
+            let admitted = self.peer.is_none() && self.admits(publishing, source);
             let wanted = payload.len() <= MAX_UDP_DATAGRAM_SIZE as usize
+                && bound.is_none_or(|address| meta.local_address == Some(address))
                 && !self.read_shutdown
                 && normalize_socket_destination(source) == Ok(source)
                 && self
                     .peer
-                    .map_or(self.contacted.contains(&source), |peer| peer == source);
+                    .map_or(admitted || self.contacted.contains(&source), |peer| {
+                        peer == source
+                    });
             if wanted {
                 if !self.has_room(payload.len(), None) || payload.len() > *room {
                     break;
@@ -287,8 +325,23 @@ impl Udp {
                     source,
                     process: None,
                 });
+                if admitted {
+                    self.add_reply_peer(source);
+                }
             }
             let _ = sockets.udp(handle).recv();
+        }
+    }
+
+    /// Records `sender` as heard from most recently (see [`Self::reply_peers`]).
+    fn add_reply_peer(&mut self, sender: SocketAddrV4) {
+        if let Some(index) = self.reply_peers.iter().position(|&heard| heard == sender) {
+            self.reply_peers[index..].rotate_left(1);
+        } else if self.reply_peers.len() >= MAX_UDP_REPLY_PEERS {
+            self.reply_peers.remove(0);
+            self.reply_peers.push(sender);
+        } else if self.reply_peers.try_reserve(1).is_ok() {
+            self.reply_peers.push(sender);
         }
     }
 
@@ -576,14 +629,17 @@ impl Stack {
         }
         udp.peer = Some(destination);
         udp.contacted.clear();
+        udp.reply_peers.clear();
         Ok(SocketConnectionStatus::Connected)
     }
 
+    /// Only a reply to one of the socket's reply peers if `reply_only`.
     pub(super) fn send_udp(
         &mut self,
         id: u64,
         data: &dyn WriteBuffer,
         destination: Option<SocketAddrV4>,
+        reply_only: bool,
     ) -> BrokerResult<SocketOutcome<usize>> {
         let process = self.entries.get(&id).ok_or(BrokerError::Internal)?.process;
         let udp = self.udp_entry(id)?;
@@ -594,6 +650,9 @@ impl Stack {
             Ok(destination) => destination,
             Err(error) => return Ok(SocketOutcome::Failed(error)),
         };
+        if reply_only && !udp.reply_peers.contains(&destination) {
+            return Ok(SocketOutcome::Failed(SocketError::PolicyDenied));
+        }
         if udp.write_shutdown {
             return Ok(SocketOutcome::Failed(SocketError::Shutdown));
         }
@@ -613,10 +672,11 @@ impl Stack {
             else {
                 return Err(BrokerError::Internal);
             };
-            // An unconnected socket takes the replies of those it sent to most recently. One it
-            // evicts stays evicted even if the send fails.
+            // An unconnected socket takes the replies of those it sent to most recently, but for
+            // those its published port admits anyway. One it evicts stays evicted even if the send
+            // fails.
             let mut added = false;
-            if udp.peer.is_none() {
+            if udp.peer.is_none() && !udp.admits(&self.publishing, destination) {
                 if let Some(index) = udp.contacted.iter().position(|&c| c == destination) {
                     udp.contacted[index..].rotate_left(1);
                 } else {

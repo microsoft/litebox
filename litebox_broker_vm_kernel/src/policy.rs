@@ -13,16 +13,19 @@ use litebox_broker_core::{
     SocketPolicyError,
 };
 use litebox_broker_protocol::socket::{Ipv4Address, Port};
+use litebox_broker_smoltcp::Publishing;
 
 /// Why [`parse`] rejected a `policy`.
 #[derive(Debug)]
 pub enum PolicyError {
-    /// Line `line` (from 1) is not `egress`, `tcp` or `udp`, and a value.
+    /// Line `line` (from 1) is not `egress`, `publish` or `ingress`, `tcp` or
+    /// `udp`, and a value.
     Line { line: usize },
-    /// The destination on line `line`, `value`, is not `CIDR:PORT[-PORT]`.
-    Destination {
+    /// The value on line `line`, `value`, is not its rule's `form`.
+    Value {
         line: usize,
         value: String,
+        form: &'static str,
         reason: String,
     },
     /// `protocol` (`tcp` or `udp`) has too many destinations.
@@ -37,16 +40,14 @@ impl fmt::Display for PolicyError {
         match self {
             Self::Line { line } => write!(
                 f,
-                "line {line} is not `egress`, `tcp` or `udp`, and CIDR:PORT[-PORT]"
+                "line {line} is not `egress`, `publish` or `ingress`, `tcp` or `udp`, and a value"
             ),
-            Self::Destination {
+            Self::Value {
                 line,
                 value,
+                form,
                 reason,
-            } => write!(
-                f,
-                "line {line}: {value:?} is not CIDR:PORT[-PORT]: {reason}"
-            ),
+            } => write!(f, "line {line}: {value:?} is not {form}: {reason}"),
             Self::Rules { protocol, error } => write!(f, "{protocol}: {error}"),
         }
     }
@@ -54,14 +55,33 @@ impl fmt::Display for PolicyError {
 
 impl core::error::Error for PolicyError {}
 
-/// Parses `policy` (see the [crate] docs) as the socket policy: the guest
-/// network, and the `egress` destinations.
+/// What a `policy` says.
+#[derive(Debug)]
+pub struct Policy {
+    /// The guest network, and the `egress` destinations.
+    pub sockets: SocketPolicy,
+    /// The `publish` ports, and their `ingress` sources.
+    pub publishing: Publishing,
+}
+
+impl Default for Policy {
+    /// An empty `policy`'s.
+    fn default() -> Self {
+        Self {
+            sockets: SocketPolicy::guest_network(),
+            publishing: Publishing::default(),
+        }
+    }
+}
+
+/// Parses `policy` (see the [crate] docs).
 ///
 /// # Errors
 ///
 /// If `policy` does not follow the format.
-pub fn parse(policy: &[u8]) -> Result<SocketPolicy, PolicyError> {
+pub fn parse(policy: &[u8]) -> Result<Policy, PolicyError> {
     let (mut tcp, mut udp) = (Vec::new(), Vec::new());
+    let mut publishing = Publishing::default();
     for (index, text) in policy.split(|&byte| byte == b'\n').enumerate() {
         let line = index + 1;
         if text.is_empty() {
@@ -70,24 +90,51 @@ pub fn parse(policy: &[u8]) -> Result<SocketPolicy, PolicyError> {
         let mut fields = core::str::from_utf8(text)
             .map_err(|_| PolicyError::Line { line })?
             .split(' ');
-        let (Some("egress"), Some(protocol), Some(value), None) =
+        let (Some(kind), Some(protocol), Some(value), None) =
             (fields.next(), fields.next(), fields.next(), fields.next())
         else {
             return Err(PolicyError::Line { line });
         };
-        let rules = match protocol {
-            "tcp" => &mut tcp,
-            "udp" => &mut udp,
+        let tcp_rule = match protocol {
+            "tcp" => true,
+            "udp" => false,
             _ => return Err(PolicyError::Line { line }),
         };
-        let rule = parse_destination(value).map_err(|reason| PolicyError::Destination {
-            line,
-            value: value.into(),
-            reason,
-        })?;
-        rules.push(rule);
+        let invalid = |form| {
+            move |reason| PolicyError::Value {
+                line,
+                value: value.into(),
+                form,
+                reason,
+            }
+        };
+        match kind {
+            "egress" => {
+                let rule = parse_destination(value).map_err(invalid("CIDR:PORT[-PORT]"))?;
+                if tcp_rule { &mut tcp } else { &mut udp }.push(rule);
+            }
+            "publish" => {
+                let port = parse_port(value).map_err(invalid("PORT"))?;
+                let ports = if tcp_rule {
+                    &mut publishing.tcp_ports
+                } else {
+                    &mut publishing.udp_ports
+                };
+                ports.push(port);
+            }
+            "ingress" => {
+                let source = parse_cidr(value).map_err(invalid("CIDR"))?;
+                let sources = if tcp_rule {
+                    &mut publishing.tcp_sources
+                } else {
+                    &mut publishing.udp_sources
+                };
+                sources.push(source);
+            }
+            _ => return Err(PolicyError::Line { line }),
+        }
     }
-    SocketPolicy::guest_network()
+    let sockets = SocketPolicy::guest_network()
         .with_tcp_destination_rules(&tcp)
         .map_err(|error| PolicyError::Rules {
             protocol: "tcp",
@@ -97,7 +144,11 @@ pub fn parse(policy: &[u8]) -> Result<SocketPolicy, PolicyError> {
         .map_err(|error| PolicyError::Rules {
             protocol: "udp",
             error,
-        })
+        })?;
+    Ok(Policy {
+        sockets,
+        publishing,
+    })
 }
 
 /// A canonical IPv4 `NETWORK/PREFIX_LENGTH`, as the userland broker parses
@@ -114,6 +165,14 @@ fn parse_cidr(value: &str) -> Result<Ipv4Cidr, String> {
         .map_err(|error| format!("invalid IPv4 prefix length: {error}"))?;
     Ipv4Cidr::new(Ipv4Address(network.octets()), prefix_length)
         .ok_or_else(|| "IPv4 CIDR must have a valid prefix and canonical network address".into())
+}
+
+/// A port other than 0.
+fn parse_port(value: &str) -> Result<u16, String> {
+    match value.parse() {
+        Ok(0) => Err("port 0".into()),
+        port => port.map_err(|error| format!("invalid port: {error}")),
+    }
 }
 
 /// `CIDR:PORT` or `CIDR:START-END`, as the userland broker parses
@@ -188,7 +247,8 @@ mod tests {
         let policy = parse(
             b"egress tcp 0.0.0.0/0:80\negress udp 10.0.2.1/32:53\negress tcp 10.0.2.1/32:3128\n",
         )
-        .unwrap();
+        .unwrap()
+        .sockets;
         assert_eq!(
             policy.tcp_destination_rules(),
             Some(
@@ -206,9 +266,12 @@ mod tests {
 
     #[test]
     fn missing_lines_leave_the_guest_network_only() {
-        assert_eq!(parse(b"").unwrap(), SocketPolicy::guest_network());
-        assert_eq!(parse(b"\n\n").unwrap(), SocketPolicy::guest_network());
-        let policy = parse(b"egress udp 10.0.2.1/32:53").unwrap();
+        assert_eq!(parse(b"").unwrap().sockets, SocketPolicy::guest_network());
+        assert_eq!(
+            parse(b"\n\n").unwrap().sockets,
+            SocketPolicy::guest_network()
+        );
+        let policy = parse(b"egress udp 10.0.2.1/32:53").unwrap().sockets;
         assert_eq!(policy.tcp_destination_rules(), Some(&[][..]));
         assert_eq!(
             policy.udp_destination_rules(),
@@ -230,8 +293,7 @@ mod tests {
             (b"egress tcp  10.0.2.100/32:7", 1),
             (b"egress tcp 10.0.2.100/32:7 extra", 1),
             (b"\negress tcp \xff", 2),
-            (b"publish tcp 8080:80", 1),
-            (b"ingress tcp 10.0.2.1/32", 1),
+            (b"publish icmp 80", 1),
         ] {
             assert!(
                 matches!(parse(policy), Err(PolicyError::Line { line }) if line == bad),
