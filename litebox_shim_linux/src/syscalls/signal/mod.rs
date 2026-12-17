@@ -1790,12 +1790,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
         // A PROT_NONE mapping can have a non-present hardware page. Consult the guest VMAs
         // instead. Guest code runs without the VMA lock; kernel faults are handled separately.
         let page_fault = |address| {
-            let code =
-                if address >= Platform::TASK_ADDR_MAX || self.global.mm.is_unmapped(address, 1) {
-                    SEGV_MAPERR
-                } else {
-                    SEGV_ACCERR
-                };
+            // Addresses outside the guest range need no VMA lookup.
+            let code = if !(Platform::TASK_ADDR_MIN..Platform::TASK_ADDR_MAX).contains(&address)
+                || self.global.mm.is_unmapped(address, 1)
+            {
+                SEGV_MAPERR
+            } else {
+                SEGV_ACCERR
+            };
             (Signal::SIGSEGV, address, code)
         };
         #[cfg(target_arch = "x86_64")]
