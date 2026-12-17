@@ -37,10 +37,12 @@ use litebox_broker_protocol::process::{CpuTime, ProcessExitStatus};
 use litebox_broker_protocol::signal::SignalTarget;
 use litebox_broker_protocol::{ProcessGroupId, ProcessId};
 use litebox_common_linux::program_startup::PendingSignalQueues;
+#[cfg(target_arch = "x86_64")]
+use litebox_common_linux::signal::FPE_INTDIV;
 use litebox_common_linux::signal::{
-    BUS_ADRERR, CLD_EXITED, CLD_KILLED, FPE_INTDIV, ILL_ILLOPN, MINSIGSTKSZ, NSIG, SI_KERNEL,
-    SI_TKILL, SI_USER, SIG_DFL, SIG_IGN, SaFlags, SigAction, SigAltStack, SigSet, Siginfo,
-    SiginfoData, SigmaskHow, Signal, SsFlags, Ucontext,
+    BUS_ADRERR, CLD_EXITED, CLD_KILLED, ILL_ILLOPN, MINSIGSTKSZ, NSIG, SEGV_ACCERR, SEGV_MAPERR,
+    SI_KERNEL, SI_TKILL, SI_USER, SIG_DFL, SIG_IGN, SaFlags, SigAction, SigAltStack, SigSet,
+    Siginfo, SiginfoData, SigmaskHow, Signal, SsFlags, Ucontext,
 };
 use litebox_common_linux::{PtRegs, RlimitResource, SendFlags, errno::Errno};
 
@@ -580,25 +582,6 @@ fn is_on_stack(stack: &SigAltStack, sp: usize) -> bool {
         return false;
     }
     sp > stack.sp && sp.wrapping_sub(stack.sp) <= stack.size
-}
-
-/// Creates a `Siginfo` for an exception signal.
-fn siginfo_exception(signal: Signal, fault_address: usize) -> Siginfo {
-    // TODO: Extend ExceptionInfo with architecture-specific cause details,
-    // then use them in handle_exception_request to select the precise si_code.
-    let code = match signal {
-        Signal::SIGFPE => FPE_INTDIV,
-        Signal::SIGILL => ILL_ILLOPN,
-        Signal::SIGBUS => BUS_ADRERR,
-        _ => SI_KERNEL,
-    };
-    Siginfo {
-        signo: signal.as_i32(),
-        errno: 0,
-        code,
-        __pad: 0,
-        data: SiginfoData::new_addr(fault_address),
-    }
 }
 
 /// Returns the `SIGCHLD` code and status reporting a child that terminated with `exit_status`.
@@ -1804,15 +1787,27 @@ impl<Platform: ShimPlatform> Task<Platform> {
         info: &litebox::shim::ExceptionInfo,
         ctx: &mut PtRegs,
     ) {
+        // A PROT_NONE mapping can have a non-present hardware page. Consult the guest VMAs
+        // instead. Guest code runs without the VMA lock; kernel faults are handled separately.
+        let page_fault = |address| {
+            let code = if !(Platform::TASK_ADDR_MIN..Platform::TASK_ADDR_MAX).contains(&address)
+                || self.global.mm.is_unmapped(address, 1)
+            {
+                SEGV_MAPERR
+            } else {
+                SEGV_ACCERR
+            };
+            (Signal::SIGSEGV, address, code)
+        };
         #[cfg(target_arch = "x86_64")]
-        let (signal, fault_address) = match info.exception {
-            Exception::DIVIDE_ERROR => (Signal::SIGFPE, arch::pc(ctx)),
-            Exception::BREAKPOINT => (Signal::SIGTRAP, 0),
-            Exception::INVALID_OPCODE => (Signal::SIGILL, arch::pc(ctx)),
-            Exception::PAGE_FAULT => (Signal::SIGSEGV, info.cr2),
+        let (signal, fault_address, code) = match info.exception {
+            Exception::DIVIDE_ERROR => (Signal::SIGFPE, arch::pc(ctx), FPE_INTDIV),
+            Exception::BREAKPOINT => (Signal::SIGTRAP, 0, SI_KERNEL),
+            Exception::INVALID_OPCODE => (Signal::SIGILL, arch::pc(ctx), ILL_ILLOPN),
+            Exception::PAGE_FAULT => page_fault(info.cr2),
             // Unknown exceptions map to SIGSEGV, though another signal may fit some of them
             // better.
-            _ => (Signal::SIGSEGV, 0),
+            _ => (Signal::SIGSEGV, 0, SI_KERNEL),
         };
         // Inverts the mapping `litebox_platform_linux_userland`'s
         // `exception_signal_handler` performs. That mapping is lossy: SIGSEGV,
@@ -1820,39 +1815,48 @@ impl<Platform: ShimPlatform> Task<Platform> {
         // SIGFPE arrives here as SIGSEGV, and SIGBUS only as `bus_error`.
         //
         #[cfg(target_arch = "aarch64")]
-        let (signal, fault_address) = match info.exception {
+        let (signal, fault_address, code) = match info.exception {
             Exception::BRK64
             | Exception::BREAKPOINT_LOWER_EL
-            | Exception::BREAKPOINT_CURRENT_EL => (Signal::SIGTRAP, 0),
+            | Exception::BREAKPOINT_CURRENT_EL => (Signal::SIGTRAP, 0, SI_KERNEL),
             Exception::INSTRUCTION_ABORT_LOWER_EL | Exception::INSTRUCTION_ABORT_CURRENT_EL => {
-                (Signal::SIGILL, arch::pc(ctx))
+                (Signal::SIGILL, arch::pc(ctx), ILL_ILLOPN)
             }
-            // Data aborts and unknown exception classes map to SIGSEGV.
-            _ => (Signal::SIGSEGV, info.fault_address),
+            Exception::DATA_ABORT_LOWER_EL | Exception::DATA_ABORT_CURRENT_EL => {
+                page_fault(info.fault_address)
+            }
+            _ => (Signal::SIGSEGV, info.fault_address, SI_KERNEL),
         };
         // Like Linux, only page faults report the faulting address; other
         // exceptions report the faulting instruction's.
         #[cfg(target_arch = "riscv64")]
-        let (signal, fault_address) = match info.exception {
+        let (signal, fault_address, code) = match info.exception {
             Exception::INSTRUCTION_PAGE_FAULT
             | Exception::LOAD_PAGE_FAULT
-            | Exception::STORE_PAGE_FAULT => (Signal::SIGSEGV, info.fault_address),
-            Exception::ILLEGAL_INSTRUCTION => (Signal::SIGILL, arch::pc(ctx)),
-            Exception::BREAKPOINT => (Signal::SIGTRAP, arch::pc(ctx)),
+            | Exception::STORE_PAGE_FAULT => page_fault(info.fault_address),
+            Exception::ILLEGAL_INSTRUCTION => (Signal::SIGILL, arch::pc(ctx), ILL_ILLOPN),
+            Exception::BREAKPOINT => (Signal::SIGTRAP, arch::pc(ctx), SI_KERNEL),
             Exception::INSTRUCTION_ADDRESS_MISALIGNED
             | Exception::LOAD_ADDRESS_MISALIGNED
-            | Exception::STORE_ADDRESS_MISALIGNED => (Signal::SIGBUS, arch::pc(ctx)),
+            | Exception::STORE_ADDRESS_MISALIGNED => (Signal::SIGBUS, arch::pc(ctx), BUS_ADRERR),
             // Access faults and unknown exceptions map to SIGSEGV.
-            _ => (Signal::SIGSEGV, arch::pc(ctx)),
+            _ => (Signal::SIGSEGV, arch::pc(ctx), SI_KERNEL),
         };
         // See `ExceptionInfo::bus_error`.
-        let signal = if signal == Signal::SIGSEGV && info.bus_error {
-            Signal::SIGBUS
+        let (signal, code) = if signal == Signal::SIGSEGV && info.bus_error {
+            (Signal::SIGBUS, BUS_ADRERR)
         } else {
-            signal
+            (signal, code)
         };
         self.signals.last_exception.set(*info);
-        self.force_signal_with_info(signal, false, siginfo_exception(signal, fault_address));
+        let siginfo = Siginfo {
+            signo: signal.as_i32(),
+            errno: 0,
+            code,
+            __pad: 0,
+            data: SiginfoData::new_addr(fault_address),
+        };
+        self.force_signal_with_info(signal, false, siginfo);
     }
 }
 

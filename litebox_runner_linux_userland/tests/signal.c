@@ -10,8 +10,11 @@
 #include <unistd.h>
 #include <ucontext.h>
 #include <stdint.h>
+#include <sys/mman.h>
 
-static volatile void *recover_ip = NULL;
+static void *volatile recover_ip;
+static void *volatile expected_address;
+static volatile sig_atomic_t fault_code;
 
 #if defined(__x86_64__)
 static volatile sig_atomic_t breakpoint_signal;
@@ -26,7 +29,8 @@ static void segv_handler(int sig, siginfo_t *info, void *ucontext) {
     printf("Caught signal %d (%s)\n", sig, strsignal(sig));
     if (info) {
         printf("  Fault address: %p\n", info->si_addr);
-        if (info->si_addr == (void *)0xdeadbeef) {
+        if (info->si_addr == expected_address) {
+            fault_code = info->si_code;
 #if defined(__x86_64__)
             ctx->uc_mcontext.gregs[REG_RIP] = (greg_t)recover_ip;
 #elif defined(__i386__)
@@ -44,6 +48,21 @@ static void segv_handler(int sig, siginfo_t *info, void *ucontext) {
     }
     // Not our deliberate fault; exit
     _exit(1); // Exit immediately (async-signal-safe)
+}
+
+static int check_fault(void *address, int expected_code) {
+    expected_address = address;
+    fault_code = 0;
+    recover_ip = &&after_fault;
+    (void)*(volatile char *)expected_address;
+
+after_fault:
+    if (fault_code != expected_code) {
+        fprintf(stderr, "fault at %p: expected code %d, got %d\n", address, expected_code,
+                fault_code);
+        return -1;
+    }
+    return 0;
 }
 
 int main(void) {
@@ -71,20 +90,22 @@ int main(void) {
         exit(EXIT_FAILURE);
     }
 
-    /* Capture label address for recovery */
-    void *after_fault_label = &&after_fault;
-    recover_ip = after_fault_label;
-
-    printf("About to trigger SIGSEGV...\n");
-
-    // Deliberately cause a segmentation fault
-    int *p = (int *)0xdeadbeef;
-    *p = 42;
-
-    /* We never execute the next statement directly (recovered instead) */
-    printf("This line should never be printed directly.\n");
-
-after_fault:
+    size_t page_size = (size_t)sysconf(_SC_PAGESIZE);
+    char *page = mmap(NULL, page_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (page == MAP_FAILED) {
+        perror("mmap");
+        return EXIT_FAILURE;
+    }
+    if (check_fault(page + 8, SEGV_ACCERR) != 0) {
+        return EXIT_FAILURE;
+    }
+    if (munmap(page, page_size) == -1) {
+        perror("munmap");
+        return EXIT_FAILURE;
+    }
+    if (check_fault((void *)8, SEGV_MAPERR) != 0) {
+        return EXIT_FAILURE;
+    }
     printf("Resumed after skipping faulting instruction.\n");
     printf("Test succeeded; continuing normal execution.\n");
     return 0;
