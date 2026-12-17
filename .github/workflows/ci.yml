@@ -65,6 +65,12 @@ jobs:
           (cd litebox_runner_linux_on_vm_userland && env -u RUSTFLAGS ../.github/tools/github_actions_run_cargo clippy --all-features -- -D warnings)
           (cd litebox_runner_virtio_on_vm_userland && env -u RUSTFLAGS ../.github/tools/github_actions_run_cargo clippy --no-deps --lib --bins --examples --all-features -- -F unsafe-code -D warnings)
           cargo test --locked -p litebox_runner_virtio_on_vm_userland --lib
+          # Test-only dependencies are intentional; neither belongs in a kernel build.
+          kernel_deps=$(cd litebox_runner_vm_kernel && cargo tree --locked --all-features -e normal --prefix none --color never)
+          if grep -E '^(smoltcp|litebox_runner_virtio_on_vm_userland) ' <<<"$kernel_deps"; then
+            echo 'the VM kernel must not depend on smoltcp or the userspace driver package' >&2
+            exit 1
+          fi
           # We exclude `litebox_runner_lvbs` because it requires a custom target and nightly
           # features. `build_and_test_lvbs` covers it.
           # `litebox_runner_magnetar` is the library of a Magnetar guest image, which requires a
@@ -204,6 +210,12 @@ jobs:
         run: |
           VM_MEM=6G VM_CPUS=2 QEMU_ACCEL=kvm CARGO_BUILD="$PWD/.github/tools/github_actions_run_cargo build" \
             ./dev_tools/run_linux_on_vm_userland.sh
+      - name: Exercise driver startup and failure on one CPU (KVM)
+        run: |
+          VM_CPUS=1 QEMU_ACCEL=kvm CARGO_BUILD="$PWD/.github/tools/github_actions_run_cargo build" \
+            ./dev_tools/run_linux_on_vm_userland.sh -r -t init_exit -t hello -t egress -t virtiofs -t console_flood \
+              -t vsock_driver_denied -t net_driver_denied -t console_driver_denied -t denied.virtiofs \
+              -t vsock_driver_exit -t net_driver_exit -t console_driver_exit -t exit.virtiofs
       - name: Run threaded Linux programs in a QEMU VM with stacked runners on 4 CPUs, release (KVM)
         run: |
           VM_CPUS=4 QEMU_ACCEL=kvm CARGO_BUILD="$PWD/.github/tools/github_actions_run_cargo build" \
@@ -408,7 +420,9 @@ jobs:
       - name: Run SMP Linux programs in a Cloud Hypervisor VM with stacked runners on 4 CPUs, release
         run: |
           VMM=cloud-hypervisor VM_CPUS=4 CARGO_BUILD="$PWD/.github/tools/github_actions_run_cargo build" \
-            ./dev_tools/run_linux_on_vm_userland.sh -r -t smp
+            ./dev_tools/run_linux_on_vm_userland.sh -r -t smp \
+              -t vsock_driver_denied -t console_driver_denied -t denied.virtiofs \
+              -t vsock_driver_exit -t console_driver_exit -t exit.virtiofs
 
   build_and_test_riscv64:
     name: Build and Test (RV64 Linux, QEMU user mode)

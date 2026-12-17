@@ -1878,8 +1878,9 @@ version = "0.1.0"
 dependencies = [
  "litebox_broker_core",
  "litebox_broker_protocol",
+ "litebox_common_vm_abi",
  "litebox_platform",
- "log",
+ "litebox_runner_virtio_on_vm_userland",
  "smoltcp",
  "spin 0.10.0",
 ]

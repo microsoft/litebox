@@ -57,12 +57,19 @@
 #   lifecycle: processes end in each way the other tests end theirs.
 #   writable_root: the root is writable.
 #   egress: sockets reach only the policy's destinations.
+#   *_driver_denied, denied.virtiofs: a substituted Linux runner must be
+#     stopped at its forbidden broker handshake.
+#   *_driver_exit, exit.virtiofs: the test driver exits after receiving its
+#     first request, before replying. For both failures, a required mount or
+#     console flush must fail, but network/vsock loss must not kill init.
 #   console_flood: the console keeps 4 writers' records (check_records).
 #   reflected: the kernel reflects at least 5 of a static program's syscalls,
 #     /hello's, counted from the kernel's log, as no other process runs.
 # Hooked init tests, named GROUP.CASE, also give a debug kernel the keys of
 # INIT_KARGS (see litebox_runner_vm_kernel/src/test_hooks.rs).
 #   bthread_stress: broker threads' slices of 50 us, with no grace.
+#     bthread_stress.net_driver also forces kernel
+#     entry replay while the ring-3 driver handles an external TCP echo.
 #
 # The hosted tests, only with -t, run litebox_runner_linux_userland/tests/*.c,
 # built static as /hosted/<name> (in litebox_runner_vm_kernel/tests below):
@@ -97,7 +104,8 @@
 # Under Cloud Hypervisor, the VMs run in a network namespace of the run's own,
 # made with (passwordless) sudo, where a TAP device has the guest's gateway
 # (10.0.2.1) and the echo server (10.0.2.100:7), and ICMP errors are not
-# rate-limited, as on loopback.
+# rate-limited, as on loopback. Runs limited to the cases listed in
+# needs_network omit the NIC and don't need TAP or sudo.
 #
 # With VM_CPUS above 4, the preempt test is skipped: it checks preemption
 # with 8 CPU-bound programs. With fewer than 2, the smp test is skipped: it
@@ -199,6 +207,22 @@ declare -A INIT_TESTS=([pid1]=/pid1 [init_exit]=/init_exit [writable_root]=/writ
     [bthread_stress.fork_chain]=/fork [bthread_stress.fork_many]=/fork
     [bthread_stress.net_loopback]=/net [bthread_stress.virtiofs]=/share)
 
+INIT_TESTS[bthread_stress.net_driver]=/net
+
+# Only these boots override a single driver ELF in the outer archive.
+declare -A denied_driver=([console_driver_denied]=console [net_driver_denied]=net
+    [vsock_driver_denied]=vsock [denied.virtiofs]=fs)
+declare -A exiting_driver=([console_driver_exit]=console [net_driver_exit]=net
+    [vsock_driver_exit]=vsock [exit.virtiofs]=fs)
+INIT_TESTS[console_driver_denied]=/hello
+INIT_TESTS[console_driver_exit]=/hello
+INIT_TESTS[net_driver_denied]=/net_driver_denied
+INIT_TESTS[net_driver_exit]=/net_driver_exit
+INIT_TESTS[vsock_driver_denied]=/vsock_driver_denied
+INIT_TESTS[vsock_driver_exit]=/vsock_driver_denied
+INIT_TESTS[denied.virtiofs]=/hello
+INIT_TESTS[exit.virtiofs]=/hello
+
 # Only with -t (see the header).
 HOSTED=(hosted hosted_dedicated hosted_init hosted_unlisted)
 
@@ -229,6 +253,7 @@ declare -A INIT_KARGS=(
     [bthread_stress.fork_chain]="litebox.init.args=chain,48 $stress"
     [bthread_stress.fork_many]="litebox.init.args=many,100 $stress"
     [bthread_stress.net_loopback]="litebox.init.args=loopback $stress"
+    [bthread_stress.net_driver]="litebox.init.args=external,10.0.2.100,7 litebox.replay=1 $stress"
     [bthread_stress.virtiofs]="$stress"
 )
 
@@ -243,7 +268,7 @@ skip_reason() {
         preempt) [[ $VM_CPUS -le 4 ]] || echo "more CPUs than its preemption checks allow" ;;
         smp) [[ $VM_CPUS -ge 2 ]] || echo "needs threads running at once" ;;
         highmem) [[ $VM_MIB -ge 4096 ]] || echo "needs VM_MEM of at least 4G" ;;
-        virtiofs | bthread_stress.virtiofs | image) [[ -n $VIRTIOFSD ]] || echo "needs virtiofsd, not found ($virtiofsd_wanted)" ;;
+        virtiofs | *.virtiofs | image) [[ -n $VIRTIOFSD ]] || echo "needs virtiofsd, not found ($virtiofsd_wanted)" ;;
     esac
 }
 
@@ -394,12 +419,16 @@ EOF
         [[ ${#tests[@]} -ne 0 ]] || exit 0
     fi
 fi
-client_tests=0
+needs_vsock=0
+driver_targets=(--bins)
 for t in "${tests[@]}"; do
-    [[ -n ${INIT_TESTS[$t]:-} || $t == hosted_init ]] || client_tests=1
+    if [[ (-z ${INIT_TESTS[$t]:-} && $t != hosted_init) || $t == vsock_driver_* ]]; then
+        needs_vsock=1
+    fi
+    [[ -z ${exiting_driver[$t]:-} ]] || driver_targets=(--bins --example exit_on_request)
 done
-if [[ $VMM == qemu && $client_tests -ne 0 ]] && ! command -v "$VHOST_DEVICE_VSOCK" >/dev/null; then
-    echo "error: no $VHOST_DEVICE_VSOCK, which the tests with a programs.json need" >&2
+if [[ $VMM == qemu && $needs_vsock -ne 0 ]] && ! command -v "$VHOST_DEVICE_VSOCK" >/dev/null; then
+    echo "error: no $VHOST_DEVICE_VSOCK for the selected vsock tests" >&2
     exit 2
 fi
 # Whether the hybrid vsock may pass the guest's half-close on (Cloud
@@ -407,6 +436,19 @@ fi
 half_close=0
 if [[ $VMM == cloud-hypervisor ]]; then
     half_close=1
+fi
+# Console and filesystem tests do not need Ethernet.
+needs_network() {
+    local name
+    for name in "${tests[@]}"; do
+        case $name in
+            init_exit | hello | net | vsock | vsock_listen | vsock_hybrid | vsock_driver_* | virtiofs | *.virtiofs | image | console | console_busy | console_flood | console_driver_*) ;;
+            *) return 0 ;;
+        esac
+    done
+    return 1
+}
+if [[ $VMM == cloud-hypervisor ]] && needs_network; then
     ns=litebox$$
     sudo -n ip netns add "$ns" ||
         { echo "error: Cloud Hypervisor's network needs passwordless sudo (see the header)" >&2; exit 2; }
@@ -446,7 +488,7 @@ echo "[*] building VM kernel, Linux runner and virtio drivers ($profile)"
 (cd "$USERLAND_DIR" && env -u RUSTFLAGS $CARGO_BUILD "${cargo_flags[@]}")
 driver_dir="$REPO_DIR/litebox_runner_virtio_on_vm_userland"
 # shellcheck disable=SC2086 # CARGO_BUILD is a command line
-(cd "$driver_dir" && env -u RUSTFLAGS $CARGO_BUILD "${cargo_flags[@]}" --bins)
+(cd "$driver_dir" && env -u RUSTFLAGS $CARGO_BUILD "${cargo_flags[@]}" "${driver_targets[@]}")
 driver_out="$(target_dir "$driver_dir")/x86_64-unknown-none/$profile"
 build_guest_service_and_client "$profile" "${cargo_flags[@]}"
 # The image test's LocalFs run's (see the header).
@@ -619,7 +661,15 @@ pack_payload() {
     cp "$USERLAND" "$WORK/$1/linux-runner.elf"
     [[ $2 == "$WORK/$1/rootfs.tar" ]] || cp "$2" "$WORK/$1/rootfs.tar"
     local payload=(linux-runner.elf rootfs.tar)
+    local driver=${denied_driver[$1]:-${exiting_driver[$1]:-}}
+    if [[ -n $driver ]]; then
+        local substitute=$USERLAND
+        [[ -z ${exiting_driver[$1]:-} ]] || substitute=$driver_out/examples/exit_on_request
+        cp "$substitute" "$WORK/$1/virtio-$driver.elf"
+        payload+=("virtio-$driver.elf")
+    fi
     local policy="$TESTS_DIR/$1.policy.txt"
+    [[ $1 != bthread_stress.net_driver ]] || policy="$TESTS_DIR/net_external.policy.txt"
     [[ $1 != hosted_dedicated ]] || policy=$HOSTED_DEDICATED_POLICY
     if [[ -f $policy ]]; then
         cp "$policy" "$WORK/$1/policy"
@@ -661,7 +711,7 @@ network_args() {
             echo -netdev user,id=n0,net=10.0.2.0/24,host=10.0.2.1,restrict=on,guestfwd=tcp:10.0.2.100:7-cmd:cat \
                 -device virtio-net-pci,netdev=n0,disable-legacy=on
             ;;
-        cloud-hypervisor) echo --net tap=tap0 ;;
+        cloud-hypervisor) if [[ ${#netns[@]} -ne 0 ]]; then echo --net tap=tap0; fi ;;
     esac
 }
 
@@ -791,6 +841,7 @@ start_host_servers() {
 run_clients() {
     local host='' servers='' servers_in
     wait_vsock_started "$1" || return 1
+    # Connecting can itself be what starts the driver; check it after the run.
     if [[ $1 == hosted_dedicated && -s "$WORK/hosted_dedicated.servers" ]]; then
         start_host_servers "$1" || return 1
     fi
@@ -916,10 +967,70 @@ print(next(r["expect_stdout"] for r in json.load(open(sys.argv[1])) if r["argv"]
         "$TESTS_DIR/virtiofs.json"
 }
 
+# Check both the reason the driver stopped and the result at its caller.
+check_driver_failure() {
+    local log="$WORK/$1.log" console="$WORK/$1.console" driver=$2
+    local reason='call not allowed by the lockdown: BrokerHandshake'
+    [[ -z ${exiting_driver[$1]:-} ]] || reason='process ended: Exited(73),'
+    if [[ $(grep -cF "[litebox] loaded virtio-$driver.elf" "$log") != 1 ]] ||
+        ! grep -qF "$reason" "$log" || grep -qF "ring-3 virtio-$driver driver started" "$log"; then
+        echo "expected one $driver load, $reason and no driver reply"
+        return 1
+    fi
+    case $driver in
+        console) grep -qF '[litebox] init exit status: console driver failed' "$log" &&
+            grep -qF "$EXIT_FAILURE" "$log" && [[ ! -s $console ]] ;;
+        fs) grep -qF 'connecting to the share share: FUSE:' "$log" &&
+            grep -qF "$EXIT_FAILURE" "$log" && ! grep -qF 'loaded virtio-console.elf' "$log" &&
+            [[ ! -s $console ]] ;;
+        net | vsock) grep -qF '[litebox] init exit status: exited 0' "$log" &&
+            grep -qF '[litebox] ring-3 virtio-console driver started' "$log" &&
+            grep -qF "$EXIT_SUCCESS" "$log" && printf 'alive\n' | cmp -s - "$console" ;;
+        *) return 1 ;;
+    esac || { echo "unexpected outcome after $driver failure"; return 1; }
+}
+
 # Shows boot $1's output, and checks what only its kernel can (see the
 # header); for an init test, that init exited 0.
 check_boot() {
     show_output "$1"
+    local driver=${denied_driver[$1]:-${exiting_driver[$1]:-}}
+    if [[ -n $driver ]]; then
+        check_driver_failure "$1" "$driver"
+        return
+    fi
+    # QEMU always attaches a quiet NIC. Vsock and console interrupts share
+    # its vector but must not start it. A live TAP can receive real traffic.
+    if [[ $VMM == qemu || ${#netns[@]} -eq 0 ]]; then
+        local expected=''
+        case $1 in
+            hello | net) expected=virtio-vsock.elf ;;
+            console_flood) expected=virtio-console.elf ;;
+        esac
+        if [[ $1 == init_exit || -n $expected ]] &&
+            [[ $(awk '/^\[litebox\] loaded virtio-/ { sub(/\r$/, ""); print $3 }' "$WORK/$1.log") != "$expected" ]]; then
+            echo "unexpected driver activation for $1"
+            return 1
+        fi
+    fi
+    if [[ $1 == console_flood || -s "$WORK/$1.console" ]]; then
+        grep -qF '[litebox] ring-3 virtio-console driver started' "$WORK/$1.log" ||
+            { echo "no successful ring-3 console submission"; return 1; }
+    fi
+    if [[ -z ${INIT_TESTS[$1]:-} ]]; then
+        grep -qF '[litebox] ring-3 virtio-vsock driver started' "$WORK/$1.log" ||
+            { echo "no successful ring-3 virtio-vsock submission"; return 1; }
+    fi
+    if [[ -n $share ]]; then
+        grep -qF '[litebox] ring-3 virtio-fs driver started' "$WORK/$1.log" ||
+            { echo "no successful ring-3 FUSE exchange"; return 1; }
+    fi
+    if [[ $1 == net_external || $1 == egress || $1 == bthread_stress.net_driver ]]; then
+        grep -qF '[litebox] ring-3 network stack active' "$WORK/$1.log" ||
+            { echo "no network stack reply"; return 1; }
+        grep -qF '[litebox] ring-3 virtio-net driver started' "$WORK/$1.log" ||
+            { echo "no successful ring-3 virtio-net submission"; return 1; }
+    fi
     if [[ -n ${INIT_TESTS[$1]:-} ]]; then
         grep -qF '[litebox] init exit status: exited 0' "$WORK/$1.log" ||
             { echo "no exit status 0 of init in the log"; return 1; }
@@ -1084,6 +1195,15 @@ for test in "${tests[@]}"; do
         fi
         pack_payload "$test" "$WORK/$test/rootfs.tar"
         kernel_args="litebox.init=${INIT_TESTS[$test]}${INIT_KARGS[$test]:+ ${INIT_KARGS[$test]}}"
+        driver=${denied_driver[$test]:-${exiting_driver[$test]:-}}
+        if [[ -n $driver ]]; then
+            expected_failure=
+            [[ $driver != console && $driver != fs ]] || expected_failure=1
+            [[ $driver != vsock ]] || start_vsock "$test"
+            guest_failure_expected=$expected_failure LITEBOX_LOG=debug boot "$test" "$WORK/$test.tar"
+            [[ $driver != vsock ]] || stop_vsock
+            continue
+        fi
         if [[ $test == reflected ]]; then
             counted=1 min_reflected=5 replay=
             LITEBOX_LOG=$counted_log boot "$test" "$WORK/$test.tar"

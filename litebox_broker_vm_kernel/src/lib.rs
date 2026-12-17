@@ -15,7 +15,7 @@
 //! Timers are on the kernel clock. IPv4 TCP and UDP
 //! sockets are `litebox_broker_net`'s, which mediates their traffic:
 //! between runner processes directly, and, with the runner's [`Network`]
-//! device ([`Config::network`]), to the outside on smoltcp, as
+//! device ([`Config::network`]), to the outside through ring-3 smoltcp, as
 //! [`Config::socket_policy`] allows.
 //! With the runner's socket device ([`Config::vsock`]), vsock sockets are
 //! [`litebox_broker_core::vsock_socket::transport`]'s; without it, they
@@ -139,7 +139,7 @@ use litebox_platform_vm_kernel::preempt::KernelMutex;
 use litebox_platform_vm_kernel::{Instant, PinnedUserPages, VmKernel, cpu};
 
 use litebox_broker_core::vsock_socket::transport::{VsockTransport, VsockTransportProvider};
-use litebox_broker_net::{Network, SmoltcpSocketProvider};
+use litebox_broker_net::{NetworkSocketProvider, channels::Service as Network};
 
 use memory::{PinnedControlRing, UserSharedMemory};
 use readiness::KernelReadiness;
@@ -216,7 +216,7 @@ struct BrokerState {
     platform: &'static VmKernel,
     stdio: Arc<ConsoleStdio>,
     timers: Arc<KernelTimers>,
-    sockets: Arc<SmoltcpSocketProvider>,
+    sockets: Arc<NetworkSocketProvider>,
     /// With [`Config::vsock`].
     vsock: Option<Arc<VsockTransportProvider<Instant>>>,
     runtime: Arc<Runtime>,
@@ -271,7 +271,7 @@ impl Broker {
             config.wall_clock,
             deadline.clone(),
         ));
-        let sockets = Arc::new(SmoltcpSocketProvider::new(
+        let sockets = Arc::new(NetworkSocketProvider::new(
             providers::LIMITS.max_sockets,
             providers::LIMITS.max_sockets_per_process,
             timers.clone(),

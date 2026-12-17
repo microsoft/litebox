@@ -32,6 +32,7 @@ mod console_driver;
 mod devices;
 mod fs_driver;
 mod init;
+mod net_driver;
 mod payload;
 #[cfg(debug_assertions)]
 mod self_check;
@@ -119,6 +120,13 @@ fn kernel_main(kernel: Kernel) -> ! {
     if let (Some(image), Some(endpoint)) = (images.console, devices.console_driver()) {
         waiting.push(init::Driver {
             name: console_driver::IMAGE,
+            image,
+            endpoint,
+        });
+    }
+    if let (Some(image), Some(endpoint)) = (images.net, devices.net_driver.as_ref()) {
+        waiting.push(init::Driver {
+            name: net_driver::IMAGE,
             image,
             endpoint,
         });

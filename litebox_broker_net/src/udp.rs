@@ -14,11 +14,10 @@
 //! ICMP errors about datagrams to the peer (e.g., port unreachable) become
 //! the socket's pending error, as on Linux.
 
+use super::{Kind, Sockets, Stack, is_broadcast, zeroed};
 use alloc::collections::VecDeque;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::net::SocketAddrV4;
-use core::time::Duration;
 use litebox_broker_core::socket::{
     GUEST_IPV4_ADDRESS, GuestSocketBinding, PlatformConnectError, PlatformDatagramReceive,
     PlatformSocketStatus, is_internal_socket_address, normalize_socket_destination,
@@ -30,26 +29,14 @@ use litebox_broker_protocol::socket::{
     SocketOutcome,
 };
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
-use smoltcp::iface::SocketHandle;
-use smoltcp::socket::udp::{self, PacketBuffer, PacketMetadata, UdpMetadata};
-use smoltcp::wire::{IpEndpoint, IpListenEndpoint};
 
-use super::{Kind, Sockets, Stack, is_broadcast, socket_address, zeroed};
-
+/// Outstanding send tickets per external socket, including empty datagrams.
 pub(super) const PACKETS: usize = 32;
 
 /// The smoltcp socket's payload buffers, per direction: room for the
 /// largest datagram.
 pub(super) const EXTERNAL_PAYLOAD: usize = 64 * 1024;
 const _: () = assert!(EXTERNAL_PAYLOAD >= MAX_UDP_DATAGRAM_SIZE as usize);
-
-/// How long datagrams may wait in smoltcp's queue without one going out
-/// (e.g., to a neighbor that does not answer ARP) before they are dropped,
-/// as Linux drops what waits for a neighbor after its three solicitations,
-/// a second apart (`mcast_solicit`, `retrans_time`). smoltcp would keep
-/// them, and the socket, waiting for good.
-const UNSENT_TIMEOUT: Duration = Duration::from_secs(3);
-
 /// The socket's receive queue's bounds, as the userland broker's: in all,
 /// and from any one guest process.
 const MAX_RECEIVED: usize = 64;
@@ -71,14 +58,13 @@ struct Datagram {
 
 pub(super) struct Udp {
     binding: Option<GuestSocketBinding>,
-    external: Option<SocketHandle>,
+    /// A wildcard bind reserves its budget without allocating packet buffers.
+    reserved: Option<SocketAddrV4>,
+    channel: Option<u64>,
     peer: Option<SocketAddrV4>,
-    /// A send found no room in smoltcp's queue for a datagram of this size:
-    /// not writable until there is (see [`fits`]).
+    /// A send found no room in the channel for a datagram of this size:
+    /// not writable until there is room.
     blocked: Option<usize>,
-    /// Since when nothing in smoltcp's queue went out, and how much it held
-    /// then (see [`UNSENT_TIMEOUT`]).
-    unsent: Option<(Duration, usize)>,
     /// Datagrams to receive, oldest first, and their total size.
     received: VecDeque<Datagram>,
     received_bytes: usize,
@@ -92,34 +78,14 @@ pub(super) struct Udp {
     contacted: Vec<SocketAddrV4>,
 }
 
-/// Whether `socket` surely takes a datagram of `size`: a free packet slot,
-/// and payload room even if the datagram must wrap around the buffer's end
-/// (which smoltcp pads, and cannot otherwise tell).
-fn fits(socket: &udp::Socket, size: usize) -> bool {
-    let queued = socket.send_queue();
-    let free = socket.payload_send_capacity() - queued;
-    socket.can_send() && (queued == 0 || free >= 2 * size)
-}
-
-/// Out of memory fails rather than panics.
-fn new_socket(payload: usize) -> BrokerResult<udp::Socket<'static>> {
-    let buffer = || -> BrokerResult<PacketBuffer<'static>> {
-        Ok(PacketBuffer::new(
-            vec![PacketMetadata::EMPTY; PACKETS],
-            zeroed(payload)?,
-        ))
-    };
-    Ok(udp::Socket::new(buffer()?, buffer()?))
-}
-
 impl Udp {
     pub(super) fn new() -> Self {
         Self {
             binding: None,
-            external: None,
+            reserved: None,
+            channel: None,
             peer: None,
             blocked: None,
-            unsent: None,
             received: VecDeque::new(),
             received_bytes: 0,
             pending_error: None,
@@ -129,8 +95,7 @@ impl Udp {
         }
     }
 
-    /// Fails, leaving the socket unbound, if the stack's memory budget (see
-    /// `MAX_BUFFER_BYTES`), or memory, has no room for its buffers.
+    /// Reserve space within the stack's memory budget at bind time.
     pub(super) fn bind(
         &mut self,
         sockets: &mut Sockets,
@@ -142,22 +107,29 @@ impl Udp {
         }
         let address = binding.local_address();
         if has_network && (binding.is_wildcard() || *address.ip() == GUEST_IPV4_ADDRESS) {
+            // Retired senders don't own a binding. Cancel any remaining
+            // work on this port before reserving it for the new socket.
+            sockets.channels.reuse_udp_port(address.port());
             if sockets.room() < 2 * EXTERNAL_PAYLOAD {
                 return Err(BrokerError::OutOfMemory);
             }
-            let mut socket = new_socket(EXTERNAL_PAYLOAD)?;
-            let endpoint = if binding.is_wildcard() {
-                IpListenEndpoint::from(address.port())
-            } else {
-                IpListenEndpoint::from(address)
-            };
-            socket
-                .bind(endpoint)
-                .expect("a new socket with a nonzero port can bind");
-            self.external = Some(sockets.set.add(socket));
+            sockets.queued += 2 * EXTERNAL_PAYLOAD;
+            self.reserved = Some(address);
         }
         self.binding = Some(binding);
         Ok(SocketOutcome::Completed(address))
+    }
+
+    fn activate(&mut self, sockets: &mut Sockets, id: u64) -> BrokerResult<()> {
+        if let Some(endpoint) = self.reserved
+            && self.channel.is_none()
+        {
+            sockets
+                .channels
+                .bind(id, SocketAddrV4::new(GUEST_IPV4_ADDRESS, endpoint.port()))?;
+            self.channel = Some(id);
+        }
+        Ok(())
     }
 
     /// Whether the guest datagrams sent to `destination` are this socket's.
@@ -231,65 +203,6 @@ impl Udp {
         Ok(())
     }
 
-    /// Queues what arrived from outside, as `room` in the memory budget
-    /// allows; the rest waits in smoltcp's queue. What the socket would not
-    /// receive is dropped, as from guest sockets.
-    pub(super) fn sift(&mut self, sockets: &mut Sockets, room: &mut usize) {
-        let Some(handle) = self.external else {
-            return;
-        };
-        loop {
-            let socket = sockets.udp(handle);
-            let Ok((payload, meta)) = socket.peek() else {
-                break;
-            };
-            let source = socket_address(meta.endpoint);
-            let wanted = payload.len() <= MAX_UDP_DATAGRAM_SIZE as usize
-                && !self.read_shutdown
-                && normalize_socket_destination(source) == Ok(source)
-                && self
-                    .peer
-                    .map_or(self.contacted.contains(&source), |peer| peer == source);
-            if wanted {
-                if !self.has_room(payload.len(), None) || payload.len() > *room {
-                    break;
-                }
-                let mut data = Vec::new();
-                if data.try_reserve_exact(payload.len()).is_err() {
-                    break;
-                }
-                data.extend_from_slice(payload);
-                *room -= data.len();
-                sockets.queued += data.len();
-                self.received_bytes += data.len();
-                self.received.push_back(Datagram {
-                    data,
-                    source,
-                    process: None,
-                });
-            }
-            let _ = sockets.udp(handle).recv();
-        }
-    }
-
-    /// An ICMP error about a datagram from `source` to `destination`: the
-    /// socket's error if it is the one connected so, as Linux matches it.
-    pub(super) fn destination_error(
-        &mut self,
-        source: SocketAddrV4,
-        destination: SocketAddrV4,
-        error: SocketError,
-    ) {
-        let sent = self
-            .binding
-            .as_ref()
-            .and_then(|binding| binding.source_address_for_destination(destination))
-            == Some(source);
-        if self.external.is_some() && self.peer == Some(destination) && sent {
-            self.pending_error = Some(error);
-        }
-    }
-
     /// Where a datagram to `destination` goes from: its source, or why it
     /// cannot be sent.
     fn source_for(&self, destination: SocketAddrV4) -> Result<SocketAddrV4, SocketError> {
@@ -299,7 +212,7 @@ impl Udp {
             .and_then(|binding| binding.source_address_for_destination(destination))
             .ok_or(SocketError::InvalidArgument)?;
         if !is_internal_socket_address(destination) {
-            if self.external.is_none() {
+            if self.reserved.is_none() {
                 return Err(SocketError::NetworkUnreachable);
             }
             // As Linux without `SO_BROADCAST`: EACCES.
@@ -314,37 +227,22 @@ impl Udp {
         &mut self,
         sockets: &mut Sockets,
         data: &dyn WriteBuffer,
-        source: SocketAddrV4,
         destination: SocketAddrV4,
     ) -> BrokerResult<SocketOutcome<usize>> {
-        let handle = self.external.ok_or(BrokerError::Internal)?;
-        // smoltcp cannot take back a datagram it has queued, so the payload is
-        // staged first: one whose copy faults is not sent.
-        let mut payload = zeroed(data.len())?;
-        data.copy_to_slice_at(0, &mut payload)?;
-        let mut meta = UdpMetadata::from(IpEndpoint::from(destination));
-        meta.local_address = Some((*source.ip()).into());
-        match sockets.udp(handle).send_slice(&payload, meta) {
-            Ok(()) => {
-                self.blocked = None;
-                Ok(SocketOutcome::Completed(data.len()))
-            }
-            Err(udp::SendError::BufferFull) => {
-                // Writable again once it fits, which publishes the change.
-                self.blocked = Some(data.len());
-                Err(BrokerError::WouldBlock)
-            }
-            Err(udp::SendError::Unaddressable) => {
-                Ok(SocketOutcome::Failed(SocketError::InvalidArgument))
-            }
+        if let Some(id) = self.channel {
+            let mut payload = zeroed(data.len())?;
+            data.copy_to_slice_at(0, &mut payload)?;
+            let result = sockets.channels.send_datagram(id, destination, payload);
+            self.blocked = matches!(result, Err(BrokerError::WouldBlock)).then_some(data.len());
+            return result.map(|()| SocketOutcome::Completed(data.len()));
         }
+        Err(BrokerError::Internal)
     }
 
     /// The oldest datagram received (which a peek leaves for the next
     /// receive), or the pending error, which this consumes.
     ///
-    /// The stack sifted what arrived as it last ran, which it does after
-    /// every operation.
+    /// The last broker poll filtered external messages by peer.
     pub(super) fn receive_from(
         &mut self,
         sockets: &mut Sockets,
@@ -408,81 +306,71 @@ impl Udp {
         }
     }
 
-    /// Drops what waited in smoltcp's queue for [`UNSENT_TIMEOUT`] without
-    /// any of it going out. (Received datagrams still in smoltcp's queue,
-    /// which the socket's had no room for, go too.)
-    fn drop_unsent(&mut self, sockets: &mut Sockets, now: Duration) {
-        let Some(handle) = self.external else {
-            return;
-        };
-        let socket = sockets.udp(handle);
-        // Empty datagrams take a packet slot each, but no payload: smoltcp
-        // shows them only once they fill the queue. Fewer wait unseen, but
-        // a datagram behind them, with a payload, is seen.
-        let queued = socket.send_queue();
-        let waiting = queued != 0 || !socket.can_send();
-        self.unsent = match self.unsent {
-            _ if !waiting => None,
-            Some((since, before)) if queued >= before => Some((since, queued)),
-            _ => Some((now, queued)),
-        };
-        if self
-            .unsent
-            .is_some_and(|(since, _)| now >= since.saturating_add(UNSENT_TIMEOUT))
+    pub(super) fn readiness(&mut self, sockets: &mut Sockets) -> ReadinessFlags {
+        if let Some(id) = self.channel
+            && let Some(u) = sockets.channels.udp(id)
         {
-            // Taken out of the set and put back, without reallocating: smoltcp
-            // keeps a socket's wait for its neighbor until it next sends,
-            // asking to be polled at once until then.
-            let endpoint = socket.endpoint();
-            let smoltcp::socket::Socket::Udp(mut socket) = sockets.set.remove(handle) else {
-                unreachable!("a UDP socket");
-            };
-            socket.close();
-            socket.bind(endpoint).expect("the endpoint it was bound to");
-            self.external = Some(sockets.set.add(socket));
-            self.unsent = None;
-            self.blocked = None;
+            for (peer, code) in u.errors.drain(..) {
+                if self.peer == Some(peer)
+                    && !is_internal_socket_address(peer)
+                    && let Some(error) = super::udp_errno(code)
+                {
+                    self.pending_error = Some(error);
+                }
+            }
+            if core::mem::take(&mut u.failure_pending) {
+                self.blocked = None;
+                self.pending_error = Some(SocketError::NetworkUnreachable);
+            }
+            if self.blocked.is_some_and(|n| u.room(n)) {
+                self.blocked = None;
+            }
+            if let Some((source, data)) = u.rx.pop_front()
+                && !is_internal_socket_address(source)
+                && normalize_socket_destination(source) == Ok(source)
+                && self
+                    .peer
+                    .map_or(self.contacted.contains(&source), |peer| peer == source)
+                && !self.read_shutdown
+                && self.has_room(data.len(), None)
+                && data.len() <= sockets.room()
+            {
+                self.received_bytes += data.len();
+                sockets.queued += data.len();
+                self.received.push_back(Datagram {
+                    data,
+                    source,
+                    process: None,
+                });
+            }
         }
-    }
-
-    pub(super) fn readiness(&mut self, sockets: &mut Sockets, now: Duration) -> ReadinessFlags {
-        self.drop_unsent(sockets, now);
         let mut flags = ReadinessFlags::default();
-        // The stack sifted what arrived. Anything still in smoltcp waits for
-        // room: in the socket's queue (then not empty), or in the stack's
-        // memory budget (sifted once there is).
         if self.read_shutdown || !self.received.is_empty() {
             flags = flags | ReadinessFlags::READ;
         }
         if self.pending_error.is_some() {
             flags = flags | ReadinessFlags::ERROR;
         }
-        if let Some(size) = self.blocked
-            && self
-                .external
-                .is_none_or(|handle| fits(sockets.udp(handle), size))
-        {
-            self.blocked = None;
-        }
-        // Guest datagrams are delivered, or dropped, at once: only smoltcp's
-        // queue can be full.
         if !self.write_shutdown && self.blocked.is_none() {
             flags = flags | ReadinessFlags::WRITE;
         }
         flags
     }
 
-    pub(super) fn retire(self, sockets: &mut Sockets) {
-        sockets.queued -= self.received_bytes;
-        if let Some(handle) = self.external {
-            sockets.set.remove(handle);
+    pub(super) fn retire(self, stack: &mut Stack) {
+        stack.sockets.queued -= self.received_bytes;
+        if let Some(id) = self.channel {
+            stack.sockets.channels.close(id, false, stack.now());
+        }
+        if self.reserved.is_some() {
+            stack.sockets.queued -= 2 * EXTERNAL_PAYLOAD;
         }
     }
 }
 
 impl Stack {
     fn udp_entry(&mut self, id: u64) -> BrokerResult<&mut Udp> {
-        match &mut self.entries.get_mut(&id).ok_or(BrokerError::Internal)?.kind {
+        match &mut self.entries.get_mut(id).ok_or(BrokerError::Internal)?.kind {
             Kind::Udp(udp) => Ok(udp),
             Kind::Tcp(_) => Err(BrokerError::Internal),
         }
@@ -507,7 +395,7 @@ impl Stack {
         let Some(super::Entry {
             kind: Kind::Udp(udp),
             ..
-        }) = self.entries.get_mut(&id)
+        }) = self.entries.get_mut(id)
         else {
             return Err(BrokerError::Internal);
         };
@@ -530,14 +418,27 @@ impl Stack {
                 SocketError::ConnectionRefused,
             ));
         }
-        let udp = self
-            .udp_entry(id)
-            .map_err(PlatformConnectError::PeerUnchanged)?;
+        let (Kind::Udp(udp), sockets) = self
+            .parts(id)
+            .map_err(PlatformConnectError::PeerUnchanged)?
+        else {
+            return Err(PlatformConnectError::PeerUnchanged(BrokerError::Internal));
+        };
         if udp.binding.is_none() {
             return Err(PlatformConnectError::PeerUnchanged(BrokerError::Internal));
         }
         if let Err(error) = udp.source_for(destination) {
             return Ok(SocketConnectionStatus::Failed(error));
+        }
+        let external = !is_internal_socket_address(destination);
+        if external {
+            if sockets.channels.failed {
+                return Ok(SocketConnectionStatus::Failed(
+                    SocketError::NetworkUnreachable,
+                ));
+            }
+            udp.activate(sockets, id)
+                .map_err(PlatformConnectError::PeerUnchanged)?;
         }
         udp.peer = Some(destination);
         udp.contacted.clear();
@@ -550,7 +451,7 @@ impl Stack {
         data: &dyn WriteBuffer,
         destination: Option<SocketAddrV4>,
     ) -> BrokerResult<SocketOutcome<usize>> {
-        let process = self.entries.get(&id).ok_or(BrokerError::Internal)?.process;
+        let process = self.entries.get(id).ok_or(BrokerError::Internal)?.process;
         let udp = self.udp_entry(id)?;
         let Some(destination) = destination.or(udp.peer) else {
             return Ok(SocketOutcome::Failed(SocketError::NotConnected));
@@ -571,13 +472,17 @@ impl Stack {
             return Ok(SocketOutcome::Failed(error));
         }
         if !is_internal_socket_address(destination) {
+            if self.sockets.channels.failed {
+                return Ok(SocketOutcome::Failed(SocketError::NetworkUnreachable));
+            }
             let Some(super::Entry {
                 kind: Kind::Udp(udp),
                 ..
-            }) = self.entries.get_mut(&id)
+            }) = self.entries.get_mut(id)
             else {
                 return Err(BrokerError::Internal);
             };
+            udp.activate(&mut self.sockets, id)?;
             // An unconnected socket takes the replies of those it sent to most recently. One it
             // evicts stays evicted even if the send fails.
             let mut added = false;
@@ -596,7 +501,7 @@ impl Stack {
                     added = true;
                 }
             }
-            let sent = udp.send_external(&mut self.sockets, data, source, destination);
+            let sent = udp.send_external(&mut self.sockets, data, destination);
             if added && !matches!(sent, Ok(SocketOutcome::Completed(_))) {
                 udp.contacted.pop();
             }
@@ -608,7 +513,7 @@ impl Stack {
         let Some(super::Entry {
             kind: Kind::Udp(receiver),
             ..
-        }) = self.entries.get_mut(&receiver)
+        }) = self.entries.get_mut(receiver)
         else {
             return Err(BrokerError::Internal);
         };

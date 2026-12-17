@@ -39,7 +39,7 @@ use core::time::Duration;
 use litebox_broker_core::fs::fuse::transport as fuse;
 use litebox_broker_core::stdio::StdioOutputStream;
 use litebox_broker_core::vsock_socket::transport::{ConnectionId, VsockTransport};
-use litebox_broker_net::Network;
+use litebox_broker_net::channels::Service as Network;
 use litebox_broker_protocol::vsock_socket::VsockPort;
 use litebox_broker_vm_kernel::Events;
 use litebox_broker_vm_kernel::stdio::Console;
@@ -50,12 +50,12 @@ use litebox_hal::devices::{
 use litebox_hal::interrupt::{LocalApic, SPURIOUS_VECTORS, StartupIpi};
 use litebox_hal::virtio::Discovery;
 use litebox_hal::virtio::fs::Shared as FuseShared;
+use litebox_hal::virtio::net::mediated::MediatedNet;
 use litebox_hal::virtio::vsock::mediated::queues::MediatedVsock;
 use litebox_platform::buffer::RawBytes;
 use litebox_platform::time::{Instant as _, TimeProvider as _};
 use litebox_platform_vm_kernel::cpu::{self, CpuId, InterruptController, Ipi, MAX_CPUS};
 use litebox_platform_vm_kernel::kthread::{self, Prepared, WaitQueue};
-use litebox_platform_vm_kernel::preempt::{KernelMutex, KernelMutexGuard};
 use litebox_platform_vm_kernel::{Handled, Instant, VmKernel};
 use litebox_shim_vm_kernel::ProcessTimer;
 
@@ -108,13 +108,13 @@ pub const VSOCK_STARTED: &str = "[litebox] vsock device started";
 
 pub struct Devices {
     pub(crate) platform: &'static VmKernel,
+    pub(crate) net_driver: Option<crate::net_driver::Proxy>,
     pub(crate) vsock_driver: Option<Arc<crate::vsock_driver::Proxy>>,
     apic: LocalApic,
     clock: Clock,
     console: Option<crate::console_driver::Proxy>,
     /// Whether the console interrupts; else it is polled.
     console_interrupts: bool,
-    network: Option<KernelMutex<NetworkDevice>>,
     /// Whether the network device interrupts; else it is polled.
     network_interrupts: bool,
     /// Whether the socket device interrupts; else it is polled.
@@ -158,13 +158,13 @@ impl Devices {
         let console_interrupts = console
             .as_ref()
             .is_some_and(litebox_hal::virtio::console::mediated::MediatedConsole::interrupts);
-        let network = match NetworkDevice::probe(platform, target) {
-            Ok(device) => device,
-            Err(error) => {
+        let network = images.net.and_then(|_| {
+            NetworkDevice::probe_mediated(platform, target, discovery).unwrap_or_else(|error| {
                 litebox_util_log::warn!(error:% = error; "network device unusable");
                 None
-            }
-        };
+            })
+        });
+        let network_interrupts = network.as_ref().is_some_and(MediatedNet::interrupts);
         let vsock = images.vsock.and_then(|_| {
             VsockDevice::probe_mediated(platform, target, discovery).unwrap_or_else(|error| {
                 litebox_util_log::warn!(error:% = error; "vsock device unusable");
@@ -177,8 +177,8 @@ impl Devices {
             apic,
             clock,
             console_interrupts,
-            network_interrupts: network.as_ref().is_some_and(NetworkDevice::interrupts),
-            network: network.map(KernelMutex::new),
+            network_interrupts,
+            net_driver: network.map(crate::net_driver::Proxy::new),
             vsock_interrupts,
             vsock_driver: vsock.map(|device| Arc::new(crate::vsock_driver::Proxy::new(device))),
             armed: [const { AtomicU64::new(ARMED_UNKNOWN) }; MAX_CPUS],
@@ -222,14 +222,7 @@ impl Devices {
 
     /// The network device, if any, for the broker's sockets.
     pub fn network(&'static self) -> Option<&'static dyn Network> {
-        self.network.is_some().then_some(self)
-    }
-
-    fn network_device(&self) -> KernelMutexGuard<'_, NetworkDevice> {
-        self.network
-            .as_ref()
-            .expect("the broker has a network only with a device")
-            .lock()
+        self.net_driver.as_ref().map(|proxy| proxy as &dyn Network)
     }
 
     /// The socket device, if any, for the broker's vsock sockets.
@@ -451,6 +444,8 @@ impl Events for Devices {
             if let Some(proxy) = self.console_driver() {
                 proxy.interrupt();
             }
+            // The broker polls network completions and grants them with
+            // socket work, without a separate interrupt-only driver turn.
             if let Some(proxy) = &self.vsock_driver {
                 proxy.interrupt();
             }
@@ -568,28 +563,6 @@ impl Console for Devices {
 
     fn interrupts(&self) -> bool {
         self.console_interrupts
-    }
-}
-
-impl Network for Devices {
-    fn mac(&self) -> [u8; 6] {
-        self.network_device().mac()
-    }
-
-    fn receive(&self, frame: &mut [u8]) -> Option<usize> {
-        self.network_device().receive(frame)
-    }
-
-    fn can_transmit(&self) -> bool {
-        self.network_device().can_transmit()
-    }
-
-    fn transmit(&self, frame: &[u8]) -> bool {
-        self.network_device().transmit(frame)
-    }
-
-    fn interrupts(&self) -> bool {
-        self.network_interrupts
     }
 }
 

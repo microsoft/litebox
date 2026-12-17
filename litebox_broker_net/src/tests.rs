@@ -46,7 +46,31 @@ use spin::Mutex;
 use std::sync::mpsc;
 use std::thread;
 
+use super::channels::Wake;
 use super::*;
+use litebox_broker_core::socket::HOST_GATEWAY_IPV4_ADDRESS;
+use litebox_runner_virtio_on_vm_userland::network::{device, reassembly};
+use smoltcp::wire::{IpAddress, IpEndpoint};
+#[cfg(test)]
+fn udp_error(packet: &[u8]) -> Option<(SocketAddrV4, SocketAddrV4, SocketError)> {
+    let (local, peer, code) = device::udp_quote(packet)?;
+    Some((local, peer, udp_errno(code)?))
+}
+#[cfg(test)]
+fn timestamp(time: Duration) -> smoltcp::time::Instant {
+    smoltcp::time::Instant::from_micros(i64::try_from(time.as_micros()).unwrap_or(i64::MAX))
+}
+
+#[cfg(test)]
+fn ipv4(address: IpAddress) -> Ipv4Addr {
+    let IpAddress::Ipv4(address) = address;
+    address
+}
+
+#[cfg(test)]
+fn socket_address(endpoint: IpEndpoint) -> SocketAddrV4 {
+    SocketAddrV4::new(ipv4(endpoint.addr), endpoint.port)
+}
 
 /// How long a test waits for what must happen, so a regression fails it
 /// instead of hanging it.
@@ -100,6 +124,9 @@ impl ReadinessSink for Sink {
 /// A wire between the guest's link and the host's device.
 #[derive(Default)]
 struct Wire {
+    engine: Mutex<Option<litebox_runner_virtio_on_vm_userland::network::Engine>>,
+    reply: Mutex<Option<Vec<u8>>>,
+    buffered: core::sync::atomic::AtomicBool,
     to_guest: Mutex<VecDeque<Vec<u8>>>,
     to_host: Mutex<VecDeque<Vec<u8>>>,
     /// Frames to the host are lost.
@@ -112,35 +139,76 @@ struct Wire {
     host_ident: core::sync::atomic::AtomicU16,
 }
 
-impl Network for Wire {
+// Run exactly the driver's decoder and protocol engine. The reply is not
+// consumed until the broker polls again, as with a scheduled service.
+impl Service for Wire {
+    fn post_approved(&self, frames: &mut VecDeque<Vec<u8>>) {
+        while let Some(frame) = frames.front() {
+            if !self.transmit(frame) {
+                break;
+            }
+            frames.pop_front();
+        }
+    }
+    fn receive_slot(&self, slot: &mut [u8]) -> Option<usize> {
+        let (prefix, frame) = slot.split_at_mut(litebox_common_vm_abi::virtio_net::HEADER);
+        prefix.fill(0);
+        self.receive(frame).map(|n| n + prefix.len())
+    }
+    fn refill(&self) {}
+    fn submit(&self, request: Vec<u8>, wake: Wake) -> bool {
+        self.buffered
+            .store(wake == Wake::BufferedRead, Ordering::Relaxed);
+        let response = litebox_runner_virtio_on_vm_userland::network::Engine::exchange(
+            &mut self.engine.lock(),
+            &request,
+        )
+        .expect("valid socket commands");
+        assert!(self.reply.lock().replace(response).is_none());
+        true
+    }
+    fn take_reply(&self) -> Option<Vec<u8>> {
+        self.reply.lock().take()
+    }
+    fn failed(&self) -> bool {
+        false
+    }
     fn mac(&self) -> [u8; 6] {
         [0x02, 0, 0, 0, 0, 0x15]
     }
 
+    fn input_pending(&self) -> bool {
+        !self.to_guest.lock().is_empty()
+    }
+
+    fn interrupts(&self) -> bool {
+        !self.polled
+    }
+}
+impl Wire {
     fn receive(&self, frame: &mut [u8]) -> Option<usize> {
         let received = self.to_guest.lock().pop_front()?;
         let len = received.len().min(frame.len());
         frame[..len].copy_from_slice(&received[..len]);
-        Some(received.len())
-    }
-
-    fn can_transmit(&self) -> bool {
-        self.budget.lock().is_none_or(|frames| frames > 0)
+        Some(if received.len() > frame.len() {
+            0
+        } else {
+            received.len()
+        })
     }
 
     fn transmit(&self, frame: &[u8]) -> bool {
         assert!(frame.len() <= ETHERNET_MTU);
         if let Some(frames) = &mut *self.budget.lock() {
+            if *frames == 0 {
+                return false;
+            }
             *frames -= 1;
         }
         if !self.cut.load(Ordering::Relaxed) {
             self.to_host.lock().push_back(frame.to_vec());
         }
         true
-    }
-
-    fn interrupts(&self) -> bool {
-        !self.polled
     }
 }
 
@@ -310,7 +378,7 @@ impl Host {
 
 struct Test {
     clock: Arc<ManualTimerProvider>,
-    provider: Arc<SmoltcpSocketProvider>,
+    provider: Arc<NetworkSocketProvider>,
     broker: litebox_broker_core::test_support::TestBroker,
     sink: Arc<Sink>,
 }
@@ -322,22 +390,34 @@ fn random() -> u64 {
 }
 
 impl Test {
-    fn new(link: Option<&'static dyn Network>) -> Self {
-        Self::with_limits(link, &BrokerCoreLimits::DEFAULT)
+    // A poll submits work, the next consumes the reply. Follow immediately
+    // runnable turns without advancing virtual time or polling the peer.
+    fn drain(&self, wire: &Wire) {
+        for _ in 0..128 {
+            self.provider.poll();
+            if wire.reply.lock().is_none() {
+                return;
+            }
+        }
+        panic!("service did not quiesce");
+    }
+    fn new(link: Option<&'static Wire>) -> Self {
+        Self::with_limits(link.map(|w| w as &dyn Service), &BrokerCoreLimits::DEFAULT)
     }
 
     /// `limits` for the stack; the broker core keeps its defaults.
-    fn with_limits(link: Option<&'static dyn Network>, limits: &BrokerCoreLimits) -> Self {
+    fn with_limits(link: Option<&'static dyn Service>, limits: &BrokerCoreLimits) -> Self {
         let clock = Arc::new(ManualTimerProvider::default());
         // Not at the clock's origin.
         clock.advance(Duration::from_secs(1));
-        let provider = Arc::new(SmoltcpSocketProvider::new(
+        let provider = Arc::new(NetworkSocketProvider::new(
             limits.max_sockets,
             limits.max_sockets_per_process,
             clock.clone(),
             link,
             random,
         ));
+
         let anywhere = [DestinationRule::new(
             CallerCredential::Unauthenticated,
             Ipv4Cidr::new(Ipv4Address([0, 0, 0, 0]), 0).unwrap(),
@@ -650,6 +730,41 @@ fn guest_datagrams_carry_their_source_and_respect_the_peer() {
 }
 
 #[test]
+fn local_sockets_leave_an_attached_link_dormant() {
+    let wire = Box::leak(Box::new(Wire::default()));
+    let test = Test::new(Some(wire));
+    let pair = pair(&test, [127, 0, 0, 1]);
+    let udp = test.socket(&pair.client, SocketType::Datagram);
+    let bound = address([0; 4], 5050);
+    assert_eq!(
+        core_socket::bind(&pair.client, udp, bound),
+        Ok(SocketOutcome::Completed(bound))
+    );
+    assert_eq!(
+        core_socket::send_to(
+            &pair.client,
+            udp,
+            b"local",
+            SendFlags::NONE,
+            Some(address([127, 0, 0, 1], 5050))
+        ),
+        Ok(SocketOutcome::Completed(5))
+    );
+    pair.client.close_object_reference(udp).unwrap();
+    test.provider.poll();
+    {
+        let stack = test.provider.0.stack.lock();
+        assert!(wire.engine.lock().is_none());
+        assert_eq!(stack.sockets.channels.flows.len(), 0);
+        assert_eq!(stack.sockets.room(), MAX_BUFFER_BYTES);
+    }
+    wire.to_guest.lock().push_back(vec![0; 64]);
+    test.provider.poll();
+    assert!(wire.engine.lock().is_some());
+    assert!(wire.to_guest.lock().is_empty());
+}
+
+#[test]
 fn without_a_link_external_destinations_are_unreachable() {
     let test = Test::new(None);
     let process = test.process();
@@ -686,8 +801,111 @@ fn pump(test: &Test, host: &mut Host, mut done: impl FnMut(&mut Host) -> bool) {
 }
 
 #[test]
-fn external_tcp_reaches_the_host_through_the_link() {
-    let wire: &'static Wire = Box::leak(Box::default());
+fn mediated_bulk_read_can_continue_without_delaying_a_new_flow() {
+    let wire = Box::leak(Box::default());
+    let test = Test::new(Some(wire));
+    let mut host = Host::new(wire, &test.clock);
+    let (process, socket) = echo_connection(&test, &mut host);
+    assert!(!wire.buffered.load(Ordering::Relaxed));
+    // Queue data without reading until the broker's RX window fills.
+    for _ in 0..2 {
+        let server = host.sockets.get_mut::<tcp::Socket>(host.echo);
+        assert_eq!(server.send_slice(&vec![7; 65536]), Ok(65536));
+        run_for(
+            &test,
+            &mut host,
+            Duration::from_millis(100),
+            Duration::from_millis(1),
+        );
+    }
+    let chunk = vec![7; 32768];
+    assert_eq!(receive(&process, socket, chunk.len()), received(&chunk));
+    assert!(wire.buffered.load(Ordering::Relaxed));
+    // Another socket must still get a prompt turn even with unread data.
+    let udp = test.socket(&process, SocketType::Datagram);
+    send_to_host(&process, udp, 53, b"query");
+    assert!(!wire.buffered.load(Ordering::Relaxed));
+    for _ in 0..3 {
+        assert_eq!(receive(&process, socket, chunk.len()), received(&chunk));
+    }
+}
+
+#[test]
+fn delayed_connect_reply_cannot_establish_a_reused_slot() {
+    use litebox_common_vm_abi::virtio_net::network::{Op, Writer};
+    let wire = Box::leak(Box::default());
+    let test = Test::new(Some(wire));
+    let mut host = Host::new(wire, &test.clock);
+    let process = test.process();
+    let peer = SocketAddrV4::new(HOST_GATEWAY_IPV4_ADDRESS, ECHO_PORT);
+    let connect = || {
+        let socket = test.socket(&process, SocketType::Stream);
+        assert_eq!(
+            core_socket::connect(&process, socket, peer),
+            Ok(SocketOutcome::Completed(SocketConnectionStatus::Connecting))
+        );
+        socket
+    };
+    let old = connect();
+    // Keep the first mailbox turn outstanding past the last reference.
+    let original = wire.reply.lock().take().unwrap();
+    process.close_object_reference(old).unwrap();
+    let new = connect();
+    let mut late = Writer::new(true);
+    assert!(late.push(Op::Connected(0)));
+    let time = litebox_common_vm_abi::virtio_net::network::Batch::decode(&original, true)
+        .unwrap()
+        .time;
+    *wire.reply.lock() = late.finish(time);
+    test.provider.poll();
+    assert_eq!(
+        core_socket::status(&process, new).unwrap().status,
+        SocketConnectionStatus::Connecting
+    );
+    pump(&test, &mut host, |_| {
+        test.published(new)
+            .is_some_and(|flags| flags.contains(ReadinessFlags::WRITE))
+    });
+    assert_eq!(
+        core_socket::status(&process, new).unwrap().status,
+        SocketConnectionStatus::Connected
+    );
+}
+
+#[test]
+fn mediated_ungranted_ack_stops_only_external_traffic() {
+    use litebox_common_vm_abi::virtio_net::network::{Batch, Op, Writer};
+    let wire = Box::leak(Box::default());
+    let test = Test::new(Some(wire));
+    let process = test.process();
+    let socket = test.socket(&process, SocketType::Stream);
+    let peer = SocketAddrV4::new(HOST_GATEWAY_IPV4_ADDRESS, ECHO_PORT);
+    assert_eq!(
+        core_socket::connect(&process, socket, peer),
+        Ok(SocketOutcome::Completed(SocketConnectionStatus::Connecting))
+    );
+    let response = wire.reply.lock().take().unwrap();
+    let batch = Batch::decode(&response, true).unwrap();
+    let mut forged = Writer::new(true);
+    // A valid ARP proposal preceding a bogus write credit must not reach
+    // the NIC either. There has been no application write on socket zero.
+    assert!(matches!(batch.ops.as_slice(), [Op::Egress(_)]));
+    assert!(forged.push(batch.ops[0]));
+    assert!(forged.push(Op::Accepted(0, 1)));
+    *wire.reply.lock() = forged.finish(batch.time);
+    test.provider.poll();
+    assert!(
+        test.published(socket)
+            .unwrap()
+            .contains(ReadinessFlags::ERROR)
+    );
+    assert!(wire.to_host.lock().is_empty());
+    let _local = pair(&test, [127, 0, 0, 1]);
+}
+
+#[test]
+fn external_tcp_round_trip() {
+    let wire = Box::leak(Box::default());
     let test = Test::new(Some(wire));
     let mut host = Host::new(wire, &test.clock);
     let process = test.process();
@@ -799,8 +1017,8 @@ fn a_send_whose_copy_faults_where_the_send_queue_wraps_sends_nothing() {
 }
 
 #[test]
-fn external_udp_goes_through_the_gateway() {
-    let wire: &'static Wire = Box::leak(Box::default());
+fn external_udp_round_trip() {
+    let wire = Box::leak(Box::default());
     let test = Test::new(Some(wire));
     let mut host = Host::new(wire, &test.clock);
     let mut udp = smoltcp::socket::udp::Socket::new(
@@ -1009,26 +1227,6 @@ fn packets_to_host(wire: &Wire) -> Vec<(smoltcp::wire::IpProtocol, Vec<u8>)> {
     packets
 }
 
-/// Checks that `packets` are one valid reply to [`echo_request`]`(len)`.
-fn assert_echo_reply(packets: &[(smoltcp::wire::IpProtocol, Vec<u8>)], len: usize) {
-    use smoltcp::phy::ChecksumCapabilities;
-    use smoltcp::wire::{Icmpv4Packet, Icmpv4Repr, IpProtocol as Protocol};
-    let [(Protocol::Icmp, message)] = packets else {
-        panic!("not one ICMP packet: {packets:?}");
-    };
-    let packet = Icmpv4Packet::new_checked(&message[..]).unwrap();
-    assert!(packet.verify_checksum(), "echo reply with a bad checksum");
-    let data = vec![0x42; len];
-    assert_eq!(
-        Icmpv4Repr::parse(&packet, &ChecksumCapabilities::default()).unwrap(),
-        Icmpv4Repr::EchoReply {
-            ident: 1,
-            seq_no: 1,
-            data: &data,
-        }
-    );
-}
-
 #[test]
 fn oversized_datagrams_go_out_in_whole_runs_of_fragments() {
     let wire: &'static Wire = Box::leak(Box::default());
@@ -1056,7 +1254,7 @@ fn oversized_datagrams_go_out_in_whole_runs_of_fragments() {
         send_to_host(&process, *socket, 53, data);
     }
     *wire.budget.lock() = None;
-    test.provider.poll();
+    test.drain(wire);
     // No packet's fragments are interleaved with another's.
     let packets = ipv4_to_host(wire);
     assert_eq!(packets.len(), 3 + 1 + 3 + 3);
@@ -1106,8 +1304,34 @@ fn oversized_datagrams_go_out_in_whole_runs_of_fragments() {
 }
 
 #[test]
-fn the_largest_datagram_goes_out_and_comes_back_whole() {
-    let wire: &'static Wire = Box::leak(Box::default());
+fn mediated_rx_flood_does_not_starve_a_maximum_datagram() {
+    let wire = Box::leak(Box::default());
+    let test = Test::new(Some(wire));
+    let mut host = Host::new(wire, &test.clock);
+    let host_socket = host_udp(&mut host, 53);
+    let process = test.process();
+    let socket = test.socket(&process, SocketType::Datagram);
+    udp_socket_known_to_host(&test, &mut host, host_socket, &process, socket);
+    // A batch filled with ingress has too little room for a large write.
+    // The next turn must reserve the write before taking more RX slots.
+    wire.to_guest
+        .lock()
+        .extend((0..320).map(|_| vec![0; ETHERNET_MTU]));
+    let bytes = vec![7; MAX_UDP_DATAGRAM_SIZE as usize];
+    send_to_host(&process, socket, 53, &bytes);
+    for _ in 0..4 {
+        test.provider.poll();
+        host.poll(&test.clock);
+    }
+    let received = host_received(&mut host, host_socket);
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].1, bytes);
+    assert!(!wire.to_guest.lock().is_empty());
+}
+
+#[test]
+fn mediated_largest_datagram() {
+    let wire = Box::leak(Box::default());
     let test = Test::new(Some(wire));
     let mut host = Host::new(wire, &test.clock);
     let host_socket = host_udp(&mut host, 53);
@@ -1251,7 +1475,181 @@ fn udp_socket_known_to_host(
 }
 
 #[test]
-fn oversized_echo_requests_are_answered_whole() {
+fn udp_retry_revisits_the_first_socket_after_a_read_continuation() {
+    let wire: &'static Wire = Box::leak(Box::default());
+    let mut channels = channels::Channels::default();
+    channels.link = Some(wire);
+    let guest = |port| SocketAddrV4::new(GUEST_IPV4_ADDRESS, port);
+    // One more socket than a batch can carry read credits for.
+    for port in 5000..5065 {
+        channels.bind(u64::from(port), guest(port)).unwrap();
+    }
+    let drain = |channels: &mut channels::Channels| {
+        for _ in 0..16 {
+            channels.poll(Duration::from_secs(1), random);
+            if wire.reply.lock().is_none() {
+                return;
+            }
+        }
+        panic!("service did not quiesce");
+    };
+    drain(&mut channels);
+    let peer = SocketAddrV4::new(HOST_GATEWAY_IPV4_ADDRESS, 53);
+    for data in [b"a", b"b"] {
+        wire.to_guest
+            .lock()
+            .push_back(udp_frame(wire, peer, guest(5000), data));
+    }
+    drain(&mut channels);
+    assert_eq!(channels.udp(5000).unwrap().rx.len(), 2);
+}
+
+#[test]
+fn udp_to_an_active_gateway_keeps_working_past_two_minutes() {
+    let wire: &'static Wire = Box::leak(Box::default());
+    let test = Test::new(Some(wire));
+    let mut host = Host::new(wire, &test.clock);
+    let peer = host_udp(&mut host, 53);
+    let process = test.process();
+    let socket = test.socket(&process, SocketType::Datagram);
+    let port = udp_socket_known_to_host(&test, &mut host, peer, &process, socket);
+    let gateway = SocketAddrV4::new(HOST_GATEWAY_IPV4_ADDRESS, 53);
+    let guest = SocketAddrV4::new(GUEST_IPV4_ADDRESS, port);
+    for _ in 0..5 {
+        test.clock.advance(Duration::from_secs(30));
+        wire.to_guest
+            .lock()
+            .push_back(udp_frame(wire, gateway, guest, b"ping"));
+        test.drain(wire);
+        send_to_host(&process, socket, 53, b"pong");
+        pump(&test, &mut host, |host| {
+            host_received(host, peer) == [(port, b"pong".to_vec())]
+        });
+    }
+}
+
+#[test]
+fn udp_send_immediately_before_close() {
+    let wire: &'static Wire = Box::leak(Box::default());
+    let test = Test::new(Some(wire));
+    let mut host = Host::new(wire, &test.clock);
+    let peer = host_udp(&mut host, 53);
+    let process = test.process();
+    let socket = test.socket(&process, SocketType::Datagram);
+    let port = udp_socket_known_to_host(&test, &mut host, peer, &process, socket);
+    test.drain(wire);
+    send_to_host(&process, socket, 53, b"last");
+    process.close_object_reference(socket).unwrap();
+    test.drain(wire);
+    host.poll(&test.clock);
+    assert_eq!(host_received(&mut host, peer), [(port, b"last".to_vec())]);
+    assert!(
+        test.provider
+            .0
+            .stack
+            .lock()
+            .sockets
+            .channels
+            .flows
+            .is_empty()
+    );
+}
+
+fn channel_count(test: &Test) -> usize {
+    test.provider.0.stack.lock().sockets.channels.flows.len()
+}
+
+#[test]
+fn a_retired_udp_sender_expires_without_an_answering_neighbor() {
+    let wire: &'static Wire = Box::leak(Box::default());
+    let test = Test::new(Some(wire));
+    let mut host = Host::new(wire, &test.clock);
+    let process = test.process();
+    let socket = test.socket(&process, SocketType::Datagram);
+    let unanswered = address([10, 0, 2, 77], 9);
+    assert_eq!(
+        core_socket::send_to(&process, socket, b"x", SendFlags::NONE, Some(unanswered)),
+        Ok(SocketOutcome::Completed(1))
+    );
+    process.close_object_reference(socket).unwrap();
+    assert_eq!(channel_count(&test), 1);
+    run_for(
+        &test,
+        &mut host,
+        Duration::from_secs(4),
+        Duration::from_millis(100),
+    );
+    assert_eq!(channel_count(&test), 0);
+    assert!(
+        test.provider
+            .next_deadline()
+            .is_none_or(|next| next > test.clock.now())
+    );
+}
+
+#[test]
+fn a_reused_udp_port_does_not_inherit_retired_datagrams() {
+    let wire: &'static Wire = Box::leak(Box::default());
+    let test = Test::new(Some(wire));
+    let mut host = Host::new(wire, &test.clock);
+    let peer = host_udp(&mut host, 53);
+    let process = test.process();
+    let bound = address([0, 0, 0, 0], 5000);
+    let old = test.socket(&process, SocketType::Datagram);
+    assert_eq!(
+        core_socket::bind(&process, old, bound),
+        Ok(SocketOutcome::Completed(bound))
+    );
+    // Stuck behind a neighbor that never answers.
+    let unanswered = address([10, 0, 2, 77], 9);
+    assert_eq!(
+        core_socket::send_to(&process, old, b"old", SendFlags::NONE, Some(unanswered)),
+        Ok(SocketOutcome::Completed(3))
+    );
+    process.close_object_reference(old).unwrap();
+    assert_eq!(channel_count(&test), 1);
+    let new = test.socket(&process, SocketType::Datagram);
+    assert_eq!(
+        core_socket::bind(&process, new, bound),
+        Ok(SocketOutcome::Completed(bound))
+    );
+    assert_eq!(channel_count(&test), 0);
+    send_to_host(&process, new, 53, b"new");
+    let mut got = Vec::new();
+    pump(&test, &mut host, |host| {
+        got.extend(host_received(host, peer));
+        !got.is_empty()
+    });
+    run_for(
+        &test,
+        &mut host,
+        Duration::from_secs(4),
+        Duration::from_millis(100),
+    );
+    got.extend(host_received(&mut host, peer));
+    assert_eq!(got, [(5000, b"new".to_vec())]);
+}
+
+#[test]
+fn driver_failure_drops_retired_udp_senders() {
+    let wire: &'static Wire = Box::leak(Box::default());
+    let test = Test::new(Some(wire));
+    let process = test.process();
+    let socket = test.socket(&process, SocketType::Datagram);
+    let gateway = SocketAddrV4::new(HOST_GATEWAY_IPV4_ADDRESS, 53);
+    assert_eq!(
+        core_socket::send_to(&process, socket, b"x", SendFlags::NONE, Some(gateway)),
+        Ok(SocketOutcome::Completed(1))
+    );
+    // A malformed reply stops the service on the poll after the close.
+    wire.reply.lock().as_mut().unwrap().clear();
+    process.close_object_reference(socket).unwrap();
+    assert_eq!(channel_count(&test), 0);
+    assert_eq!(test.provider.next_deadline(), None);
+}
+
+#[test]
+fn oversized_echo_requests_do_not_grant_outbound_icmp() {
     use smoltcp::wire::IpProtocol as Protocol;
     let wire: &'static Wire = Box::leak(Box::default());
     let test = Test::new(Some(wire));
@@ -1262,29 +1660,30 @@ fn oversized_echo_requests_are_answered_whole() {
     udp_socket_known_to_host(&test, &mut host, host_socket, &process, socket);
     // After a longer packet, which must not affect the reply's checksum.
     send_to_host(&process, socket, 53, &[7; 8000]);
+    test.drain(wire);
     wire.to_host.lock().clear();
     wire.to_guest.lock().extend(fragments_to_guest(
         Protocol::Icmp,
         0x77,
         &echo_request(4000),
     ));
-    test.provider.poll();
-    assert_echo_reply(&packets_to_host(wire), 4000);
+    test.drain(wire);
+    assert!(wire.to_host.lock().is_empty(), "no outbound ICMP grant");
     wire.to_host.lock().clear();
     // Unfragmented, but longer than a frame sent.
     let len = MAX_FRAME_SIZE - ETHERNET_HEADER_LEN - IPV4_HEADER_LEN - 8;
     let frames = frames_to_guest(Protocol::Icmp, 0x78, &echo_request(len), usize::MAX);
     assert_eq!(frames[0].len(), MAX_FRAME_SIZE);
     wire.to_guest.lock().extend(frames);
-    test.provider.poll();
-    assert_echo_reply(&packets_to_host(wire), len);
+    test.drain(wire);
+    assert!(wire.to_host.lock().is_empty(), "no outbound ICMP grant");
 }
 
 #[test]
-fn a_fragmented_icmp_error_reaches_its_socket() {
+fn mediated_fragmented_icmp() {
     use smoltcp::phy::ChecksumCapabilities;
     use smoltcp::wire::{Icmpv4Packet, IpProtocol as Protocol, Ipv4Packet, Ipv4Repr};
-    let wire: &'static Wire = Box::leak(Box::default());
+    let wire = Box::leak(Box::default());
     let test = Test::new(Some(wire));
     let mut host = Host::new(wire, &test.clock);
     let host_socket = host_udp(&mut host, 53);
@@ -1298,7 +1697,7 @@ fn a_fragmented_icmp_error_reaches_its_socket() {
     let port = udp_socket_known_to_host(&test, &mut host, host_socket, &process, socket);
     // Port unreachable, quoting more than the raw socket held before, with
     // nonzero padding so that truncation breaks the checksum.
-    let quote = ICMP_PACKETS * IPV4_MIN_MTU + 1000;
+    let quote = 5608;
     let mut error = vec![0x5a; 8 + IPV4_HEADER_LEN + UDP_HEADER_LEN + quote];
     error[2..8].fill(0);
     error[0] = 3;
@@ -1350,6 +1749,7 @@ fn syns_offer_no_segments_longer_than_a_frame_carries() {
         ),
         Ok(SocketOutcome::Completed(SocketConnectionStatus::Connecting))
     );
+    test.provider.poll();
     let frames = wire.to_host.lock().clone();
     let syn = frames
         .iter()
@@ -1447,16 +1847,17 @@ fn a_packet_held_is_dropped_once_none_of_it_goes_out_for_a_while() {
     *wire.budget.lock() = Some(1);
     send_to_host(&process, socket, 53, &[7; 4000]);
     let holds = || {
-        test.provider
+        !test
+            .provider
             .0
             .stack
             .lock()
-            .ethernet
-            .as_ref()
-            .unwrap()
-            .1
-            .holds_packet()
+            .sockets
+            .channels
+            .pending
+            .is_empty()
     };
+    test.provider.poll();
     assert!(holds());
     let step = Duration::from_millis(500);
     for _ in 0..5 {
@@ -1487,6 +1888,7 @@ fn a_reply_to_fragment_while_a_packet_is_held_is_dropped_whole() {
     let port = udp_socket_known_to_host(&test, &mut host, host_socket, &process, socket);
     *wire.budget.lock() = Some(1);
     send_to_host(&process, socket, 53, &[7; 4000]);
+    test.provider.poll();
     assert_eq!(wire.to_host.lock().len(), 1);
     wire.to_guest.lock().extend(fragments_to_guest(
         Protocol::Icmp,
@@ -1494,10 +1896,13 @@ fn a_reply_to_fragment_while_a_packet_is_held_is_dropped_whole() {
         &echo_request(4000),
     ));
     test.provider.poll();
-    assert!(wire.to_guest.lock().is_empty());
+    assert!(
+        !wire.to_guest.lock().is_empty(),
+        "backpressure until TX drains"
+    );
     assert_eq!(wire.to_host.lock().len(), 1);
     *wire.budget.lock() = None;
-    test.provider.poll();
+    test.drain(wire);
     let packets = packets_to_host(wire);
     let [(Protocol::Udp, datagram)] = &packets[..] else {
         panic!("not the datagram alone: {packets:?}");
@@ -1530,9 +1935,9 @@ fn datagrams_after_the_largest_in_one_run_arrive() {
         &udp_to_guest(53, port, 100),
         usize::MAX,
     ));
-    assert!(frames.len() <= MAX_FRAMES_PER_RUN);
+    assert!(frames.len() > MAX_FRAMES_PER_RUN);
     wire.to_guest.lock().extend(frames);
-    test.provider.poll();
+    test.drain(wire);
     assert!(wire.to_guest.lock().is_empty());
     for len in [largest, 100] {
         let SocketOutcome::Completed(datagram) =
@@ -1572,7 +1977,7 @@ fn fragments_to_other_hosts_are_not_reassembled() {
     ));
     frames.extend(fragments_to_guest(Protocol::Udp, 1, &datagram));
     wire.to_guest.lock().extend(frames);
-    test.provider.poll();
+    test.drain(wire);
     let SocketOutcome::Completed(received) =
         receive_data_from(&process, socket, 8000, ReceiveFromFlags::NONE).unwrap()
     else {
@@ -1601,7 +2006,7 @@ fn incomplete_packets_beyond_the_limit_do_not_stop_reassembly() {
     wire.to_guest
         .lock()
         .extend(fragments_to_guest(Protocol::Udp, 1, &datagram));
-    test.provider.poll();
+    test.drain(wire);
     let SocketOutcome::Completed(received) =
         receive_data_from(&process, socket, 8000, ReceiveFromFlags::NONE).unwrap()
     else {
@@ -1619,12 +2024,12 @@ fn a_packet_part_reassembled_is_dropped_on_time_though_no_more_comes() {
     assert_eq!(test.provider.next_deadline(), None);
     let fragments = fragments_to_guest(Protocol::Udp, 1, &udp_to_guest(53, 9, 4000));
     wire.to_guest.lock().push_back(fragments[0].clone());
-    test.provider.poll();
+    test.drain(wire);
     let arrived = test.clock.now();
     let timeout = Duration::from_micros(reassembly::TIMEOUT.total_micros());
     assert_eq!(test.provider.next_deadline(), Some(arrived + timeout));
     test.clock.advance(timeout);
-    test.provider.poll();
+    test.drain(wire);
     assert_eq!(test.provider.next_deadline(), None);
 }
 
@@ -1641,12 +2046,12 @@ fn an_unanswered_external_connection_times_out() {
     );
     for _ in 0..200 {
         test.clock.advance(Duration::from_secs(1));
-        test.provider.poll();
+        test.drain(wire);
         // The stack asks to run again while it is connecting.
-        assert!(test.provider.next_deadline().is_some());
         if test.published(socket) == Some(ReadinessFlags::ERROR) {
             break;
         }
+        assert!(test.provider.next_deadline().is_some());
     }
     assert_eq!(
         core_socket::status(&process, socket).unwrap().status,
@@ -1848,18 +2253,11 @@ fn an_aborted_socket_that_cannot_send_its_reset_is_reaped() {
     // Retired while connecting: aborted, with a reset that never resolves
     // its neighbor.
     process.close_object_reference(socket).unwrap();
-    assert_eq!(test.provider.0.stack.lock().closing.len(), 1);
+    assert_eq!(test.provider.0.stack.lock().sockets.channels.flows.len(), 1);
     test.clock.advance(CLOSE_TIMEOUT + Duration::from_secs(1));
     test.provider.poll();
     let stack = test.provider.0.stack.lock();
-    assert!(stack.closing.is_empty());
-    let tcp_sockets = stack
-        .sockets
-        .set
-        .iter()
-        .filter(|(_, socket)| tcp::Socket::downcast(socket).is_some())
-        .count();
-    assert_eq!(tcp_sockets, 0);
+    assert!(stack.sockets.channels.flows.is_empty());
 }
 
 #[test]
@@ -1879,7 +2277,7 @@ fn retired_connections_finishing_are_bounded() {
     }
     // Those beyond it are reset, and gone once that is sent.
     test.provider.0.run(|_| ());
-    assert!(test.provider.0.stack.lock().closing.len() <= MAX_CLOSING);
+    assert!(test.provider.0.stack.lock().sockets.channels.flows.len() <= MAX_CLOSING);
 }
 
 #[test]
@@ -2042,10 +2440,7 @@ fn a_run_takes_a_bounded_number_of_frames() {
     test.clock.advance(Duration::from_millis(5));
     test.provider.poll();
     assert_eq!(wire.to_guest.lock().len(), flood - MAX_FRAMES_PER_RUN);
-    // The rest are due at the earliest next run.
-    let ran = test.clock.now();
-    assert_eq!(test.provider.next_deadline(), Some(ran + MIN_POLL_DELAY));
-    test.clock.advance(MIN_POLL_DELAY);
+    // The next turn is driven by the mailbox reply.
     test.provider.poll();
     assert_eq!(wire.to_guest.lock().len(), flood - 2 * MAX_FRAMES_PER_RUN);
 }
@@ -2061,6 +2456,7 @@ fn what_the_link_has_no_room_for_is_due_at_the_next_run() {
     udp_socket_known_to_host(&test, &mut host, host_socket, &process, socket);
     *wire.budget.lock() = Some(1);
     send_to_host(&process, socket, 53, &[7; 4000]);
+    test.provider.poll();
     assert!(!wire.to_host.lock().is_empty());
     let ran = test.clock.now();
     for _ in 0..3 {
@@ -2083,13 +2479,22 @@ fn a_lingering_closed_connection_is_reaped_on_time() {
         Duration::from_secs(1),
         Duration::from_millis(10),
     );
-    assert_eq!(test.provider.0.stack.lock().closing.len(), 1);
+    assert_eq!(test.provider.0.stack.lock().sockets.channels.flows.len(), 1);
     let deadline = test.provider.next_deadline().unwrap();
     assert!(deadline <= test.clock.now() + CLOSE_TIMEOUT);
     test.clock
         .advance(deadline.checked_sub(test.clock.now()).unwrap());
     test.provider.poll();
-    assert!(test.provider.0.stack.lock().closing.is_empty());
+    assert!(
+        test.provider
+            .0
+            .stack
+            .lock()
+            .sockets
+            .channels
+            .flows
+            .is_empty()
+    );
 }
 
 #[test]
@@ -2199,7 +2604,7 @@ fn a_connected_udp_socket_keeps_its_peers_datagram_from_a_burst() {
         .unwrap();
     host.poll(&test.clock);
     assert_eq!(wire.to_guest.lock().len(), 41);
-    test.provider.poll();
+    test.drain(wire);
     let SocketOutcome::Completed(datagram) =
         receive_data_from(&process, socket, 100, ReceiveFromFlags::NONE).unwrap()
     else {
@@ -2522,7 +2927,7 @@ fn martian_sources_from_the_link_reach_no_socket() {
     wire.to_guest
         .lock()
         .push_back(udp_frame(wire, gateway, guest, b"real"));
-    test.provider.poll();
+    test.drain(wire);
     assert!(
         matches!(receive(), Ok(SocketOutcome::Completed(datagram)) if datagram.data == b"real")
     );
@@ -2554,7 +2959,7 @@ fn martian_sources_from_the_link_reach_no_socket() {
         address([127, 0, 0, 1], 5000),
         b"forged",
     ));
-    test.provider.poll();
+    test.drain(wire);
     assert!(wire.to_guest.lock().is_empty());
     assert_eq!(receive().map(|_| ()), Err(BrokerError::WouldBlock));
 }
@@ -2642,6 +3047,7 @@ fn a_run_sends_more_than_one_segment_per_connection() {
         core_socket::send(&process, socket, &vec![1; 32 * 1024], SendFlags::NONE),
         Ok(SocketOutcome::Completed(32 * 1024))
     );
+    test.provider.poll();
     let segments = wire.to_host.lock().len();
     assert!(segments > 10, "{segments} frames");
 }
@@ -2793,6 +3199,16 @@ fn unread_data_outlives_time_wait() {
         core_socket::shutdown(&process, socket, ShutdownMode::Write),
         Ok(SocketOutcome::Completed(()))
     );
+    for _ in 0..2 {
+        let server = host.sockets.get_mut::<tcp::Socket>(host.echo);
+        assert_eq!(server.send_slice(&vec![7; 65536]), Ok(65536));
+        run_for(
+            &test,
+            &mut host,
+            Duration::from_millis(100),
+            Duration::from_millis(1),
+        );
+    }
     host.close_echo(b"late");
     run_for(
         &test,
@@ -2807,6 +3223,10 @@ fn unread_data_outlives_time_wait() {
         Duration::from_mins(2),
         Duration::from_secs(1),
     );
+    for _ in 0..4 {
+        assert_eq!(receive(&process, socket, 32768), received(&vec![7; 32768]));
+    }
+    test.drain(wire);
     assert_eq!(receive(&process, socket, 8), received(b"late"));
     assert_eq!(receive(&process, socket, 8), END);
 }
@@ -2945,6 +3365,34 @@ fn a_keep_alive_timeout_is_a_timeout() {
 }
 
 #[test]
+fn failed_external_service_does_not_disable_udp_loopback() {
+    let wire: &'static Wire = Box::leak(Box::default());
+    let test = Test::new(Some(wire));
+    let process = test.process();
+    let socket = test.socket(&process, SocketType::Datagram);
+    let bound = address([0, 0, 0, 0], 5000);
+    assert_eq!(
+        core_socket::bind(&process, socket, bound),
+        Ok(SocketOutcome::Completed(bound))
+    );
+    let send = |to| core_socket::send_to(&process, socket, b"x", SendFlags::NONE, Some(to));
+    let gateway = SocketAddrV4::new(HOST_GATEWAY_IPV4_ADDRESS, 53);
+    let local = address([127, 0, 0, 1], 5000);
+    assert_eq!(send(gateway), Ok(SocketOutcome::Completed(1)));
+    // A malformed reply stops the external service.
+    wire.reply.lock().as_mut().unwrap().clear();
+    test.provider.poll();
+    let unreachable = Ok(SocketOutcome::Failed(SocketError::NetworkUnreachable));
+    assert_eq!(send(local), unreachable);
+    assert_eq!(send(local), Ok(SocketOutcome::Completed(1)));
+    assert_eq!(send(gateway), unreachable);
+    assert!(
+        matches!(receive_data_from(&process, socket, 1, ReceiveFromFlags::NONE),
+        Ok(SocketOutcome::Completed(datagram)) if datagram.data == b"x")
+    );
+}
+
+#[test]
 fn an_icmp_error_reaches_only_the_socket_that_sent_the_datagram() {
     let wire: &'static Wire = Box::leak(Box::default());
     let test = Test::new(Some(wire));
@@ -2960,24 +3408,28 @@ fn an_icmp_error_reaches_only_the_socket_that_sent_the_datagram() {
         core_socket::connect(&process, socket, closed),
         Ok(SocketOutcome::Completed(SocketConnectionStatus::Connected))
     );
-    let deliver = |source: SocketAddrV4| {
-        let packet = unreachable(3, source, closed);
+    let queue = |source: SocketAddrV4, code| {
+        let packet = unreachable(code, source, closed);
         let mut frame = vec![0; 14];
         frame[..6].copy_from_slice(&wire.mac());
         frame[6..12].copy_from_slice(&[0x02, 0, 0, 0, 0, 0x01]);
         frame[12..14].copy_from_slice(&0x0800_u16.to_be_bytes());
         frame.extend(packet);
         wire.to_guest.lock().push_back(frame);
-        test.provider.poll();
     };
     // About a datagram from another address, with the same port and peer:
     // as Linux (`__udp4_lib_err`), not this socket's.
-    deliver(address([10, 0, 2, 99], 5000));
+    queue(address([10, 0, 2, 99], 5000), 3);
+    test.drain(wire);
     assert_eq!(
         receive_data_from(&process, socket, 100, ReceiveFromFlags::NONE).map(|_| ()),
         Err(BrokerError::WouldBlock)
     );
-    deliver(SocketAddrV4::new(GUEST_IPV4_ADDRESS, 5000));
+    let source = SocketAddrV4::new(GUEST_IPV4_ADDRESS, 5000);
+    queue(source, 3);
+    // A soft error in the same turn must not overwrite the hard error.
+    queue(source, 1);
+    test.drain(wire);
     assert_eq!(
         receive_data_from(&process, socket, 100, ReceiveFromFlags::NONE),
         Ok(SocketOutcome::Failed(SocketError::ConnectionRefused))
@@ -3285,7 +3737,7 @@ fn a_udp_read_shutdown_drops_datagrams_from_outside() {
             SocketAddrV4::new(GUEST_IPV4_ADDRESS, 5000),
             payload,
         ));
-        test.provider.poll();
+        test.drain(wire);
     };
     deliver(b"queued");
     // An unconnected socket records shutdown even though the call fails.
@@ -3299,11 +3751,17 @@ fn a_udp_read_shutdown_drops_datagrams_from_outside() {
             core_socket::shutdown(&process, socket, mode),
             Ok(SocketOutcome::Failed(SocketError::NotConnected))
         );
-        assert_eq!(test.provider.0.stack.lock().sockets.queued, queued);
+        assert_eq!(
+            test.provider.0.stack.lock().sockets.queued,
+            2 * udp::EXTERNAL_PAYLOAD + queued
+        );
     }
     deliver(b"late");
     assert!(wire.to_guest.lock().is_empty());
-    assert_eq!(test.provider.0.stack.lock().sockets.queued, 0);
+    assert_eq!(
+        test.provider.0.stack.lock().sockets.queued,
+        2 * udp::EXTERNAL_PAYLOAD
+    );
 }
 
 #[test]
@@ -3404,6 +3862,7 @@ fn a_reset_after_both_sides_closed_is_reported_while_data_was_unacknowledged() {
         core_socket::shutdown(&process, socket, ShutdownMode::Write),
         Ok(SocketOutcome::Completed(()))
     );
+    test.provider.poll();
     wire.cut.store(false, Ordering::Relaxed);
     host.sockets.get_mut::<tcp::Socket>(host.echo).abort();
     pump(&test, &mut host, |_| {
@@ -3483,14 +3942,23 @@ fn a_closed_connection_keeps_time_wait() {
     );
     // Kept for smoltcp's TIME-WAIT (Linux's is longer), so the peer's
     // retransmitted FIN would be acknowledged, not reset.
-    assert_eq!(test.provider.0.stack.lock().closing.len(), 1);
+    assert_eq!(test.provider.0.stack.lock().sockets.channels.flows.len(), 1);
     run_for(
         &test,
         &mut host,
         Duration::from_secs(10),
         Duration::from_millis(100),
     );
-    assert!(test.provider.0.stack.lock().closing.is_empty());
+    assert!(
+        test.provider
+            .0
+            .stack
+            .lock()
+            .sockets
+            .channels
+            .flows
+            .is_empty()
+    );
 }
 
 #[test]
@@ -3515,7 +3983,7 @@ fn a_shutdown_while_connecting_ends_the_attempt() {
     );
     // As on Linux, the attempt is gone (no reset is sent), and it reports
     // the reset once.
-    assert_eq!(test.provider.0.stack.lock().sockets.set.iter().count(), 1);
+    assert_eq!(test.provider.0.stack.lock().sockets.channels.flows.len(), 0);
     assert_eq!(
         core_socket::status(&process, socket).unwrap().status,
         SocketConnectionStatus::Failed(SocketError::ConnectionReset)
@@ -3624,7 +4092,7 @@ fn an_unconnected_udp_socket_takes_datagrams_only_from_those_it_sent_to() {
         wire.to_guest
             .lock()
             .push_back(udp_frame(wire, source, guest, data));
-        test.provider.poll();
+        test.drain(wire);
     };
     arrive(server, b"unsolicited");
     assert_eq!(receive().map(|_| ()), Err(BrokerError::WouldBlock));

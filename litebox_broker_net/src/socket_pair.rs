@@ -91,15 +91,13 @@ fn account(queued: &mut usize, queue: &mut VecDeque<u8>, before: usize) {
 
 impl Sockets {
     /// A new connection, queued at `listener`; its ID.
-    pub(super) fn open_pair(&mut self, listener: u64) -> u64 {
-        let id = self.next_pair;
-        self.next_pair += 1;
-        self.pairs.insert(id, SocketPair::new(listener));
-        id
+    pub(super) fn open_pair(&mut self, listener: u64) -> BrokerResult<u64> {
+        self.pairs.reserve()?;
+        Ok(self.pairs.insert_reserved(SocketPair::new(listener)))
     }
 
     pub(super) fn pair(&mut self, id: u64) -> BrokerResult<&mut SocketPair> {
-        self.pairs.get_mut(&id).ok_or(BrokerError::Internal)
+        self.pairs.get_mut(id).ok_or(BrokerError::Internal)
     }
 
     /// Writes as much of `data` as `end`'s side of the connection, and the
@@ -111,7 +109,7 @@ impl Sockets {
         data: &dyn WriteBuffer,
     ) -> BrokerResult<usize> {
         let room = self.room();
-        let pair = self.pairs.get_mut(&id).ok_or(BrokerError::Internal)?;
+        let pair = self.pairs.get_mut(id).ok_or(BrokerError::Internal)?;
         let queue = &mut pair.data[end];
         let before = queue.capacity();
         let spare = before - queue.len();
@@ -136,7 +134,7 @@ impl Sockets {
         peek: bool,
         output: &mut dyn ReadBuffer,
     ) -> BrokerResult<()> {
-        let pair = self.pairs.get_mut(&id).ok_or(BrokerError::Internal)?;
+        let pair = self.pairs.get_mut(id).ok_or(BrokerError::Internal)?;
         let queue = &mut pair.data[1 - end];
         copy_from_queue(queue, start..stop, output)?;
         if !peek {
@@ -149,7 +147,7 @@ impl Sockets {
 
     /// Discards what `end` can read; returns how much it was.
     pub(super) fn discard_pair(&mut self, id: u64, end: usize) -> usize {
-        let Some(pair) = self.pairs.get_mut(&id) else {
+        let Some(pair) = self.pairs.get_mut(id) else {
             return 0;
         };
         let queue = core::mem::take(&mut pair.data[1 - end]);
@@ -162,7 +160,7 @@ impl Sockets {
     /// connection goes once both ends closed.
     pub(super) fn close_pair(&mut self, id: u64, end: usize, reset: bool) {
         self.discard_pair(id, end);
-        let Some(pair) = self.pairs.get_mut(&id) else {
+        let Some(pair) = self.pairs.get_mut(id) else {
             return;
         };
         let peer = 1 - end;
@@ -173,7 +171,7 @@ impl Sockets {
         }
         if pair.closed[peer] {
             self.discard_pair(id, peer);
-            self.pairs.remove(&id);
+            self.pairs.remove(id);
         }
     }
 }

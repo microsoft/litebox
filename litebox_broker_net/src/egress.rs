@@ -88,7 +88,7 @@ impl Grants {
         }
     }
 
-    pub fn pending_datagrams(&self, local: SocketAddrV4) -> usize {
+    pub(super) fn pending_datagrams(&self, local: SocketAddrV4) -> usize {
         self.udp
             .iter()
             .find(|q| q.local == local)
@@ -127,7 +127,7 @@ impl Grants {
 
     /// One tightly scoped reply to a hardware-observed ARP query. No
     /// advertisements on behalf of another address, or to unrelated peers.
-    pub fn arp_response(&self, mac: [u8; 6], rx: &[u8]) -> Option<[u8; 42]> {
+    pub(super) fn arp_response(&self, mac: [u8; 6], rx: &[u8]) -> Option<[u8; 42]> {
         let request = rx.get(..42)?;
         let remote = &request[6..12];
         if (request[..6] != mac && request[..6] != [255; 6])

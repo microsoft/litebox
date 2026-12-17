@@ -110,6 +110,11 @@ struct Socket {
     armed: Option<Instant>,
     heard: Instant,
     delivered: bool,
+    /// Unread TCP data saved from TIME-WAIT, whose expiry clears smoltcp's
+    /// receive buffer. At most one socket buffer.
+    tail: Vec<u8>,
+    /// The tail ends with the peer's FIN, even once TIME-WAIT expired.
+    saved_fin: bool,
 }
 
 impl Socket {
@@ -122,6 +127,8 @@ impl Socket {
             armed: None,
             heard: Instant::ZERO,
             delivered: false,
+            tail: Vec::new(),
+            saved_fin: false,
         }
     }
 }
@@ -129,6 +136,7 @@ impl Socket {
 /// State private to one network process. IDs are never smoltcp slot indices.
 pub struct Engine {
     interface: Interface,
+    last_neighbor_flush: Instant,
     ingress: Ingress,
     frame: Vec<u8>,
     sockets: SocketSet<'static>,
@@ -173,6 +181,7 @@ impl Engine {
             .ok()?;
         Some(Self {
             interface,
+            last_neighbor_flush: now,
             ingress: Ingress::new(mac, local),
             frame: Vec::new(),
             sockets: SocketSet::new(vec![]),
@@ -283,10 +292,16 @@ impl Engine {
             Some(socket.peek().is_ok_and(|(data, _)| data.len() <= limit))
         } else {
             let socket = self.sockets.get_mut::<tcp::Socket>(entry.handle);
-            let granted = limit.min(socket.recv_queue());
+            let granted = limit.min(entry.tail.len() + socket.recv_queue());
             let len = granted.min(room);
-            if len != 0 && socket.recv_slice(reply.data(id, len)?).ok()? != len {
-                return None;
+            if len != 0 {
+                let out = reply.data(id, len)?;
+                let saved = len.min(entry.tail.len());
+                out[..saved].copy_from_slice(&entry.tail[..saved]);
+                entry.tail.drain(..saved);
+                if len > saved && socket.recv_slice(&mut out[saved..]).ok()? != len - saved {
+                    return None;
+                }
             }
             Some(granted > len)
         }
@@ -345,24 +360,33 @@ impl Engine {
                 continue;
             }
             let socket = self.sockets.get_mut::<tcp::Socket>(entry.handle);
+            if socket.state() == State::TimeWait && socket.recv_queue() != 0 {
+                let start = entry.tail.len();
+                entry.tail.resize(start + socket.recv_queue(), 0);
+                let n = socket.recv_slice(&mut entry.tail[start..]).unwrap_or(0);
+                entry.tail.truncate(start + n);
+                entry.saved_fin = true;
+            }
+            let unread = entry.tail.len() + socket.recv_queue();
             if entry.expiry == Expiry::Armed && socket.state() == State::Closed {
                 entry.expiry = Expiry::TimedOut;
             }
             let (event, phase) = match (entry.phase, socket.state()) {
                 (_, State::SynSent | State::SynReceived) => continue,
-                (_, State::Closed) if socket.recv_queue() != 0 => continue,
+                (_, State::Closed) if unread != 0 => continue,
                 (_, State::Closed) if entry.expiry == Expiry::TimedOut => {
                     (Op::TimedOut(id), Phase::Finished)
                 }
                 (Phase::Eof, State::Closed) if socket.send_queue() == 0 => {
                     (Op::Finished(id), Phase::Finished)
                 }
+                (Phase::Connected, State::Closed) if entry.saved_fin => (Op::Eof(id), Phase::Eof),
                 (_, State::Closed) => (Op::Reset(id), Phase::Finished),
                 (Phase::Connecting, _) => (Op::Connected(id), Phase::Connected),
                 (
                     Phase::Connected,
                     State::CloseWait | State::TimeWait | State::Closing | State::LastAck,
-                ) if socket.recv_queue() == 0 => (Op::Eof(id), Phase::Eof),
+                ) if unread == 0 => (Op::Eof(id), Phase::Eof),
                 _ => continue,
             };
             if !reply.push(event) {
@@ -386,6 +410,13 @@ impl Engine {
             ops = rest;
         }
         let engine = state.as_mut()?;
+        // IPv4 traffic can keep smoltcp's cache warm indefinitely. Force
+        // fresh ARP resolution before the broker's 120 s evidence expires.
+        // In smoltcp 0.12 updating the addresses flushes the neighbor cache.
+        if now - engine.last_neighbor_flush >= Duration::from_secs(60) {
+            engine.interface.update_ip_addrs(|_| {});
+            engine.last_neighbor_flush = now;
+        }
         engine.ingress.expire(now);
         engine.blocked.clear();
         let mut reply = Writer::new(true);

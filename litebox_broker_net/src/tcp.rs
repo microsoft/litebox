@@ -11,12 +11,13 @@
 //! when the process ends. A connection beyond the guest is one smoltcp
 //! socket on the Ethernet interface.
 
+use super::channels::{End, STREAM_BYTES};
+use super::{Entry, Kind, Sockets, Stack, zeroed};
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::net::SocketAddrV4;
 use core::sync::atomic::AtomicU32;
-use core::time::Duration;
 use litebox_broker_core::readiness::ReadinessRegistration;
 use litebox_broker_core::socket::{
     GuestSocketBinding, GuestSourceLease, PlatformConnectError, PlatformSocketStatus,
@@ -30,31 +31,6 @@ use litebox_broker_protocol::socket::{
     SocketOptionValue, SocketOutcome,
 };
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
-use smoltcp::iface::SocketHandle;
-use smoltcp::socket::tcp::{self, State};
-use smoltcp::storage::RingBuffer;
-
-use super::{CONNECT_TIMEOUT, Entry, Kind, Run, Sockets, Stack, socket_address, zeroed};
-
-/// The receive buffer, as Linux's default (`tcp_rmem`).
-const RECEIVE_BUFFER_SIZE: usize = 128 * 1024;
-const SEND_BUFFER_SIZE: usize = 64 * 1024;
-
-const KEEP_ALIVE_INTERVAL: smoltcp::time::Duration = smoltcp::time::Duration::from_secs(75);
-
-/// How long sent data may go unacknowledged before the connection is
-/// aborted: Linux's default (`tcp_retries2` = 15). Set only while data or
-/// a FIN waits to be acknowledged, or keep-alive is on (see
-/// [`Tcp::arm_timeout`]): smoltcp counts it from the last packet received,
-/// so it would also end an idle connection, which Linux keeps open.
-const UNACKNOWLEDGED_TIMEOUT: Duration = Duration::from_millis(924_600);
-
-/// While data waits to be sent, e.g., to a peer whose window is closed, a
-/// probe (smoltcp's keep-alive, which the peer acknowledges with its
-/// window) at least this often: as Linux's persist timer, a peer that
-/// answers keeps the connection, however long its window stays closed.
-/// Linux's backs off to this.
-const ZERO_WINDOW_PROBE_INTERVAL: smoltcp::time::Duration = smoltcp::time::Duration::from_secs(120);
 
 #[expect(
     clippy::struct_excessive_bools,
@@ -70,11 +46,7 @@ pub(super) struct Tcp {
     keep_alive: bool,
     /// Retiring resets the connection.
     abort_on_close: bool,
-    /// Unread data held apart, which reads then take: after a read
-    /// shutdown, what was received before it; for an external connection
-    /// in TIME-WAIT, what is left (smoltcp clears its buffers as TIME-WAIT
-    /// ends; Linux keeps it). In the stack's memory budget until all read
-    /// (see [`Tcp::save`]).
+    /// Bytes held across read shutdown, charged until consumed.
     saved: Option<Vec<u8>>,
     /// After a read shutdown, later data is discarded.
     read_shutdown: bool,
@@ -94,16 +66,6 @@ pub(super) struct Tcp {
     /// The reader whose peek started at offset zero, unless a receive came
     /// after it (see [`Tcp::continue_peek`]).
     peek_reader: Option<ObjectHandle>,
-    /// Data waits to be sent, so the socket probes (see
-    /// [`ZERO_WINDOW_PROBE_INTERVAL`]).
-    probing: bool,
-    /// Data or a FIN waits to be acknowledged, so the connection times out
-    /// (see [`UNACKNOWLEDGED_TIMEOUT`]).
-    unacknowledged: bool,
-    /// When smoltcp last heard from the peer, as far as the stack saw.
-    heard: Duration,
-    /// Since when the timeout is armed (see [`Tcp::arm_timeout`]).
-    armed: Option<Duration>,
 }
 
 enum Phase {
@@ -112,7 +74,7 @@ enum Phase {
     /// A guest connection: a socket pair, and the end of it.
     Internal(u64, usize),
     /// A connection beyond the guest.
-    External(SocketHandle),
+    Channel(u64),
 }
 
 struct Listener {
@@ -130,52 +92,6 @@ pub(super) struct Queued {
     /// The destination it connected to: the accepted socket's address.
     local: SocketAddrV4,
     lease: GuestSourceLease,
-}
-
-/// Fails if the stack's memory budget (see `MAX_BUFFER_BYTES`), or memory,
-/// has no room for its buffers.
-fn new_socket(
-    sockets: &Sockets,
-    no_delay: bool,
-    keep_alive: bool,
-) -> BrokerResult<tcp::Socket<'static>> {
-    if sockets.room() < RECEIVE_BUFFER_SIZE + SEND_BUFFER_SIZE {
-        return Err(BrokerError::OutOfMemory);
-    }
-    let mut socket = tcp::Socket::new(
-        RingBuffer::new(zeroed(RECEIVE_BUFFER_SIZE)?),
-        RingBuffer::new(zeroed(SEND_BUFFER_SIZE)?),
-    );
-    apply_options(&mut socket, no_delay, keep_alive, false);
-    Ok(socket)
-}
-
-fn take_received(socket: &mut tcp::Socket) -> BrokerResult<Vec<u8>> {
-    let mut data = zeroed(socket.recv_queue())?;
-    let copied = socket.recv_slice(&mut data).unwrap_or(0);
-    data.truncate(copied);
-    Ok(data)
-}
-
-/// The guest's options, and probing (see [`ZERO_WINDOW_PROBE_INTERVAL`]).
-fn apply_options(socket: &mut tcp::Socket, no_delay: bool, keep_alive: bool, probing: bool) {
-    socket.set_nagle_enabled(!no_delay);
-    let keep_alive = keep_alive.then_some(KEEP_ALIVE_INTERVAL);
-    socket.set_keep_alive(if probing {
-        Some(keep_alive.map_or(ZERO_WINDOW_PROBE_INTERVAL, |interval| {
-            interval.min(ZERO_WINDOW_PROBE_INTERVAL)
-        }))
-    } else {
-        keep_alive
-    });
-}
-
-/// Whether the guest may write, as Linux's `sk_stream_is_writeable`: the
-/// send buffer's free space is at least half of what it holds, so a writer
-/// woken by acknowledgments writes in bulk, not a few bytes at a time.
-fn writable(socket: &tcp::Socket) -> bool {
-    let queued = socket.send_queue();
-    socket.can_send() && socket.send_capacity() - queued >= queued / 2
 }
 
 impl Tcp {
@@ -197,10 +113,6 @@ impl Tcp {
             pending_error: None,
             waitall: None,
             peek_reader: None,
-            probing: false,
-            unacknowledged: false,
-            heard: Duration::ZERO,
-            armed: None,
         }
     }
 
@@ -233,7 +145,7 @@ impl Tcp {
                     queue: VecDeque::new(),
                 });
             }
-            Phase::Internal(..) | Phase::External(_) => {
+            _ => {
                 return Ok(SocketOutcome::Failed(SocketError::InvalidArgument));
             }
         }
@@ -290,7 +202,7 @@ impl Tcp {
 
     /// Follows the connection's progress; returns the readiness, and whether
     /// to republish it (a `WAITALL` peek may now complete).
-    pub(super) fn update(&mut self, sockets: &mut Sockets, run: &Run) -> (ReadinessFlags, bool) {
+    pub(super) fn update(&mut self, sockets: &mut Sockets, room: usize) -> (ReadinessFlags, bool) {
         match &self.phase {
             Phase::Unrealized => {
                 let flags = if matches!(self.status, SocketConnectionStatus::Failed(_)) {
@@ -313,14 +225,57 @@ impl Tcp {
                     return (ReadinessFlags::default(), false);
                 };
                 self.observe(pair, end);
-                let writable = pair.writable(end, run.room) || pair.peer_closed(end);
+                let writable = pair.writable(end, room) || pair.peer_closed(end);
                 if self.read_shutdown && sockets.discard_pair(id, end) != 0 {
                     self.discarded = true;
                 }
                 let available = self.available(sockets);
                 self.readiness(available, writable)
             }
-            &Phase::External(handle) => self.update_external(sockets, handle, run),
+            &Phase::Channel(id) => {
+                let Some(s) = sockets.channels.stream(id) else {
+                    return (ReadinessFlags::ERROR, false);
+                };
+                if self.status == SocketConnectionStatus::Connecting {
+                    if s.connected {
+                        self.status = SocketConnectionStatus::Connected;
+                    } else if let Some(end) = s.end {
+                        self.status = SocketConnectionStatus::Failed(if end == End::TimedOut {
+                            SocketError::TimedOut
+                        } else {
+                            SocketError::ConnectionRefused
+                        });
+                    } else {
+                        return (ReadinessFlags::default(), false);
+                    }
+                }
+                if matches!(self.status, SocketConnectionStatus::Failed(_)) {
+                    return (ReadinessFlags::ERROR, false);
+                }
+                self.peer_closed |= s.eof;
+                if let Some(end) = s.end
+                    && !self.reset
+                    && end != End::Finished
+                {
+                    self.reset = true;
+                    self.pending_error = Some(if end == End::TimedOut {
+                        SocketError::TimedOut
+                    } else {
+                        SocketError::ConnectionReset
+                    });
+                }
+                if self.read_shutdown && !s.rx.is_empty() {
+                    if self.write_shutdown {
+                        s.abort = true;
+                    }
+                    self.discarded = true;
+                    s.rx.clear();
+                }
+                self.readiness(
+                    self.saved.as_ref().map_or(s.rx.len(), Vec::len),
+                    s.writable(),
+                )
+            }
         }
     }
 
@@ -334,101 +289,6 @@ impl Tcp {
         if pair.peer_finished(end) {
             self.peer_closed = true;
         }
-    }
-
-    fn update_external(
-        &mut self,
-        sockets: &mut Sockets,
-        handle: SocketHandle,
-        run: &Run,
-    ) -> (ReadinessFlags, bool) {
-        let timed_out = run.timed_out.contains(&handle);
-        let socket = sockets.tcp(handle);
-        let state = socket.state();
-        if self.status == SocketConnectionStatus::Connecting {
-            match state {
-                State::SynSent | State::SynReceived => {}
-                // A reset (refusal) ends the attempt early; else a timeout.
-                State::Closed => {
-                    self.status = SocketConnectionStatus::Failed(if timed_out {
-                        SocketError::TimedOut
-                    } else {
-                        SocketError::ConnectionRefused
-                    });
-                }
-                _ => {
-                    self.status = SocketConnectionStatus::Connected;
-                    self.heard = run.now;
-                }
-            }
-        }
-        match self.status {
-            SocketConnectionStatus::Connected => {}
-            SocketConnectionStatus::Failed(_) => return (ReadinessFlags::ERROR, false),
-            _ => return (ReadinessFlags::default(), false),
-        }
-        if matches!(
-            state,
-            State::CloseWait | State::LastAck | State::Closing | State::TimeWait
-        ) {
-            self.peer_closed = true;
-        }
-        if state == State::TimeWait
-            && self.saved.is_none()
-            && let Ok(data) = take_received(socket)
-        {
-            self.save(sockets, data);
-        }
-        let socket = sockets.tcp(handle);
-        if let (Some(local), Some(remote)) = (socket.local_endpoint(), socket.remote_endpoint())
-            && run
-                .heard
-                .binary_search(&(socket_address(local), socket_address(remote)))
-                .is_ok()
-        {
-            self.heard = run.now;
-        }
-        let probing = socket.send_queue() != 0 && state != State::Closed;
-        if probing && !self.probing {
-            // smoltcp starts counting anew as data is queued to send.
-            self.heard = run.now;
-        }
-        if probing != self.probing {
-            self.probing = probing;
-            apply_options(socket, self.no_delay, self.keep_alive, probing);
-        }
-        // As Linux retransmits a FIN as data, within the same timeout.
-        let unacknowledged =
-            probing || matches!(state, State::FinWait1 | State::Closing | State::LastAck);
-        self.unacknowledged = unacknowledged;
-        self.arm_timeout(socket, run.now);
-        if state == State::Closed && !self.reset {
-            // smoltcp timed it out, or the peer reset it, unless both sides
-            // closed: smoltcp ends that only with all sent acknowledged, so
-            // unacknowledged data means a reset (that of only the FIN looks
-            // as an end).
-            if timed_out {
-                self.reset = true;
-                self.pending_error = Some(SocketError::TimedOut);
-            } else if !(self.peer_closed && self.write_shutdown) || socket.send_queue() != 0 {
-                self.reset = true;
-                self.pending_error = Some(SocketError::ConnectionReset);
-            }
-        }
-        if self.read_shutdown && socket.recv_queue() != 0 {
-            if matches!(state, State::FinWait1 | State::FinWait2) {
-                // Data after both directions' shutdowns: as Linux (per
-                // RFC 1122), a reset.
-                socket.abort();
-                self.reset = true;
-                self.pending_error = Some(SocketError::ConnectionReset);
-            }
-            while socket.recv_queue() != 0 && socket.recv(|data| (data.len(), ())).is_ok() {}
-            self.discarded = true;
-        }
-        let writable = writable(socket);
-        let available = self.available(sockets);
-        self.readiness(available, writable)
     }
 
     /// Holds `data` apart (see [`Self::saved`]), in the stack's memory
@@ -455,7 +315,7 @@ impl Tcp {
         }
         match self.phase {
             Phase::Internal(id, end) => sockets.pair(id).map_or(0, |pair| pair.available(end)),
-            Phase::External(handle) => sockets.tcp(handle).recv_queue(),
+            Phase::Channel(id) => sockets.channels.stream(id).map_or(0, |s| s.rx.len()),
             _ => 0,
         }
     }
@@ -489,20 +349,6 @@ impl Tcp {
             self.waitall = None;
         }
         (flags, waited)
-    }
-
-    /// For a connection: the timeout while data or a FIN waits to be
-    /// acknowledged, or keep-alive is on, as Linux aborts then; none
-    /// otherwise. smoltcp counts it from when it last heard from the peer,
-    /// which, on a connection idle until it is armed, may be long before;
-    /// Linux counts from then (its retransmissions, or keep-alive probes).
-    /// So it is extended by the silence before.
-    fn arm_timeout(&mut self, socket: &mut tcp::Socket, now: Duration) {
-        let armed = (self.unacknowledged || self.keep_alive).then(|| self.armed.unwrap_or(now));
-        self.armed = armed;
-        socket.set_timeout(
-            armed.map(|armed| (UNACKNOWLEDGED_TIMEOUT + armed.saturating_sub(self.heard)).into()),
-        );
     }
 
     /// The stream's end: a reset reports itself once, then the end.
@@ -545,7 +391,7 @@ impl Tcp {
     ) -> BrokerResult<SocketOutcome<PlatformStreamReceive>> {
         let length = output.len();
         self.continue_peek(reader, flags, peek_offset)?;
-        if !matches!(self.phase, Phase::Internal(..) | Phase::External(_)) {
+        if matches!(self.phase, Phase::Unrealized | Phase::Listening(_)) {
             return Ok(SocketOutcome::Failed(SocketError::NotConnected));
         }
         match self.status {
@@ -561,9 +407,7 @@ impl Tcp {
                 self.observe(pair, end);
                 ended |= self.reset || self.peer_closed;
             }
-            Phase::External(handle) => {
-                ended |= self.peer_closed || !sockets.tcp(handle).may_recv();
-            }
+            Phase::Channel(_) => ended |= self.peer_closed,
             _ => {}
         }
         let available = self.available(sockets);
@@ -612,39 +456,17 @@ impl Tcp {
                 sockets.read_pair(id, pair_end, start, end, peek, output)?;
                 end - start
             }
-            (None, &Phase::External(handle)) if peek => {
-                // smoltcp peeks past the first contiguous part of its receive
-                // buffer only into a slice, so a peek stages the bytes.
-                let mut data = zeroed(end)?;
-                let copied = sockets
-                    .tcp(handle)
-                    .peek_slice(&mut data)
-                    .map_err(|_| BrokerError::Internal)?;
-                let peeked = data.get(start..copied).ok_or(BrokerError::Internal)?;
-                output.copy_from_slice_at(0, peeked)?;
-                peeked.len()
-            }
-            (None, &Phase::External(handle)) => {
-                let socket = sockets.tcp(handle);
-                let mut received = 0;
-                // smoltcp passes its receive buffer's bytes one contiguous part
-                // at a time, and there are two parts at most. Once the peer has
-                // closed, a drained socket fails to pass any more.
-                for _ in 0..2 {
-                    if received == end {
-                        break;
+            (None, &Phase::Channel(id)) => {
+                let s = sockets.channels.stream(id).ok_or(BrokerError::Internal)?;
+                litebox_broker_core::transfer::copy_from_queue(&s.rx, start..end, output)?;
+                if !peek {
+                    let full = s.full();
+                    s.rx.drain(..end);
+                    if full {
+                        sockets.channels.consumed();
                     }
-                    received += socket
-                        .recv(|part| {
-                            let len = part.len().min(end - received);
-                            match output.copy_from_slice_at(received, &part[..len]) {
-                                Ok(()) => (len, Ok(len)),
-                                Err(fault) => (0, Err(fault)),
-                            }
-                        })
-                        .map_err(|_| BrokerError::Internal)??;
                 }
-                received
+                end - start
             }
             (None, _) => return Err(BrokerError::Internal),
         };
@@ -664,7 +486,7 @@ impl Tcp {
         if self.write_shutdown {
             return Ok(SocketOutcome::Failed(SocketError::Shutdown));
         }
-        if !matches!(self.phase, Phase::Internal(..) | Phase::External(_)) {
+        if matches!(self.phase, Phase::Unrealized | Phase::Listening(_)) {
             return Ok(SocketOutcome::Failed(SocketError::NotConnected));
         }
         match self.status {
@@ -691,22 +513,11 @@ impl Tcp {
                 }
                 sockets.write_pair(id, end, data)?
             }
-            Phase::External(handle) => {
-                let socket = sockets.tcp(handle);
-                if !socket.may_send() {
-                    return Ok(SocketOutcome::Failed(SocketError::NotConnected));
-                }
-                // smoltcp queues its send buffer's room a contiguous part at a
-                // time and cannot take a part back, so the bytes that fit are
-                // staged first: none are sent if their copy faults.
-                let room = socket.send_capacity() - socket.send_queue();
-                let mut staged = zeroed(data.len().min(room))?;
-                data.copy_to_slice_at(0, &mut staged)?;
-                match socket.send_slice(&staged) {
-                    Ok(sent) => sent,
-                    Err(_) => return Ok(SocketOutcome::Failed(SocketError::NotConnected)),
-                }
-            }
+            Phase::Channel(id) => sockets
+                .channels
+                .stream(id)
+                .ok_or(BrokerError::Internal)?
+                .send(data)?,
             _ => return Err(BrokerError::Internal),
         };
         if sent == 0 {
@@ -725,10 +536,12 @@ impl Tcp {
             SocketOptionValue::KeepAlive(enabled) => self.keep_alive = enabled,
             _ => return Err(BrokerError::UnsupportedOperation),
         }
-        if let Phase::External(handle) = self.phase {
-            let socket = sockets.tcp(handle);
-            // The timeout follows as the stack runs, after the operation.
-            apply_options(socket, self.no_delay, self.keep_alive, self.probing);
+        if let Phase::Channel(id) = self.phase {
+            sockets
+                .channels
+                .stream(id)
+                .ok_or(BrokerError::Internal)?
+                .options = Some((self.no_delay, self.keep_alive));
         }
         Ok(())
     }
@@ -776,18 +589,26 @@ impl Tcp {
                     && let Some(Entry {
                         kind: Kind::Tcp(listener),
                         ..
-                    }) = stack.entries.get_mut(&listener)
+                    }) = stack.entries.get_mut(listener)
                 {
                     listener.discard_queued(&mut stack.sockets, id);
                 }
                 stack.sockets.close_pair(id, end, reset);
             }
-            Phase::External(handle) => {
-                let unread = unread || stack.sockets.tcp(handle).recv_queue() != 0;
-                let abort = self.abort_on_close
-                    || self.status == SocketConnectionStatus::Connecting
-                    || unread;
-                stack.close_tcp(handle, abort);
+            Phase::Channel(id) => {
+                let unread = unread
+                    || stack
+                        .sockets
+                        .channels
+                        .stream(id)
+                        .is_some_and(|s| !s.rx.is_empty());
+                stack.sockets.channels.close(
+                    id,
+                    self.abort_on_close
+                        || unread
+                        || self.status == SocketConnectionStatus::Connecting,
+                    stack.now(),
+                );
             }
         }
     }
@@ -803,7 +624,7 @@ pub(super) struct Accepted {
 
 impl Stack {
     fn tcp_entry(&mut self, id: u64) -> Option<&mut Tcp> {
-        match &mut self.entries.get_mut(&id)?.kind {
+        match &mut self.entries.get_mut(id)?.kind {
             Kind::Tcp(tcp) => Some(tcp),
             Kind::Udp(_) => None,
         }
@@ -818,7 +639,7 @@ impl Stack {
         lease: Option<GuestSourceLease>,
     ) -> Result<SocketConnectionStatus, PlatformConnectError> {
         let unchanged = PlatformConnectError::PeerUnchanged(BrokerError::Internal);
-        let process = self.entries.get(&id).ok_or(unchanged)?.process;
+        let process = self.entries.get(id).ok_or(unchanged)?.process;
         let tcp = self.tcp_entry(id).ok_or(unchanged)?;
         if !matches!(tcp.phase, Phase::Unrealized)
             || tcp.status != SocketConnectionStatus::Unconnected
@@ -888,7 +709,10 @@ impl Stack {
         let Some(listener) = listener else {
             return Ok(Err(SocketError::ConnectionRefused));
         };
-        let pair = self.sockets.open_pair(listener);
+        let pair = self
+            .sockets
+            .open_pair(listener)
+            .map_err(PlatformConnectError::PeerUnchanged)?;
         let Some(Phase::Listening(queue)) = self.tcp_entry(listener).map(|tcp| &mut tcp.phase)
         else {
             return Err(PlatformConnectError::PeerUnchanged(BrokerError::Internal));
@@ -919,22 +743,24 @@ impl Stack {
         if !self.has_network() || super::is_broadcast(*destination.ip()) {
             return Ok(Err(SocketError::NetworkUnreachable));
         }
-        // As Linux, which lets the port be bound again (with `SO_REUSEADDR`),
-        // but not the connection be made twice.
-        if self.connection_exists(source, destination) {
-            return Ok(Err(SocketError::AddressNotAvailable));
-        }
         let tcp = self.tcp_entry(id).ok_or(unchanged)?;
         let (no_delay, keep_alive) = (tcp.no_delay, tcp.keep_alive);
-        let mut socket = new_socket(&self.sockets, no_delay, keep_alive)
-            .map_err(PlatformConnectError::PeerUnchanged)?;
-        socket.set_timeout(Some(CONNECT_TIMEOUT.into()));
-        let (interface, _) = self.ethernet.as_mut().ok_or(unchanged)?;
-        if let Err(error) = socket.connect(interface.context(), destination, source) {
-            log::debug!("tcp connect to {destination} from {source}: {error:?}");
-            return Err(unchanged);
+        if self.sockets.room() < STREAM_BYTES {
+            return Err(PlatformConnectError::PeerUnchanged(
+                BrokerError::OutOfMemory,
+            ));
         }
-        Ok(Ok(Phase::External(self.sockets.set.add(socket))))
+        Ok(
+            if self
+                .sockets
+                .channels
+                .connect(id, source, destination, (no_delay, keep_alive))
+            {
+                Ok(Phase::Channel(id))
+            } else {
+                Err(SocketError::AddressNotAvailable)
+            },
+        )
     }
 
     /// The oldest guest connection queued at listener `id`, as a new socket
@@ -944,7 +770,7 @@ impl Stack {
         id: u64,
         registration: ReadinessRegistration,
     ) -> BrokerResult<SocketOutcome<Accepted>> {
-        let process = self.entries.get(&id).ok_or(BrokerError::Internal)?.process;
+        let process = self.entries.get(id).ok_or(BrokerError::Internal)?.process;
         let (process_sockets, _) = self.socket_counts(process);
         let max_sockets_per_process = self.max_sockets_per_process;
         let listener = self.tcp_entry(id).ok_or(BrokerError::Internal)?;
@@ -960,6 +786,13 @@ impl Stack {
         if process_sockets + 1 - own > max_sockets_per_process {
             return Err(BrokerError::ResourceExhausted);
         }
+        // Reserve before taking the queued lease. Growth can move the
+        // listener, so look it up by its stable ID again afterwards.
+        self.entries.reserve()?;
+        let Phase::Listening(queue) = &mut self.tcp_entry(id).ok_or(BrokerError::Internal)?.phase
+        else {
+            return Err(BrokerError::Internal);
+        };
         let queued = queue.queue.pop_front().ok_or(BrokerError::Internal)?;
         self.sockets.pair(queued.pair)?.queued_at = None;
         let mut tcp = Tcp::new();
@@ -988,7 +821,7 @@ impl Stack {
         let Some(Entry {
             kind: Kind::Tcp(tcp),
             ..
-        }) = self.entries.get_mut(&id)
+        }) = self.entries.get_mut(id)
         else {
             return Err(BrokerError::Internal);
         };
@@ -1016,19 +849,14 @@ impl Stack {
             ShutdownMode::Both => (true, true),
             _ => return Err(BrokerError::UnsupportedOperation),
         };
-        if let (Phase::External(handle), SocketConnectionStatus::Connecting) =
-            (&tcp.phase, tcp.status)
-        {
-            // As Linux's `tcp_disconnect`: the attempt ends, without a reset,
-            // and reports one. Linux's socket may connect again; as on the
-            // userland broker, the broker core's has failed.
-            self.sockets.set.remove(*handle);
+        if let (Phase::Channel(id), SocketConnectionStatus::Connecting) = (&tcp.phase, tcp.status) {
+            self.sockets.channels.remove(*id);
             tcp.phase = Phase::Unrealized;
             tcp.status = SocketConnectionStatus::Failed(SocketError::ConnectionReset);
             tcp.pending_error = Some(SocketError::ConnectionReset);
             return Ok(SocketOutcome::Completed(()));
         }
-        if !matches!(tcp.phase, Phase::Internal(..) | Phase::External(_))
+        if matches!(tcp.phase, Phase::Unrealized | Phase::Listening(_))
             || tcp.status != SocketConnectionStatus::Connected
             // As Linux's, closed (`ENOTCONN`), its error left pending.
             || tcp.reset
@@ -1045,7 +873,14 @@ impl Stack {
                             .read_pair(pair, end, 0, available, false, &mut data)?;
                         data
                     }
-                    Phase::External(handle) => take_received(self.sockets.tcp(handle))?,
+                    Phase::Channel(id) => self
+                        .sockets
+                        .channels
+                        .stream(id)
+                        .ok_or(BrokerError::Internal)?
+                        .rx
+                        .drain(..)
+                        .collect(),
                     _ => return Err(BrokerError::Internal),
                 };
                 tcp.save(&mut self.sockets, data);
@@ -1055,7 +890,12 @@ impl Stack {
         if write && !tcp.write_shutdown {
             match tcp.phase {
                 Phase::Internal(pair, end) => self.sockets.pair(pair)?.finish(end),
-                Phase::External(handle) => self.sockets.tcp(handle).close(),
+                Phase::Channel(id) => self
+                    .sockets
+                    .channels
+                    .stream(id)
+                    .ok_or(BrokerError::Internal)?
+                    .finish(),
                 _ => return Err(BrokerError::Internal),
             }
             tcp.write_shutdown = true;

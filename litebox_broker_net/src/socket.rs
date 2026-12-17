@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! The broker core's view: [`SmoltcpSocketProvider`] creates [`SmoltcpSocket`]s, handles to
+//! The broker core's view: [`NetworkSocketProvider`] creates [`NetworkSocket`]s, handles to
 //! the stack's sockets by ID. Every operation runs the stack afterwards
 //! (see `Shared::run`), so what it queued is sent at once.
 
@@ -26,9 +26,9 @@ use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 
 use super::tcp::Tcp;
 use super::udp::Udp;
-use super::{Entry, Kind, Shared, SmoltcpSocketProvider, Sockets, Stack};
+use super::{Entry, Kind, NetworkSocketProvider, Shared, Sockets, Stack};
 
-impl SocketProvider for SmoltcpSocketProvider {
+impl SocketProvider for NetworkSocketProvider {
     fn create(
         &self,
         process_key: ProcessKey,
@@ -55,9 +55,10 @@ impl SocketProvider for SmoltcpSocketProvider {
             if process_sockets >= stack.max_sockets_per_process || sockets >= stack.max_sockets {
                 return Err(BrokerError::ResourceExhausted);
             }
+            stack.entries.reserve()?;
             Ok(stack.insert(Entry::new(process_key, readiness, kind), initial))
         })?;
-        Ok(Arc::new(SmoltcpSocket {
+        Ok(Arc::new(NetworkSocket {
             id,
             shared: self.0.clone(),
             snapshot,
@@ -73,21 +74,21 @@ impl SocketProvider for SmoltcpSocketProvider {
     }
 }
 
-struct SmoltcpSocket {
+struct NetworkSocket {
     id: u64,
     shared: Arc<Shared>,
     snapshot: Arc<AtomicU32>,
 }
 
 impl Stack {
-    /// The socket's state and the smoltcp sockets; a retired socket is gone.
-    fn parts(&mut self, id: u64) -> BrokerResult<(&mut Kind, &mut Sockets)> {
-        let entry = self.entries.get_mut(&id).ok_or(BrokerError::Internal)?;
+    /// The socket's state and shared buffers; a retired socket is gone.
+    pub(super) fn parts(&mut self, id: u64) -> BrokerResult<(&mut Kind, &mut Sockets)> {
+        let entry = self.entries.get_mut(id).ok_or(BrokerError::Internal)?;
         Ok((&mut entry.kind, &mut self.sockets))
     }
 }
 
-impl SmoltcpSocket {
+impl NetworkSocket {
     fn run<R>(&self, f: impl FnOnce(&mut Stack) -> R) -> R {
         self.shared.run(f)
     }
@@ -108,7 +109,7 @@ fn invalid<T>() -> SocketOutcome<T> {
     SocketOutcome::Failed(SocketError::InvalidArgument)
 }
 
-impl PlatformSocket for SmoltcpSocket {
+impl PlatformSocket for NetworkSocket {
     fn bind(&self, request: SocketBindRequest) -> BrokerResult<SocketOutcome<SocketAddrV4>> {
         // This provider addresses sockets in isolation.
         let SocketBindRequest::Isolated(binding) = request else {
@@ -132,7 +133,7 @@ impl PlatformSocket for SmoltcpSocket {
         Ok(match accepted {
             SocketOutcome::Completed(accepted) => {
                 SocketOutcome::Completed(AcceptedPlatformSocket {
-                    socket: Arc::new(SmoltcpSocket {
+                    socket: Arc::new(NetworkSocket {
                         id: accepted.id,
                         shared: self.shared.clone(),
                         snapshot: accepted.snapshot,

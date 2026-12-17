@@ -13,6 +13,7 @@ use litebox_platform_vm_kernel::KERNEL_OFFSET;
 /// filesystem or a workload's writable view. No ELF is loaded here.
 pub struct Drivers {
     pub console: Option<&'static [u8]>,
+    pub net: Option<&'static [u8]>,
     pub vsock: Option<&'static [u8]>,
     pub fs: Option<&'static [u8]>,
 }
@@ -59,14 +60,15 @@ impl Payload {
     /// Top-level boot files take precedence over the system root's copies.
     /// Never search inside container subtrees, symlinks, or virtio-fs shares.
     pub fn drivers(&self) -> Result<Drivers, &'static str> {
-        use crate::{console_driver, fs_driver, vsock_driver};
+        use crate::{console_driver, fs_driver, net_driver, vsock_driver};
         let mut images = Drivers {
             console: self.file(console_driver::IMAGE),
+            net: self.file(net_driver::IMAGE),
             vsock: self.file(vsock_driver::IMAGE),
             fs: self.file(fs_driver::IMAGE),
         };
         if let Some(root) = self.file("rootfs.tar")
-            && [images.console, images.vsock, images.fs].contains(&None)
+            && [images.console, images.net, images.vsock, images.fs].contains(&None)
         {
             for entry in archive_entries(root) {
                 let (entry, content) = entry.map_err(|_| "invalid rootfs archive")?;
@@ -84,6 +86,7 @@ impl Payload {
                 };
                 let slot = match name {
                     console_driver::IMAGE => &mut images.console,
+                    net_driver::IMAGE => &mut images.net,
                     vsock_driver::IMAGE => &mut images.vsock,
                     fs_driver::IMAGE => &mut images.fs,
                     _ => continue,

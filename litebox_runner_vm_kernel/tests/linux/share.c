@@ -25,6 +25,7 @@
 #include <sys/file.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int fail(const char *what) {
@@ -80,6 +81,25 @@ static int big_bytes(const unsigned char *buf, size_t length, off_t offset) {
     return 1;
 }
 
+// Copy big.bin through the writable bind and check the bytes after reading
+// them back. Neither payload fits in the filesystem driver's IPC window.
+static int copy_chunk(int fd, unsigned char *buf, size_t size, off_t offset) {
+    size_t done = 0;
+    while (done < size) {
+        ssize_t n = write(fd, buf + done, size - done);
+        if (n <= 0) return fail("write big copy");
+        done += n;
+    }
+    memset(buf, 0, size);
+    done = 0;
+    while (done < size) {
+        ssize_t n = pread(fd, buf + done, size - done, offset + done);
+        if (n <= 0) return fail("read big copy");
+        done += n;
+    }
+    return !big_bytes(buf, size, offset);
+}
+
 // Reads big.bin in reads larger than a request carries, then its end at an
 // offset; prints its size.
 static int read_big(void) {
@@ -92,13 +112,17 @@ static int read_big(void) {
     if (fd < 0) return fail("big.bin");
     struct stat st;
     if (fstat(fd, &st) != 0) return fail("fstat big.bin");
+    const char *path = "/mnt/host/rw/big.copy";
+    int copy = open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (copy < 0) return fail(path);
     off_t total = 0;
     ssize_t n;
     while ((n = read(fd, buf, chunk)) > 0) {
-        if (!big_bytes(buf, n, total)) return 1;
+        if (!big_bytes(buf, n, total) || copy_chunk(copy, buf, n, total)) return 1;
         total += n;
     }
     if (n < 0) return fail("read big.bin");
+    if (close(copy) != 0 || unlink(path) != 0) return fail(path);
     if (total != st.st_size || !S_ISREG(st.st_mode)) {
         fprintf(stderr, "big.bin: read %lld bytes, stat says %lld\n", (long long)total,
                 (long long)st.st_size);
@@ -223,6 +247,20 @@ int main(void) {
         return 1;
     }
     printf("many: %d entries\n", many);
+    // Two broker associations contend for one connection. Mix different
+    // metadata replies, including under the short broker slices stress test.
+    pid_t child = fork();
+    if (child < 0) return fail("fork");
+    if (child == 0) {
+        const char expected[] = "greeting.txt";
+        for (int i = 0; i < 100; i++) {
+            char target[sizeof expected];
+            ssize_t n = readlink("/mnt/host/link.txt", target, sizeof target);
+            if (n != sizeof expected - 1 || memcmp(target, expected, sizeof expected - 1) != 0)
+                _exit(1);
+        }
+        _exit(0);
+    }
     for (int i = 0; i < 200; i++) {
         char path[64];
         snprintf(path, sizeof path, "/mnt/host/many/f%04d", i);
@@ -231,6 +269,13 @@ int main(void) {
             fprintf(stderr, "%s is not a regular file\n", path);
             return 1;
         }
+    }
+
+    int status;
+    if (waitpid(child, &status, 0) != child) return fail("waitpid");
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "concurrent readlink failed\n");
+        return 1;
     }
 
     if (!read_only(open("/mnt/host/greeting.txt", O_WRONLY), "open for writing") ||
