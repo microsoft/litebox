@@ -14,6 +14,7 @@ mod host_compute;
 mod layers;
 mod logger;
 mod security;
+mod strings;
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
@@ -865,27 +866,23 @@ mod tests {
             )
         })
         .unwrap();
-        let (mut string, mut length) = (std::ptr::null_mut(), 0);
-        // SAFETY: `descriptor` is valid, and `string` and `length` outlive the call.
+        let descriptor = std::mem::DropGuard::new(descriptor, |descriptor| {
+            // SAFETY: GetSecurityInfo returned this descriptor for the caller to free.
+            unsafe { LocalFree(descriptor) };
+        });
+        let mut string = strings::WideOutput::local();
+        // SAFETY: `descriptor` is valid and the call returns a LocalFree-owned SDDL string.
         let converted = unsafe {
             ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                descriptor,
+                *descriptor,
                 SDDL_REVISION_1,
                 DACL_SECURITY_INFORMATION,
-                &raw mut string,
-                &raw mut length,
+                string.as_mut_ptr(),
+                std::ptr::null_mut(),
             )
         };
         assert_ne!(converted, 0, "{}", io::Error::last_os_error());
-        // SAFETY: the call returned `length` units for the caller to free, as `GetSecurityInfo`
-        // did `descriptor`.
-        unsafe {
-            let sddl =
-                String::from_utf16_lossy(std::slice::from_raw_parts(string, length as usize));
-            LocalFree(string.cast());
-            LocalFree(descriptor);
-            sddl
-        }
+        string.into_string()
     }
 
     #[test]

@@ -6,25 +6,18 @@
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt as _;
-use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+use std::os::windows::io::{AsRawHandle as _, OwnedHandle};
 use std::path::Path;
-use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::ptr::null_mut;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{
-    ERROR_IO_PENDING, ERROR_PIPE_BUSY, WAIT_OBJECT_0, WAIT_TIMEOUT,
-};
-use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_OVERLAPPED, SECURITY_IDENTIFICATION, WriteFile,
-};
-use windows_sys::Win32::System::IO::{
-    CancelIoEx, GetOverlappedResult, OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0,
-};
+use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
+use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, SECURITY_IDENTIFICATION};
 use windows_sys::Win32::System::Pipes::PeekNamedPipe;
-use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
 use super::{INPUT_POLL, WRITE_POLL};
+use crate::overlapped::Event;
 use crate::{Result, unsupported};
 
 /// go-winio reserves the first instance; containerd's asynchronous `Accept` opens the next.
@@ -71,87 +64,22 @@ fn options(input: bool) -> OpenOptions {
 /// Not a [`File`]: std aborts the process when a synchronous write on an overlapped handle pends.
 pub struct Output {
     handle: OwnedHandle,
-    event: OwnedHandle,
+    event: Event,
 }
 
 impl Output {
     /// `file` must be open for overlapped I/O.
     pub fn new(file: File) -> io::Result<Self> {
-        // SAFETY: manual-reset, unsignalled, with neither attributes nor a name.
-        let event = unsafe { CreateEventW(null(), 1, 0, null()) };
-        if event.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: the call succeeded, so this owns `event`.
-        let event = unsafe { OwnedHandle::from_raw_handle(event) };
         Ok(Self {
             handle: file.into(),
-            event,
+            event: Event::new()?,
         })
     }
 
     /// A pending write is cancelled on deletion, not on a deadline.
-    pub fn write_all(&self, mut data: &[u8], deleted: &AtomicBool) -> io::Result<()> {
-        while !data.is_empty() {
-            match self.write(data, deleted)? {
-                0 => return Err(io::ErrorKind::WriteZero.into()),
-                written => data = &data[written..],
-            }
-        }
-        Ok(())
-    }
-
-    fn write(&self, data: &[u8], deleted: &AtomicBool) -> io::Result<usize> {
-        let handle = self.handle.as_raw_handle();
-        let length = u32::try_from(data.len()).unwrap_or(u32::MAX);
-        // An appending write's offset; a pipe ignores it.
-        let at_end = OVERLAPPED_0_0 {
-            Offset: u32::MAX,
-            OffsetHigh: u32::MAX,
-        };
-        let mut overlapped = OVERLAPPED {
-            Anonymous: OVERLAPPED_0 { Anonymous: at_end },
-            hEvent: self.event.as_raw_handle(),
-            ..OVERLAPPED::default()
-        };
-        // SAFETY: `data` and `overlapped` outlive the write: it does not start, or it is waited
-        // for below, cancelled or not.
-        let started = unsafe {
-            WriteFile(
-                handle,
-                data.as_ptr(),
-                length,
-                null_mut(),
-                &raw mut overlapped,
-            )
-        };
-        if started == 0 {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() != i32::try_from(ERROR_IO_PENDING).ok() {
-                return Err(error);
-            }
-            let timeout = u32::try_from(WRITE_POLL.as_millis()).expect("the poll fits in a u32");
-            loop {
-                // SAFETY: the event is open.
-                match unsafe { WaitForSingleObject(self.event.as_raw_handle(), timeout) } {
-                    WAIT_OBJECT_0 => break,
-                    WAIT_TIMEOUT if !deleted.load(Ordering::SeqCst) => {}
-                    _ => {
-                        // SAFETY: `overlapped` names a write on `handle`, which is waited for
-                        // below.
-                        unsafe { CancelIoEx(handle, &raw const overlapped) };
-                        break;
-                    }
-                }
-            }
-        }
-        let mut written = 0;
-        // SAFETY: `overlapped` names a write on `handle` that started. Waiting, this returns once
-        // the write ended, so that `data` and `overlapped` may then be released.
-        if unsafe { GetOverlappedResult(handle, &raw const overlapped, &raw mut written, 1) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(written as usize)
+    pub fn write_all(&mut self, data: &[u8], deleted: &AtomicBool) -> io::Result<()> {
+        self.event
+            .append_all(&self.handle, data, deleted, WRITE_POLL)
     }
 }
 
@@ -196,5 +124,23 @@ impl Logger {
         Err(unsupported(format!(
             "the I/O URI {uri:?}: logging programs are not supported on Windows"
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn successive_writes_append_to_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("output");
+        std::fs::write(&path, b"first").unwrap();
+        let mut output = Output::new(open_file(&path).unwrap()).unwrap();
+        let deleted = AtomicBool::new(false);
+        output.write_all(b" second", &deleted).unwrap();
+        output.write_all(b" third", &deleted).unwrap();
+        drop(output);
+        assert_eq!(std::fs::read(path).unwrap(), b"first second third");
     }
 }

@@ -87,6 +87,8 @@
 #![cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
 
 mod hooks;
+#[cfg(windows)]
+mod overlapped;
 mod rootfs;
 mod sandbox;
 mod service;

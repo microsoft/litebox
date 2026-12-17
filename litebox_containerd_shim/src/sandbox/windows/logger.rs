@@ -5,18 +5,17 @@
 
 use std::io;
 use std::os::windows::io::{AsRawHandle as _, OwnedHandle};
-use std::ptr::null_mut;
 use std::str::FromStr as _;
 use std::sync::{Arc, Mutex};
 
 use log::{LevelFilter, Log, Metadata, Record};
-use windows_sys::Win32::Foundation::{ERROR_NO_DATA, ERROR_PIPE_CONNECTED, SYSTEMTIME};
-use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
-use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, DisconnectNamedPipe};
-use windows_sys::Win32::System::SystemInformation::GetSystemTime;
+use time::UtcDateTime;
+use windows_sys::Win32::Foundation::ERROR_NO_DATA;
+use windows_sys::Win32::System::Pipes::DisconnectNamedPipe;
 
-use super::bridge::{event, overlapped, owner_only_pipe};
+use super::bridge::owner_only_pipe;
 use super::is;
+use crate::overlapped::Event;
 
 pub fn init_log(namespace: &str, id: &str, debug: bool) -> io::Result<()> {
     let level = std::env::var("RUST_LOG")
@@ -41,13 +40,13 @@ struct PipeLog {
     level: LevelFilter,
     pipe: Arc<OwnedHandle>,
     /// Serialize whole lines, including partial writes.
-    event: Mutex<OwnedHandle>,
+    event: Mutex<Event>,
 }
 
 impl PipeLog {
     fn new(name: &str, level: LevelFilter) -> io::Result<Self> {
         let pipe = Arc::new(owner_only_pipe(name)?);
-        let event = Mutex::new(event()?);
+        let event = Mutex::new(Event::new()?);
         std::thread::spawn({
             let pipe = Arc::clone(&pipe);
             move || {
@@ -60,26 +59,9 @@ impl PipeLog {
     }
 
     /// Waits while a connected client does not read, as a full FIFO does on Linux.
-    fn write_all(&self, mut line: &[u8]) -> io::Result<()> {
-        let event = self.event.lock().expect("lock poisoned");
-        while !line.is_empty() {
-            let length = u32::try_from(line.len()).unwrap_or(u32::MAX);
-            // SAFETY: `line` outlives the write, which `overlapped` waits for.
-            let written = overlapped(&self.pipe, &event, |overlapped| unsafe {
-                WriteFile(
-                    self.pipe.as_raw_handle(),
-                    line.as_ptr(),
-                    length,
-                    null_mut(),
-                    overlapped,
-                )
-            })?;
-            if written == 0 {
-                return Err(io::ErrorKind::WriteZero.into());
-            }
-            line = &line[written..];
-        }
-        Ok(())
+    fn write_all(&self, line: &[u8]) -> io::Result<()> {
+        let mut event = self.event.lock().expect("lock poisoned");
+        event.write_all(&self.pipe, line)
     }
 }
 
@@ -94,7 +76,7 @@ impl Log for PipeLog {
         }
         let line = format!(
             "time=\"{}\" level={} msg=\"{}\"\n",
-            now(),
+            timestamp(UtcDateTime::now()),
             record.level().as_str().to_lowercase(),
             record.args()
         );
@@ -106,51 +88,34 @@ impl Log for PipeLog {
 }
 
 fn serve(pipe: &OwnedHandle) -> io::Result<()> {
-    let event = event()?;
+    let mut event = Event::new()?;
     let mut buffer = [0; 512];
-    let length = u32::try_from(buffer.len()).expect("the buffer is 512 bytes long");
     loop {
-        // SAFETY: the connection is waited for.
-        let connected = overlapped(pipe, &event, |overlapped| unsafe {
-            ConnectNamedPipe(pipe.as_raw_handle(), overlapped)
-        });
-        match connected {
-            Ok(_) => {}
-            Err(error) if is(&error, ERROR_PIPE_CONNECTED) || is(&error, ERROR_NO_DATA) => {}
-            Err(error) => return Err(error),
+        if let Err(error) = event.connect(pipe)
+            && !is(&error, ERROR_NO_DATA)
+        {
+            return Err(error);
         }
-        loop {
-            // SAFETY: `buffer` outlives the read, which `overlapped` waits for.
-            let read = overlapped(pipe, &event, |overlapped| unsafe {
-                ReadFile(
-                    pipe.as_raw_handle(),
-                    buffer.as_mut_ptr(),
-                    length,
-                    null_mut(),
-                    overlapped,
-                )
-            });
-            if read.is_err() {
-                break;
-            }
-        }
+        while event.read(pipe, &mut buffer).is_ok() {}
         // SAFETY: `pipe` is open.
         unsafe { DisconnectNamedPipe(pipe.as_raw_handle()) };
     }
 }
 
-fn now() -> String {
-    let mut time = SYSTEMTIME::default();
-    // SAFETY: `time` is writable.
-    unsafe { GetSystemTime(&raw mut time) };
+fn timestamp(time: UtcDateTime) -> String {
+    let (hour, minute, second, millis) = time.as_hms_milli();
     format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
-        time.wYear,
-        time.wMonth,
-        time.wDay,
-        time.wHour,
-        time.wMinute,
-        time.wSecond,
-        time.wMilliseconds
+        "{}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z",
+        time.date()
     )
+}
+
+#[test]
+fn timestamps_are_truncated_to_milliseconds() {
+    let time = UtcDateTime::from_unix_timestamp_nanos(3_723_004_999_999).unwrap();
+    assert_eq!(timestamp(time), "1970-01-01T01:02:03.004Z");
+    assert_eq!(
+        timestamp(UtcDateTime::UNIX_EPOCH),
+        "1970-01-01T00:00:00.000Z"
+    );
 }

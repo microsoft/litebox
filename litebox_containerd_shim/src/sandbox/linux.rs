@@ -10,11 +10,11 @@ mod mount;
 mod vm;
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::{CString, OsString};
+use std::ffi::{CStr, CString, OsString};
 use std::fs::{File, Permissions};
 use std::io::{self, Read as _};
 use std::net::Shutdown;
-use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt as _;
@@ -26,8 +26,9 @@ use std::sync::{Arc, Mutex};
 use litebox_broker_core::socket::SocketAddressing;
 use litebox_guest_service_protocol::VOLUMES;
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
+use rustix::thread::{Gid, Uid, UnshareFlags};
 
-use self::guardian::{GUARDIAN_MODE, LIFELINE_FD, VM_GUARDIAN_MODE};
+use self::guardian::{GUARDIAN_MODE, VM_GUARDIAN_MODE};
 pub(crate) use self::mount::{mount_rootfs, unmount_rootfs};
 use super::{
     Backend, Broker, Ended, RootMount, STOP_TIMEOUT, StateDir, broker_arguments, broker_program,
@@ -592,24 +593,21 @@ fn open_network_namespace(path: &Path) -> io::Result<File> {
     }
 }
 
-/// Moves the calling process into a new network namespace and brings its loopback up, as runc does.
-///
-/// # Safety
-///
-/// Async-signal-safe, for a `pre_exec` hook.
-unsafe fn new_network() -> io::Result<()> {
-    // SAFETY: plain system calls, on an all-zero `ifreq` (valid) and a socket this function owns.
+/// Brings up loopback in the new network namespace, as runc does. Runs in `pre_exec`.
+fn bring_up_loopback() -> io::Result<()> {
+    use rustix::net::{AddressFamily, SocketFlags, SocketType};
+
+    let socket = rustix::net::socket_with(
+        AddressFamily::INET,
+        SocketType::DGRAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )?;
+    // SAFETY: zero is valid for `ifreq`. Both ioctls use it synchronously on our socket,
+    // and SIOCGIFFLAGS fills the union's flags field before we read it.
     unsafe {
-        if libc::unshare(libc::CLONE_NEWNET) < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let socket = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
-        if socket < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let socket = OwnedFd::from_raw_fd(socket);
         let mut lo: libc::ifreq = std::mem::zeroed();
-        std::ptr::copy_nonoverlapping(c"lo".as_ptr(), lo.ifr_name.as_mut_ptr(), 2);
+        lo.ifr_name[..2].copy_from_slice(&[b'l' as libc::c_char, b'o' as libc::c_char]);
         if libc::ioctl(socket.as_raw_fd(), libc::SIOCGIFFLAGS, &raw mut lo) < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -617,6 +615,19 @@ unsafe fn new_network() -> io::Result<()> {
         if libc::ioctl(socket.as_raw_fd(), libc::SIOCSIFFLAGS, &raw const lo) < 0 {
             return Err(io::Error::last_os_error());
         }
+    }
+    Ok(())
+}
+
+/// Writes a sysctl in `pre_exec`. The path is already NUL-terminated to avoid allocation.
+fn write_sysctl(path: &CStr, value: &str) -> rustix::io::Result<()> {
+    use rustix::fs::{Mode, OFlags};
+
+    let file = rustix::fs::open(path, OFlags::WRONLY | OFlags::CLOEXEC, Mode::empty())?;
+    // A short write applied only part of the value (e.g. a list longer than a page).
+    // A second write would be a separate setting, not a continuation.
+    if rustix::io::write(file, value.as_bytes())? != value.len() {
+        return Err(rustix::io::Errno::MSGSIZE);
     }
     Ok(())
 }
@@ -734,23 +745,17 @@ impl Broker {
             }
         }
         let (lifeline, guardian_socket) = UnixStream::pair().map_err(failed)?;
-        // Above `LIFELINE_FD`: `dup2` onto its own number would keep it close-on-exec.
-        let guardian_end = rustix::io::fcntl_dupfd_cloexec(&guardian_socket, LIFELINE_FD + 1)
-            .map_err(|error| failed(error.into()))?;
-        // Only the guardian keeps its end, so that the lifeline ends if the guardian fails early.
-        drop(guardian_socket);
         let (stderr, stderr_end) = io::pipe().map_err(failed)?;
         if let (Backend::Vm(_), Deprivileged::Broker(uid, gid)) = (backend, state.deprivileged) {
             vm::give_stderr(&stderr_end, uid, gid).map_err(failed)?;
         }
         command
-            .stdin(Stdio::null())
+            .stdin(OwnedFd::from(guardian_socket))
             .stdout(Stdio::piped())
             .stderr(stderr_end)
             .current_dir("/")
             // The broker's processes share the guardian's group.
             .process_group(0);
-        let deprivileged = state.deprivileged;
         let new = *network == Network::New;
         let sysctl = if own { &plan.sysctl[..] } else { &[] };
         let names: Vec<&str> = sysctl.iter().map(|(path, _)| path.as_str()).collect();
@@ -770,50 +775,40 @@ impl Broker {
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
-        let groups: Vec<libc::gid_t> = match backend {
-            Backend::Userland => Vec::new(),
-            Backend::Vm(_) => vm::kvm_group().into_iter().collect(),
+        let run_as = if let Deprivileged::Broker(uid, gid) = state.deprivileged {
+            let kvm_group = match backend {
+                Backend::Userland => None,
+                Backend::Vm(_) => vm::kvm_group().map(Gid::from_raw),
+            };
+            Some((Uid::from_raw(uid), Gid::from_raw(gid), kvm_group))
+        } else {
+            None
         };
-        // SAFETY: the hook makes async-signal-safe calls only, on descriptors it owns.
+        // SAFETY: only system calls on borrowed or owned descriptors and data prepared before
+        // fork. NEWNET does not unshare the file descriptor table.
         unsafe {
             command.pre_exec(move || {
-                // Before the privilege drop: both need `CAP_SYS_ADMIN`.
+                // Before the privilege drop: both need `CAP_SYS_ADMIN`. Call setns directly:
+                // rustix's libc backend can use dlsym, which may take a lock after fork.
                 if let Some(joined) = &joined
                     && libc::setns(joined.as_raw_fd(), libc::CLONE_NEWNET) < 0
                 {
                     return Err(io::Error::last_os_error());
                 }
                 if new {
-                    new_network()?;
+                    rustix::thread::unshare_unsafe(UnshareFlags::NEWNET)?;
+                    bring_up_loopback()?;
                 }
                 // Set as root, in the namespace: `/proc/sys/net` is the opener's namespace's.
                 for (path, value) in &sysctl {
-                    let file = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
-                    let written = match file {
-                        0.. => libc::write(file, value.as_ptr().cast(), value.len()),
-                        _ => -1,
-                    };
-                    // A short write applied only part of the value, as Linux does with a list
-                    // longer than a page.
-                    let error = match usize::try_from(written) {
-                        Ok(written) if written == value.len() => None,
-                        Ok(_) => Some(io::Error::from_raw_os_error(libc::EMSGSIZE)),
-                        Err(_) => Some(io::Error::last_os_error()),
-                    };
-                    if file >= 0 {
-                        libc::close(file);
-                    }
-                    if let Some(error) = error {
-                        return Err(error);
-                    }
+                    write_sysctl(path, value)?;
                 }
-                if let Deprivileged::Broker(uid, gid) = deprivileged
-                    && (libc::setgroups(groups.len(), groups.as_ptr()) < 0
-                        || libc::setresgid(gid, gid, gid) < 0
-                        || libc::setresuid(uid, uid, uid) < 0
-                        || libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0)
-                {
-                    return Err(io::Error::last_os_error());
+                if let Some((uid, gid, kvm_group)) = run_as {
+                    // The forked child has only this thread.
+                    rustix::thread::set_thread_groups(kvm_group.as_slice())?;
+                    rustix::thread::set_thread_res_gid(gid, gid, gid)?;
+                    rustix::thread::set_thread_res_uid(uid, uid, uid)?;
+                    rustix::thread::set_no_new_privs(true)?;
                 }
                 // The guardian takes none of the daemon's other descriptors.
                 libc::syscall(
@@ -822,9 +817,6 @@ impl Broker {
                     u32::MAX,
                     libc::CLOSE_RANGE_CLOEXEC,
                 );
-                if libc::dup2(guardian_end.as_raw_fd(), LIFELINE_FD) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
                 Ok(())
             });
         }
@@ -834,6 +826,7 @@ impl Broker {
                 "cannot start the broker in the container's network namespace{names}: {error}"
             )),
         })?;
+        // Release the guardian's end so that an early exit gives EOF instead of a stuck PID read.
         drop(command);
         let vsock_started = Arc::new(AtomicBool::new(backend == Backend::Userland));
         let seen = Arc::clone(&vsock_started);
@@ -910,8 +903,20 @@ mod tests {
     use litebox_guest_service_protocol::ContainerId;
     use std::path::{Path, PathBuf};
 
-    use super::{Deprivileged, choose};
+    use super::{Deprivileged, choose, write_sysctl};
     use crate::sandbox::StateDir;
+
+    #[test]
+    fn sysctl_writes_the_value_verbatim_and_propagates_write_errors() {
+        let setting = tempfile::NamedTempFile::new().unwrap();
+        let path = std::ffi::CString::new(setting.path().as_os_str().as_encoded_bytes()).unwrap();
+        write_sysctl(&path, "10 20").unwrap();
+        assert_eq!(std::fs::read(setting.path()).unwrap(), b"10 20");
+        assert_eq!(
+            write_sysctl(c"/dev/full", "1"),
+            Err(rustix::io::Errno::NOSPC)
+        );
+    }
 
     #[test]
     fn root_runs_the_broker_or_its_runners_as_litebox_user_or_by_default_as_the_host_s_root() {

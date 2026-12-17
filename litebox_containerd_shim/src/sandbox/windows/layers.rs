@@ -21,7 +21,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::core::{GUID, HRESULT, PCWSTR};
 
-use super::security::wide;
+use super::strings::wide;
 use super::{hresult, is, size_u32};
 use crate::{Result, invalid, unsupported};
 
