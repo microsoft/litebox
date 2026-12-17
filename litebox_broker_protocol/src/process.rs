@@ -185,9 +185,7 @@ wire_enum! {
         Tasks,
         /// Exclusive upper bound on the number assigned to a new descriptor.
         OpenFiles,
-        /// Size in bytes beyond which the process cannot grow a regular file. A write stops at
-        /// the soft limit; one that would start at or beyond it, or an extending truncation past it,
-        /// fails with `SizeLimitExceeded`.
+        /// Size in bytes beyond which the process cannot grow a regular file.
         FileSize,
     }
 }
