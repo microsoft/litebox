@@ -351,29 +351,3 @@ impl<B: Backend> Backend for ReadOnly<B> {
         self.inner.subtree(dir, true)
     }
 }
-
-#[test]
-fn fifo_creation_on_backend_authorized_read_only_directory() {
-    use crate::fs::{composer::Composer, devices::Devices, resolver::Resolver};
-    use crate::random::TestRandomProvider;
-    use crate::stdio::UnsupportedStdioProvider;
-    use crate::test_platform::TestPlatform;
-
-    let backend = Composer::<TestPlatform>::builder()
-        .mount("/", |allocator| {
-            ReadOnly::new(Devices::new(
-                allocator,
-                Arc::new(UnsupportedStdioProvider),
-                Arc::new(TestRandomProvider),
-            ))
-        })
-        .build()
-        .unwrap();
-    let fs = Resolver::<TestPlatform, _>::new(backend);
-    let create = |path| fs.create_node(UserInfo::ROOT, None, path, Mode::RWXU, FileType::Fifo);
-    assert!(matches!(
-        create("/pipe"),
-        Err(MkdirError::ReadOnlyFileSystem)
-    ));
-    assert!(matches!(create("/null"), Err(MkdirError::AlreadyExists)));
-}

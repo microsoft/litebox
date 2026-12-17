@@ -14,13 +14,17 @@ static void test_creation(const char *path) {
     expect_errno(mkfifo(slash, 0600), ENOENT, "missing FIFO with trailing slash");
     expect_errno(mknod(slash, S_IFREG | 0400, 0), ENOENT, "missing file with trailing slash");
     TEST_ASSERT(mknod(path, S_IFREG | 0400, 0) == 0, "create read-only regular file");
+    struct stat node;
+    TEST_ASSERT(stat(path, &node) == 0 && S_ISREG(node.st_mode) &&
+                    (node.st_mode & 0777) == 0400 && node.st_uid == geteuid() &&
+                    node.st_gid == getegid() && node.st_size == 0,
+                "regular file type, mode, owner and size");
     expect_errno(mknod(path, S_IFREG | 0600, 0), EEXIST, "existing regular file");
     expect_errno(mknod(slash, S_IFREG | 0600, 0), EEXIST, "existing file with trailing slash");
     TEST_ASSERT(unlink(path) == 0, "remove regular file");
-    free(slash);
 
     if (geteuid() != 0) {
-        TEST_ASSERT(mkdir(path, 0500) == 0, "create nonwritable directory");
+        TEST_ASSERT(mkdir(slash, 0500) == 0, "create nonwritable directory with trailing slash");
         char *child = join_path(path, "child");
         expect_errno(mkfifo(child, 0600), EACCES, "FIFO creation needs parent write access");
         expect_errno(mknod(child, S_IFREG | 0600, 0), EACCES,
@@ -31,15 +35,24 @@ static void test_creation(const char *path) {
         expect_errno(open(path, O_WRONLY | O_NONBLOCK), EACCES, "FIFO denies writer");
         expect_errno(open(path, O_RDONLY | O_TRUNC | O_NONBLOCK), EACCES,
                      "O_TRUNC requires write permission even on a FIFO");
+        int held = open(path, O_PATH);
+        TEST_ASSERT(held >= 0, "hold read-only FIFO by path");
+        char link[64];
+        snprintf(link, sizeof(link), "/proc/self/fd/%d", held);
+        expect_errno(open(link, O_RDONLY | O_TRUNC | O_NONBLOCK), EACCES,
+                     "reopening a FIFO with O_TRUNC requires write permission");
+        close(held);
         TEST_ASSERT(unlink(path) == 0, "remove read-only FIFO");
     }
+    free(slash);
 }
 
 static void test_endpoints(const char *path) {
     struct stat node, endpoint;
     TEST_ASSERT(stat(path, &node) == 0 && S_ISFIFO(node.st_mode) &&
-                    (node.st_mode & 0777) == 0640,
-                "FIFO type and masked permissions");
+                    (node.st_mode & 0777) == 0640 && node.st_uid == geteuid() &&
+                    node.st_gid == getegid(),
+                "FIFO type, masked permissions and owner");
     TEST_ASSERT(open(path, O_WRONLY | O_NONBLOCK) == -1 && errno == ENXIO,
                 "writer needs a reader");
     int reader = open(path, O_RDONLY | O_NONBLOCK);
@@ -147,7 +160,7 @@ static void test_interrupt(const char *path) {
     close(metadata);
 }
 
-static void test_recreate(const char *path, const char *name) {
+static void test_recreate(const char *path) {
     int old = open(path, O_RDWR);
     TEST_ASSERT(old >= 0, "read-write open without peer");
     TEST_ASSERT(write(old, "m", 1) == 1, "queue data before rename");
@@ -170,9 +183,7 @@ static void test_recreate(const char *path, const char *name) {
     TEST_ASSERT(unlink(moved) == 0, "unlink open FIFO");
     TEST_ASSERT(open(moved, O_RDONLY | O_NONBLOCK) == -1 && errno == ENOENT, "name removed");
     free(moved);
-    int dir = open(test_dir(), O_RDONLY | O_DIRECTORY);
-    TEST_ASSERT(dir >= 0 && mkfifoat(dir, name, 0600) == 0, "recreate relative to directory");
-    close(dir);
+    TEST_ASSERT(mkfifo(path, 0600) == 0, "recreate FIFO");
     int fresh = open(path, O_RDWR | O_NONBLOCK);
     TEST_ASSERT(fresh >= 0, "open replacement");
     TEST_ASSERT(write(old, "x", 1) == 1 && write(fresh, "y", 1) == 1, "write both FIFOs");
@@ -213,11 +224,14 @@ int main(void) {
     char *path = test_path(name);
     umask(0027);
     test_creation(path);
-    TEST_ASSERT(mkfifo(path, 0666) == 0, "create FIFO");
-    TEST_ASSERT(mkfifo(path, 0600) == -1 && errno == EEXIST, "duplicate name");
+    int dir = open(test_dir(), O_RDONLY | O_DIRECTORY);
+    TEST_ASSERT(dir >= 0, "open FIFO parent directory");
+    TEST_ASSERT(mkfifoat(dir, name, 0666) == 0, "create FIFO relative to directory");
+    expect_errno(mkfifoat(dir, name, 0666), EEXIST, "duplicate FIFO name");
+    close(dir);
     test_endpoints(path);
     test_interrupt(path);
-    test_recreate(path, name);
+    test_recreate(path);
     test_rendezvous(path, O_RDONLY);
     test_rendezvous(path, O_WRONLY);
     TEST_ASSERT(unlink(path) == 0, "remove FIFO");

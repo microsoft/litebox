@@ -311,8 +311,8 @@ pub struct BrokerProcess {
     // shim clients borrow them and never issue Drop RPCs.
     pending_fd_access: Option<(ProcessKey, Arc<AtomicBool>)>,
     pending_fd_calls: AtomicUsize,
-    /// Descriptor numbers reserved by blocking opens waiting for a peer, by the reference
-    /// handle of the opened object.
+    /// Descriptor numbers reserved by blocking opens, by the reference handle
+    /// of the opened object.
     pub(crate) pending_opens: Mutex<HashMap<ObjectHandle, crate::fd::PendingFds<1>>>,
     /// Authoritative broker threads owned by this process, by their IDs in its
     /// namespace; each is counted in the core's active thread count.

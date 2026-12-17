@@ -2276,7 +2276,7 @@ pub fn rename(
     })
 }
 
-/// Creates a directory, or a non-directory node without opening it, resolving a relative `path`
+/// Creates a node with the specified `mode` and `file_type`, resolving a relative `path`
 /// from `directory`. `directory` must be given exactly when `path` is relative.
 pub fn create_node(
     process: &BrokerProcess,
@@ -2765,6 +2765,13 @@ pub(super) fn file_walk_error(error: WalkError) -> FileError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CallerCredential;
+    use crate::fs::{in_mem::InMem, inode_allocator::InodeAllocators};
+    use crate::test_platform::TestPlatform;
+    use crate::test_support::TestBroker;
+    use core::num::NonZeroU64;
+    use litebox_broker_protocol::fd::FdKind;
+    use litebox_broker_protocol::fs::{FileNodeInfo, FileType};
 
     fn mkdir(
         process: &BrokerProcess,
@@ -2775,13 +2782,6 @@ mod tests {
     ) -> Result<FileResult<()>> {
         create_node(process, directory, path, user, mode, FileType::Directory)
     }
-    use crate::CallerCredential;
-    use crate::fs::{in_mem::InMem, inode_allocator::InodeAllocators};
-    use crate::test_platform::TestPlatform;
-    use crate::test_support::TestBroker;
-    use core::num::NonZeroU64;
-    use litebox_broker_protocol::fd::FdKind;
-    use litebox_broker_protocol::fs::{FileNodeInfo, FileType};
 
     fn install_file(
         process: &BrokerProcess,

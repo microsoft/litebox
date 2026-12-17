@@ -11,8 +11,8 @@ use litebox_broker_protocol::{
     error::ErrorCode,
     fd::{
         FdIoMode, FdIoTarget, FdOperation, FdPollEvent, FdRequest, FdResponse, FdSocketOperation,
-        GuestFd, OpenAction, ReceivedFd, SignalMaskOperation, SocketBuffer, SocketDestination,
-        SocketReceive, SocketSend, SocketTarget,
+        GuestFd, ReceivedFd, SignalMaskOperation, SocketBuffer, SocketDestination, SocketReceive,
+        SocketSend, SocketTarget,
     },
     fs::{FileError, MAX_FILE_TRANSFER_SIZE},
     readiness_queue::{MAX_READINESS_QUEUE_EVENTS, ReadyEvent},
@@ -245,37 +245,35 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
         }
     }
 
-    /// Resumes an [`FdResponse::OpenPending`]. A peer that arrived before interruption wins.
+    /// Resumes an [`FdResponse::OpenPending`]. A peer that arrived before cancellation wins.
     pub fn fd_resume_open(
         &self,
         pending_child: Option<ProcessId>,
         object: ObjectHandle,
         cx: &WaitContext<'_, P>,
     ) -> Result<FdResponse, FdIoError> {
-        let resume = |action| {
+        let resume = |final_attempt| {
             self.fd_request(FdRequest {
                 pending_child,
-                operation: FdOperation::ResumeOpen { object, action },
+                operation: FdOperation::ResumeOpen {
+                    object,
+                    final_attempt,
+                },
             })
         };
         let mut wait = self.fd_readiness_wait(cx);
         loop {
             let sequence = wait.begin_scan();
-            let response = resume(OpenAction::Retry)?;
+            let response = resume(false)?;
             if response != FdResponse::OpenPending(object) {
                 return Ok(response);
             }
             // During open, either endpoint reports readable when its peer arrives.
             if let Err(error) = wait.wait(cx, sequence, [(object, Events::IN)]) {
-                if matches!(error, FdIoError::Wait(WaitError::Interrupted)) {
-                    let response = resume(OpenAction::Interrupt)?;
-                    if response != FdResponse::Done {
-                        return Ok(response);
-                    }
-                } else {
-                    resume(OpenAction::Abandon)?;
-                }
-                return Err(error);
+                return match resume(true)? {
+                    FdResponse::Done => Err(error),
+                    response => Ok(response),
+                };
             }
         }
     }

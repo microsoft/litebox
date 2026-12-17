@@ -11,7 +11,7 @@ use core::sync::atomic::Ordering;
 use hashbrown::hash_map::Entry;
 use litebox_broker_protocol::fd::{
     DupTarget, EpollControl, FdIoMode, FdIoTarget, FdKind, FdPollEvent, FdPollState, FdResponse,
-    GuestFd, MAX_FD_IO_SIZE, OpenAction, PidfdWaitTarget, SignalMaskOperation,
+    GuestFd, MAX_FD_IO_SIZE, PidfdWaitTarget, SignalMaskOperation,
 };
 use litebox_broker_protocol::fs::{
     FileError, FileOpenFlags, FileSeekWhence, FileType, MAX_FILE_TRANSFER_SIZE,
@@ -26,7 +26,6 @@ use litebox_platform::buffer::{Buffer, ReadBuffer, WriteBuffer};
 use spin::{Mutex, RwLock};
 
 use crate::object::{self, ObjectEntry, ObjectRights};
-use crate::pipe::OpenOutcome;
 use crate::readiness::{ReadinessRegistration, ReadinessSink};
 use crate::{BrokerError, BrokerProcess, Result};
 
@@ -263,7 +262,7 @@ impl BrokerProcess {
             let mut opens = self.pending_opens.lock();
             if opens.try_reserve(1).is_err() {
                 drop(opens);
-                pipe.resume_open(OpenAction::Abandon);
+                pipe.cancel_open();
                 self.close_object_reference(handle)?;
                 return Err(BrokerError::OutOfMemory);
             }
@@ -273,16 +272,16 @@ impl BrokerProcess {
         pending.install_file(self, target, handle, readiness)
     }
 
-    /// Retries or cancels a pending open on its original reference and table.
+    /// Retries a pending open, canceling it only if still pending on the final attempt.
     pub fn resume_open(
         &self,
         target: &BrokerProcess,
         handle: ObjectHandle,
-        action: OpenAction,
+        final_attempt: bool,
         readiness: &Arc<dyn ReadinessSink>,
     ) -> Result<FdResponse> {
         let pipe = self.fifo_endpoint(handle);
-        let (outcome, pending) = {
+        let (met_peer, pending) = {
             let mut opens = self.pending_opens.lock();
             let Entry::Occupied(entry) = opens.entry(handle) else {
                 return Err(BrokerError::UnknownObject);
@@ -291,13 +290,13 @@ impl BrokerProcess {
                 return Err(BrokerError::UnknownObject);
             }
             let pipe = pipe?.ok_or(BrokerError::InvalidArgument)?;
-            let outcome = pipe.resume_open(action);
-            if matches!(outcome, OpenOutcome::Pending) {
+            let met_peer = pipe.resume_open(final_attempt);
+            if !met_peer && !final_attempt {
                 return Ok(FdResponse::OpenPending(handle));
             }
-            (outcome, entry.remove())
+            (met_peer, entry.remove())
         };
-        if matches!(outcome, OpenOutcome::Canceled) {
+        if !met_peer {
             drop(pending);
             self.close_object_reference(handle)?;
             return Ok(FdResponse::Done);
@@ -1383,9 +1382,9 @@ mod tests {
             .unwrap()
         };
         let writer = || open(FileAccessMode::WriteOnly, FileOpenFlags::NONBLOCKING);
-        let resume = |handle, action| {
+        let resume = |handle, final_attempt| {
             process
-                .resume_open(&process, handle, action, &readiness)
+                .resume_open(&process, handle, final_attempt, &readiness)
                 .unwrap()
         };
         let pending_open = |access| {
@@ -1397,32 +1396,22 @@ mod tests {
                     .unwrap(),
                 FdResponse::OpenPending(handle)
             );
-            assert_eq!(
-                resume(handle, OpenAction::Retry),
-                FdResponse::OpenPending(handle)
-            );
+            assert_eq!(resume(handle, false), FdResponse::OpenPending(handle));
             assert_eq!(process.open_fds(), []);
             handle
         };
 
         let pending_writer = pending_open(FileAccessMode::WriteOnly);
         let held_writer = process.fifo_endpoint(pending_writer).unwrap().unwrap();
-        assert_eq!(
-            resume(pending_writer, OpenAction::Interrupt),
-            FdResponse::Done
-        );
+        assert_eq!(resume(pending_writer, true), FdResponse::Done);
         let reader = pending_open(FileAccessMode::ReadOnly);
         drop(held_writer);
         let retained = process.fifo_endpoint(reader).unwrap().unwrap();
-        assert_eq!(resume(reader, OpenAction::Interrupt), FdResponse::Done);
+        assert_eq!(resume(reader, true), FdResponse::Done);
         assert_eq!(writer(), Err(FileError::NoSuchDevice));
         drop(retained);
 
-        for action in [
-            OpenAction::Retry,
-            OpenAction::Interrupt,
-            OpenAction::Abandon,
-        ] {
+        for final_attempt in [false, true] {
             let reader = pending_open(FileAccessMode::ReadOnly);
             let peer = writer().unwrap();
             assert!(
@@ -1432,18 +1421,22 @@ mod tests {
                     .contains(&(reader, ReadinessFlags::READ))
             );
             process.close_object_reference(peer).unwrap();
-            let response = resume(reader, action);
-            if action == OpenAction::Abandon {
-                assert_eq!(response, FdResponse::Done);
-                assert_eq!(writer(), Err(FileError::NoSuchDevice));
-            } else {
-                let FdResponse::Installed { first, .. } = response else {
-                    panic!("expected installed reader, got {response:?}");
-                };
-                assert_eq!(first, GuestFd(0));
-                assert_eq!(process.fd_handle(first).unwrap(), reader);
-                process.close_fd(first).unwrap();
-            }
+            let response = resume(reader, final_attempt);
+            let FdResponse::Installed { first, .. } = response else {
+                panic!("expected installed reader, got {response:?}");
+            };
+            assert_eq!(first, GuestFd(0));
+            assert_eq!(process.fd_handle(first).unwrap(), reader);
+            process.close_fd(first).unwrap();
         }
+
+        let reader = open(FileAccessMode::ReadOnly, FileOpenFlags::NONE).unwrap();
+        let endpoint = process.fifo_endpoint(reader).unwrap().unwrap();
+        assert!(endpoint.begin_open_wait());
+        let peer = writer().unwrap();
+        endpoint.cancel_open();
+        assert_eq!(writer(), Err(FileError::NoSuchDevice));
+        process.close_object_reference(peer).unwrap();
+        process.close_object_reference(reader).unwrap();
     }
 }

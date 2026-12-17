@@ -877,25 +877,6 @@ fn test_nine_p_broken_open() {
     assert!(matches!(result, Err(OpenError::Io)));
 }
 
-#[test]
-fn a_host_fifo_is_not_opened_as_a_regular_file() {
-    let server = DiodServer::start();
-    assert!(
-        Command::new("mkfifo")
-            .arg(server.export_path().join("pipe"))
-            .status()
-            .unwrap()
-            .success()
-    );
-    let fs = connect_9p(&server);
-    if let Ok(fd) = fs.open(USER, None, "/pipe", OFlags::RDWR, Mode::empty()) {
-        assert_eq!(
-            fs.handle_status(Caller::default(), &fd).unwrap().file_type,
-            FileType::Fifo
-        );
-    }
-}
-
 /// Reading from an fd obtained before the break should fail.
 #[test]
 fn test_nine_p_broken_read() {

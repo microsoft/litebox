@@ -2119,8 +2119,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         self.create_entry(context.into(), anchor, path, mode, FileType::Directory)
     }
 
-    /// Create a directory, or a regular file or FIFO without opening it. Other types fail with
-    /// [`MkdirError::NotSupported`].
+    /// Create a node with the specified `mode` and `file_type`.
     pub fn create_node<'a>(
         &self,
         context: impl Into<Context<'a>>,

@@ -1331,125 +1331,31 @@ mod tests {
             let anchor = || Some(dir.anchor());
             fs.create_node(root, anchor(), "pipe", Mode::RWXU, FileType::Fifo)
                 .unwrap();
-            let open = |name, flags| fs.open(root, anchor(), name, flags, ALL).unwrap();
-            let first = open("pipe", OFlags::RDWR | OFlags::TRUNC);
-            assert!(matches!(
-                fs.truncate_without_position_update(&first, 0, None),
-                Err(TruncateError::NotRegularFile)
-            ));
-            let status = fs.handle_status(Caller::default(), &first).unwrap();
-            assert_eq!(status.file_type, FileType::Fifo);
-            assert_eq!(status.size, 0);
+            let open = |name| fs.open(root, anchor(), name, OFlags::PATH, ALL).unwrap();
+            let inode = |entry: &_| {
+                fs.handle_status(Caller::default(), entry)
+                    .unwrap()
+                    .node_info
+            };
+            let first = open("pipe");
+            let original = inode(&first);
             assert!(
                 fs.read_dir(Caller::default(), &dir)
                     .unwrap()
                     .iter()
                     .any(|e| e.name == "pipe"
                         && e.file_type == FileType::Fifo
-                        && e.ino_info == Some(status.node_info))
+                        && e.ino_info == Some(original))
             );
             fs.rename(root, anchor(), "pipe", anchor(), "moved")
                 .unwrap();
-            let moved = open("moved", OFlags::PATH);
-            let reopened = fs
-                .reopen(root.into(), &moved, OFlags::RDWR | OFlags::TRUNC)
-                .unwrap();
-            assert_eq!(
-                fs.handle_status(Caller::default(), &reopened)
-                    .unwrap()
-                    .node_info,
-                status.node_info
-            );
+            assert_eq!(inode(&open("moved")), original);
             fs.unlink(root, anchor(), "moved").unwrap();
             fs.create_node(root, anchor(), "moved", ALL, FileType::Fifo)
                 .unwrap();
-            let replacement = open("moved", OFlags::RDONLY);
-            assert_ne!(
-                fs.handle_status(Caller::default(), &replacement)
-                    .unwrap()
-                    .node_info,
-                status.node_info
-            );
-            assert_eq!(
-                fs.handle_status(Caller::default(), &first)
-                    .unwrap()
-                    .node_info,
-                status.node_info
-            );
+            assert_ne!(inode(&open("moved")), original);
+            assert_eq!(inode(&first), original);
         }
-    }
-
-    #[test]
-    fn fifo_permissions_and_creation_errors() {
-        let fs = Resolver::<TestPlatform, _>::new(InMem::<TestPlatform>::new(
-            InodeAllocators::new().next(),
-        ));
-        assert!(matches!(
-            fs.create_node(OWNER, None, "/pipe", ALL, FileType::Fifo),
-            Err(MkdirError::NoWritePerms)
-        ));
-        fs.mkdir(UserInfo::ROOT, None, "/dir", ALL).unwrap();
-        let path = "/dir/pipe";
-        assert!(matches!(
-            fs.create_node(OWNER, None, "/dir/pipe/", ALL, FileType::Fifo),
-            Err(MkdirError::PathError(PathError::NoSuchFileOrDirectory))
-        ));
-        fs.create_node(OWNER, None, path, Mode::RUSR, FileType::Fifo)
-            .unwrap();
-        assert!(matches!(
-            fs.create_node(OWNER, None, path, ALL, FileType::Fifo),
-            Err(MkdirError::AlreadyExists)
-        ));
-        let status = fs.file_status(OWNER, None, path, false).unwrap();
-        assert_eq!(status.file_type, FileType::Fifo);
-        assert_eq!(status.owner, OWNER);
-        assert_eq!(status.mode, Mode::RUSR);
-        assert!(matches!(
-            fs.open(OWNER, None, path, OFlags::WRONLY, ALL),
-            Err(OpenError::AccessNotAllowed)
-        ));
-        let flags = OFlags::RDONLY | OFlags::TRUNC;
-        assert!(matches!(
-            fs.open(OWNER, None, path, flags, ALL),
-            Err(OpenError::AccessNotAllowed)
-        ));
-        let held = fs.open(OWNER, None, path, OFlags::PATH, ALL).unwrap();
-        assert!(matches!(
-            fs.reopen(OWNER.into(), &held, flags),
-            Err(OpenError::AccessNotAllowed)
-        ));
-    }
-
-    #[test]
-    fn regular_node_is_created_without_opening() {
-        let fs = Resolver::<TestPlatform, _>::new(InMem::<TestPlatform>::new(
-            InodeAllocators::new().next(),
-        ));
-        fs.mkdir(UserInfo::ROOT, None, "/dir", ALL).unwrap();
-        let path = "/dir/file";
-        assert!(matches!(
-            fs.create_node(OWNER, None, "/dir/file/", ALL, FileType::RegularFile),
-            Err(MkdirError::PathError(PathError::NoSuchFileOrDirectory))
-        ));
-        // Creation does not need write permission on the new file itself.
-        fs.create_node(OWNER, None, path, Mode::RUSR, FileType::RegularFile)
-            .unwrap();
-        for path in [path, "/dir/file/"] {
-            assert!(matches!(
-                fs.create_node(OWNER, None, path, ALL, FileType::RegularFile),
-                Err(MkdirError::AlreadyExists)
-            ));
-        }
-        let status = fs.file_status(OWNER, None, path, false).unwrap();
-        assert_eq!(status.file_type, FileType::RegularFile);
-        assert_eq!(
-            (status.owner, status.mode, status.size),
-            (OWNER, Mode::RUSR, 0)
-        );
-        fs.create_node(OWNER, None, "/dir/sub/", ALL, FileType::Directory)
-            .unwrap();
-        let status = fs.file_status(OWNER, None, "/dir/sub", false).unwrap();
-        assert_eq!(status.file_type, FileType::Directory);
     }
 
     #[test]

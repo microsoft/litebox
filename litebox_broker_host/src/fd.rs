@@ -42,9 +42,10 @@ pub(super) fn handle<Memory: SharedMemory>(
             FdOperation::Create { object, cloexec } => {
                 create(process, target, object, cloexec, buffers, readiness)?
             }
-            FdOperation::ResumeOpen { object, action } => {
-                process.resume_open(target, object, action, readiness)?
-            }
+            FdOperation::ResumeOpen {
+                object,
+                final_attempt,
+            } => process.resume_open(target, object, final_attempt, readiness)?,
             FdOperation::Socket { socket, operation } => {
                 let limit = match operation {
                     FdSocketOperation::Receive { receive, .. } if receive.options.peek => {

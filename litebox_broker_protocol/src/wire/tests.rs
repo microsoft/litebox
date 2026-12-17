@@ -8,7 +8,7 @@ use crate::error::ErrorCode;
 use crate::fd::{
     DupTarget, EpollControl, FdCreate, FdFileOperation, FdIoMode, FdIoTarget, FdOperation,
     FdRequest, FdResponse, FdSocketAddress, FdSocketOperation, FdSocketQuery, FdSocketSetting,
-    FileAttributeOperation, FileTarget, GuestFd, OpenAction, PidfdWaitTarget, SignalMaskOperation,
+    FileAttributeOperation, FileTarget, GuestFd, PidfdWaitTarget, SignalMaskOperation,
     SocketBuffer, SocketDestination, SocketReceive, SocketSend, SocketTarget,
 };
 use crate::fs::{
@@ -218,15 +218,11 @@ fn request_codec_round_trips_all_variants() {
         fd(FdOperation::CancelIo(u64::MAX)),
         fd(FdOperation::ResumeOpen {
             object: ObjectHandle(3),
-            action: OpenAction::Retry
+            final_attempt: false
         }),
         fd(FdOperation::ResumeOpen {
             object: ObjectHandle(3),
-            action: OpenAction::Abandon
-        }),
-        fd(FdOperation::ResumeOpen {
-            object: ObjectHandle(3),
-            action: OpenAction::Interrupt
+            final_attempt: true
         }),
         fd(FdOperation::Poll {
             nfds: 3,

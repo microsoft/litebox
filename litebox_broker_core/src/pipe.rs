@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use litebox_broker_protocol::ObjectHandle;
 use litebox_broker_protocol::fd::{
-    DEFAULT_PIPE_ATOMIC_WRITE_SIZE, DEFAULT_PIPE_CAPACITY, MAX_FD_IO_SIZE, OpenAction,
+    DEFAULT_PIPE_ATOMIC_WRITE_SIZE, DEFAULT_PIPE_CAPACITY, MAX_FD_IO_SIZE,
 };
 use litebox_broker_protocol::fs::{FileAccessMode, FileError, FileOpenFlags, FileStatusFlags};
 use litebox_broker_protocol::readiness::ReadinessFlags;
@@ -57,7 +57,7 @@ pub fn create(
     process.create_object_reference_pair(ObjectEntry::Pipe(read), ObjectEntry::Pipe(write))
 }
 
-/// Inode-local rendezvous point. Only open descriptions keep the buffer and quota alive.
+/// The inode holds a weak reference so the shared pipe is freed on last close.
 #[derive(Default, Debug)]
 pub struct Fifo(spin::Mutex<Weak<RwLock<PipeState>>>);
 
@@ -131,12 +131,6 @@ impl ObjectEntry {
     }
 }
 
-pub(crate) enum OpenOutcome {
-    Pending,
-    Install,
-    Canceled,
-}
-
 /// One endpoint of a pipe, whose references share its status flags.
 pub(crate) struct PipeObject {
     state: Arc<RwLock<PipeState>>,
@@ -198,20 +192,25 @@ impl PipeObject {
         waiting
     }
 
-    /// Check for a peer and withdraw a canceled endpoint under the same lock as attach.
-    pub(crate) fn resume_open(&self, action: OpenAction) -> OpenOutcome {
+    /// Returns whether a peer has opened. On the final attempt, detach an unmatched
+    /// endpoint under the same lock as peer attachment.
+    pub(crate) fn resume_open(&self, final_attempt: bool) -> bool {
         let mut state = self.state.write();
         let met_peer = self.endpoint.met_peer(&state);
-        if !met_peer && action == OpenAction::Retry {
-            return OpenOutcome::Pending;
+        if met_peer || final_attempt {
+            self.endpoint.opening.store(false, Ordering::Relaxed);
         }
-        self.endpoint.opening.store(false, Ordering::Relaxed);
-        if !met_peer || action == OpenAction::Abandon {
+        if !met_peer && final_attempt {
             state.detach(&self.endpoint);
-            OpenOutcome::Canceled
-        } else {
-            OpenOutcome::Install
         }
+        met_peer
+    }
+
+    /// Withdraw an endpoint that the broker could not register as pending.
+    pub(crate) fn cancel_open(&self) {
+        let mut state = self.state.write();
+        self.endpoint.opening.store(false, Ordering::Relaxed);
+        state.detach(&self.endpoint);
     }
 
     /// Returns whether this is the read end.

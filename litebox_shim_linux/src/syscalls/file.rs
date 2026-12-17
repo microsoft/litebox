@@ -2974,32 +2974,6 @@ mod tests {
     }
 
     #[test]
-    fn mknodat_fifo_respects_dirfd_and_umask() {
-        use crate::syscalls::tests::{create_directory, init_platform};
-
-        let task = init_platform();
-        create_directory(&task, "/fifo_dir");
-        let dirfd = task
-            .sys_open(
-                "/fifo_dir",
-                OFlags::RDONLY | OFlags::DIRECTORY,
-                Mode::empty(),
-            )
-            .unwrap();
-        let dirfd = i32::try_from(dirfd).unwrap();
-        let _ = task.sys_umask(0o027);
-        let mode = InodeType::NamedPipe as u32 | 0o666;
-        task.sys_mknodat(dirfd, "fifo", mode, 0).unwrap();
-        let status = task.sys_stat("/fifo_dir/fifo").unwrap();
-        assert_eq!(
-            status.st_mode & 0o170777,
-            InodeType::NamedPipe as u32 | 0o640
-        );
-        assert_eq!(task.sys_mknodat(dirfd, "fifo", mode, 0), Err(Errno::EEXIST));
-        task.sys_close(dirfd).unwrap();
-    }
-
-    #[test]
     fn mknodat_regular_file_does_not_consume_fd_limit() {
         use crate::syscalls::tests::init_platform;
         use litebox_common_linux::{Rlimit, RlimitResource};

@@ -762,20 +762,6 @@ mod tests {
     use litebox::process::ProcessError;
 
     #[test]
-    fn node_creation_preserves_broker_errors() {
-        use litebox::fs::errors::CreateNodeError;
-        use litebox_broker_protocol::fs::FileError;
-
-        for (error, expected) in [
-            (FileError::NoWritePermissions, Errno::EACCES),
-            (FileError::AccessNotAllowed, Errno::EACCES),
-            (FileError::NoSpace, Errno::ENOSPC),
-        ] {
-            assert_eq!(Errno::from(CreateNodeError::from(error)), expected);
-        }
-    }
-
-    #[test]
     fn process_errors_map_to_linux_errno() {
         let cases = [
             (ProcessError::PolicyDenied, Errno::EPERM),

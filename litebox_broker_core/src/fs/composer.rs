@@ -835,8 +835,10 @@ impl<Platform: RawSyncPrimitivesProvider> Composer<Platform> {
         Ok((mount_index, parent, child_path))
     }
 
-    /// Return the child path, rejecting mutations of mount points and their ancestors
-    /// until the mutation semantics for exact mount points are defined.
+    /// This function exists primarily to simplify + mark implementations of mutating operations
+    /// where the mutation semantics of exact mount points have not been fully figured out. This is
+    /// equivalnet to `Ok(path + [name])`, but errors out if anything is either a mount point or an
+    /// ancestor of a mount point.
     fn checked_child_path<E>(
         &self,
         path: Vec<String>,

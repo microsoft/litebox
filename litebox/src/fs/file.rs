@@ -204,9 +204,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
     }
 
     /// Opens a file and installs it in the selected process's descriptor table.
-    ///
-    /// On [`FdResponse::OpenPending`], the descriptor is reserved but not yet
-    /// visible. Retry or cancel with [`litebox_broker_protocol::fd::FdOperation::ResumeOpen`].
     #[allow(clippy::too_many_arguments)]
     pub fn open_fd(
         &self,
