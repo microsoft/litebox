@@ -30,8 +30,8 @@ use alloc::vec::Vec;
 
 use crate::security::credential::CredentialParts;
 use crate::security::{
-    Credential, CredentialVersion, DomainId, FileRights, IdSet, MAX_CREDENTIAL_IDS,
-    MAX_CREDENTIAL_SIZE, Principal, PrincipalList, PrincipalSet, Privileges, SecurityCodecError,
+    Credential, CredentialCodecError, CredentialVersion, DomainId, FileRights, IdSet,
+    MAX_CREDENTIAL_IDS, MAX_CREDENTIAL_SIZE, Principal, PrincipalList, PrincipalSet, Privileges,
     SecurityError, Subject, Term,
 };
 
@@ -52,32 +52,31 @@ const SET_DOMAIN_SIZE: usize = LIST_DOMAIN_SIZE + <u8 as Wire>::MAX_SIZE;
 const SUBJECT_MIN_SIZE: usize =
     2 * <Principal as Wire>::MAX_SIZE + 2 * COUNT_SIZE + <Privileges as Wire>::MAX_SIZE;
 
-impl From<WireError> for SecurityCodecError {
-    fn from(error: WireError) -> Self {
-        match error {
-            WireError::TruncatedFrame | WireError::OffsetOverflow => Self::Truncated,
-            WireError::TrailingBytes => Self::TrailingBytes,
-            WireError::InvalidTag | WireError::WrongMessagePhase => Self::InvalidValue,
-        }
+impl From<WireError> for CredentialCodecError {
+    fn from(_: WireError) -> Self {
+        Self::Malformed
     }
 }
 
 /// Reads a count of items at least `item_size` bytes long each, refusing one the remaining bytes
 /// cannot hold.
-fn decode_count(decoder: &mut Decoder<'_>, item_size: usize) -> Result<usize, SecurityCodecError> {
+fn decode_count(
+    decoder: &mut Decoder<'_>,
+    item_size: usize,
+) -> Result<usize, CredentialCodecError> {
     let count =
-        usize::try_from(u32::decode(decoder)?).map_err(|_| SecurityCodecError::Truncated)?;
+        usize::try_from(u32::decode(decoder)?).map_err(|_| CredentialCodecError::Malformed)?;
     if count > decoder.remaining().len() / item_size {
-        return Err(SecurityCodecError::Truncated);
+        return Err(CredentialCodecError::Malformed);
     }
     Ok(count)
 }
 
-fn vec_with_capacity<T>(count: usize) -> Result<Vec<T>, SecurityCodecError> {
+fn vec_with_capacity<T>(count: usize) -> Result<Vec<T>, CredentialCodecError> {
     let mut items = Vec::new();
     items
         .try_reserve_exact(count)
-        .map_err(|_| SecurityCodecError::OutOfMemory)?;
+        .map_err(|_| CredentialCodecError::OutOfMemory)?;
     Ok(items)
 }
 
@@ -214,7 +213,7 @@ struct ListTable {
 }
 
 impl ListTable {
-    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, SecurityCodecError> {
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, CredentialCodecError> {
         let count = decode_count(decoder, COUNT_SIZE)?;
         let mut lists: Vec<Vec<u32>> = vec_with_capacity(count)?;
         for _ in 0..count {
@@ -224,7 +223,7 @@ impl ListTable {
                 ids.push(u32::decode(decoder)?);
             }
             if lists.last().is_some_and(|last| *last >= ids) {
-                return Err(SecurityCodecError::NonCanonical);
+                return Err(CredentialCodecError::Malformed);
             }
             lists.push(ids);
         }
@@ -238,13 +237,13 @@ impl ListTable {
     }
 
     /// Decodes a list index, returning a copy of the list it names.
-    fn take(&mut self, decoder: &mut Decoder<'_>) -> Result<Vec<u32>, SecurityCodecError> {
+    fn take(&mut self, decoder: &mut Decoder<'_>) -> Result<Vec<u32>, CredentialCodecError> {
         let index =
-            usize::try_from(u32::decode(decoder)?).map_err(|_| SecurityCodecError::InvalidValue)?;
+            usize::try_from(u32::decode(decoder)?).map_err(|_| CredentialCodecError::Malformed)?;
         let list = self
             .lists
             .get(index)
-            .ok_or(SecurityCodecError::InvalidValue)?;
+            .ok_or(CredentialCodecError::Malformed)?;
         self.ids = self.ids.saturating_add(list.len());
         if self.ids > MAX_CREDENTIAL_IDS {
             return Err(SecurityError::CredentialTooLarge.into());
@@ -258,20 +257,20 @@ impl ListTable {
     fn decode_list(
         &mut self,
         decoder: &mut Decoder<'_>,
-    ) -> Result<PrincipalList, SecurityCodecError> {
+    ) -> Result<PrincipalList, CredentialCodecError> {
         let count = decode_count(decoder, LIST_DOMAIN_SIZE)?;
         let mut domains = vec_with_capacity(count)?;
         for _ in 0..count {
             let domain = DomainId::decode(decoder)?;
             domains.push((domain, self.take(decoder)?));
         }
-        PrincipalList::from_canonical(domains).ok_or(SecurityCodecError::NonCanonical)
+        PrincipalList::from_canonical(domains).ok_or(CredentialCodecError::Malformed)
     }
 
     fn decode_set(
         &mut self,
         decoder: &mut Decoder<'_>,
-    ) -> Result<PrincipalSet, SecurityCodecError> {
+    ) -> Result<PrincipalSet, CredentialCodecError> {
         let count = decode_count(decoder, SET_DOMAIN_SIZE)?;
         let mut domains = vec_with_capacity(count)?;
         for _ in 0..count {
@@ -281,14 +280,17 @@ impl ListTable {
             let part = match kind {
                 LISTED => IdSet::Listed(ids),
                 ALL_BUT => IdSet::AllBut(ids),
-                _ => return Err(SecurityCodecError::InvalidValue),
+                _ => return Err(CredentialCodecError::Malformed),
             };
             domains.push((domain, part));
         }
-        PrincipalSet::from_canonical(domains).ok_or(SecurityCodecError::NonCanonical)
+        PrincipalSet::from_canonical(domains).ok_or(CredentialCodecError::Malformed)
     }
 
-    fn decode_subject(&mut self, decoder: &mut Decoder<'_>) -> Result<Subject, SecurityCodecError> {
+    fn decode_subject(
+        &mut self,
+        decoder: &mut Decoder<'_>,
+    ) -> Result<Subject, CredentialCodecError> {
         Ok(Subject {
             owner: Principal::decode(decoder)?,
             group: Principal::decode(decoder)?,
@@ -298,7 +300,7 @@ impl ListTable {
         })
     }
 
-    fn decode_credential(decoder: &mut Decoder<'_>) -> Result<Credential, SecurityCodecError> {
+    fn decode_credential(decoder: &mut Decoder<'_>) -> Result<Credential, CredentialCodecError> {
         let mut table = Self::decode(decoder)?;
         let user = Option::<Principal>::decode(decoder)?;
         let term = Term {
@@ -311,7 +313,7 @@ impl ListTable {
         };
         let slot_count = usize::from(u8::decode(decoder)?);
         if slot_count > decoder.remaining().len() / SUBJECT_MIN_SIZE {
-            return Err(SecurityCodecError::Truncated);
+            return Err(CredentialCodecError::Malformed);
         }
         let mut slots = vec_with_capacity(slot_count)?;
         for _ in 0..slot_count {
@@ -321,7 +323,7 @@ impl ListTable {
         let mut native = vec_with_capacity(native_len)?;
         native.extend_from_slice(decoder.slice(native_len)?);
         if !table.used.iter().all(|used| *used) {
-            return Err(SecurityCodecError::NonCanonical);
+            return Err(CredentialCodecError::Malformed);
         }
         Ok(Credential {
             user,
@@ -340,13 +342,12 @@ impl Credential {
 
     /// Encodes the credential as a payload.
     ///
-    /// Fails with [`SecurityCodecError::TooLarge`] if the encoding would exceed
-    /// [`MAX_CREDENTIAL_SIZE`], with [`SecurityCodecError::Refused`] holding
-    /// [`SecurityError::SlotCount`] if the credential holds more
-    /// slots than the encoding can count, and with [`SecurityCodecError::OutOfMemory`] if
-    /// allocating the buffer fails. It does not otherwise check the credential, so the broker
-    /// refuses an invalid one when it decodes it.
-    pub fn to_bytes(&self) -> Result<Vec<u8>, SecurityCodecError> {
+    /// Fails with [`CredentialCodecError::Refused`] holding [`SecurityError::CredentialTooLarge`]
+    /// if the encoding would exceed [`MAX_CREDENTIAL_SIZE`] or [`SecurityError::SlotCount`] if
+    /// the credential holds more slots than the encoding can count, and with
+    /// [`CredentialCodecError::OutOfMemory`] if allocating the buffer fails. It does not
+    /// otherwise check the credential, so the broker refuses an invalid one when it decodes it.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, CredentialCodecError> {
         let parts = self.parts();
         if u8::try_from(parts.slots.len()).is_err() {
             return Err(SecurityError::SlotCount.into());
@@ -354,7 +355,7 @@ impl Credential {
         let lists = parts.id_lists();
         let len = parts.encoded_len_with(&lists);
         if len > MAX_CREDENTIAL_SIZE as usize {
-            return Err(SecurityCodecError::TooLarge);
+            return Err(SecurityError::CredentialTooLarge.into());
         }
         let mut encoder = Encoder {
             bytes: vec_with_capacity(len)?,
@@ -366,11 +367,13 @@ impl Credential {
     /// Decodes a payload of at most [`MAX_CREDENTIAL_SIZE`] bytes holding exactly one
     /// credential.
     ///
-    /// Refuses any encoding but the canonical one, and a credential the model refuses (see
-    /// [`Self::validate`]).
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, SecurityCodecError> {
+    /// Fails with [`CredentialCodecError::Malformed`] for any encoding but the canonical one,
+    /// with [`CredentialCodecError::Refused`] for a credential the model refuses (see
+    /// [`Self::validate`]), including a payload longer than [`MAX_CREDENTIAL_SIZE`], and with
+    /// [`CredentialCodecError::OutOfMemory`] if allocating the credential fails.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, CredentialCodecError> {
         if bytes.len() > MAX_CREDENTIAL_SIZE as usize {
-            return Err(SecurityCodecError::TooLarge);
+            return Err(SecurityError::CredentialTooLarge.into());
         }
         let mut decoder = Decoder::new(bytes);
         let credential = ListTable::decode_credential(&mut decoder)?;

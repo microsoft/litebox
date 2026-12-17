@@ -4,8 +4,8 @@
 use alloc::vec::Vec;
 
 use crate::security::{
-    Credential, DomainId, MAX_CREDENTIAL_SIZE, Principal, PrincipalList, PrincipalSet, Privileges,
-    SecurityCodecError, SecurityError, SlotSet, Subject, Term,
+    Credential, CredentialCodecError, DomainId, MAX_CREDENTIAL_SIZE, Principal, PrincipalList,
+    PrincipalSet, Privileges, SecurityError, SlotSet, Subject, Term,
 };
 use crate::wire::{Decoder, Wire, WireError};
 
@@ -176,15 +176,19 @@ fn decoding_refuses_non_canonical_tables() {
         bytes.extend_from_slice(&minimal_bytes()[12..]);
         bytes
     };
-    let cases: [(&[u32], SecurityCodecError); 3] = [
+    let tables: [&[u32]; 3] = [
         // An unused list.
-        (&[2, 1, 1, 1, 2], SecurityCodecError::NonCanonical),
+        &[2, 1, 1, 1, 2],
         // Counts the payload cannot hold.
-        (&[u32::MAX, 1, 1], SecurityCodecError::Truncated),
-        (&[1, u32::MAX, 1], SecurityCodecError::Truncated),
+        &[u32::MAX, 1, 1],
+        &[1, u32::MAX, 1],
     ];
-    for (table, error) in cases {
-        assert_eq!(decode(&with_table(table)), Err(error), "{table:?}");
+    for table in tables {
+        assert_eq!(
+            decode(&with_table(table)),
+            Err(CredentialCodecError::Malformed),
+            "{table:?}"
+        );
     }
     // Two used lists, then the same lists repeated or out of order.
     let mut credential = minimal_credential();
@@ -199,7 +203,7 @@ fn decoding_refuses_non_canonical_tables() {
         bytes[..20].copy_from_slice(&le(&table));
         assert_eq!(
             decode(&bytes),
-            Err(SecurityCodecError::NonCanonical),
+            Err(CredentialCodecError::Malformed),
             "{table:?}"
         );
     }
@@ -214,7 +218,7 @@ fn decoding_refuses_non_canonical_tables() {
         for ids in [[3, 2], [2, 2]] {
             let mut bytes = bytes.clone();
             bytes[16..24].copy_from_slice(&le(&ids));
-            assert_eq!(decode(&bytes), Err(SecurityCodecError::NonCanonical));
+            assert_eq!(decode(&bytes), Err(CredentialCodecError::Malformed));
         }
     }
 }
@@ -229,27 +233,27 @@ fn decoding_refuses_non_canonical_and_invalid_values() {
     };
     assert_eq!(
         with(OWNERS_LIST, &le(&[1])),
-        Err(SecurityCodecError::InvalidValue)
+        Err(CredentialCodecError::Malformed)
     );
     assert_eq!(
         with(OWNERS_KIND, &[2]),
-        Err(SecurityCodecError::InvalidValue)
+        Err(CredentialCodecError::Malformed)
     );
-    assert_eq!(with(USER_TAG, &[2]), Err(SecurityCodecError::InvalidValue));
+    assert_eq!(with(USER_TAG, &[2]), Err(CredentialCodecError::Malformed));
     assert_eq!(
         with(PRIVILEGES, &le(&[u32::MAX])),
-        Err(SecurityCodecError::InvalidValue)
+        Err(CredentialCodecError::Malformed)
     );
     assert_eq!(
         with(PRIVILEGES + 4, &[2]),
-        Err(SecurityCodecError::InvalidValue)
+        Err(CredentialCodecError::Malformed)
     );
     // Owners listing no ids: the table holds [] and [1], and only owners use [].
     let mut empty_listed = le(&[2, 0, 1, 1]);
     empty_listed.extend_from_slice(&minimal_bytes()[12..]);
     empty_listed[GROUPS_LIST + 4..GROUPS_LIST + 8].copy_from_slice(&le(&[1]));
     empty_listed[OWNERS_LIST + 4..OWNERS_LIST + 8].copy_from_slice(&le(&[0]));
-    assert_eq!(decode(&empty_listed), Err(SecurityCodecError::NonCanonical));
+    assert_eq!(decode(&empty_listed), Err(CredentialCodecError::Malformed));
     // Domains repeated within a set.
     let mut repeated = minimal_bytes();
     let owners = [
@@ -260,13 +264,18 @@ fn decoding_refuses_non_canonical_and_invalid_values() {
         le(&[0]),
     ];
     repeated.splice(13..26, owners.concat());
-    assert_eq!(decode(&repeated), Err(SecurityCodecError::NonCanonical));
+    assert_eq!(decode(&repeated), Err(CredentialCodecError::Malformed));
 
     let mut trailing = minimal_bytes();
     trailing.push(0);
-    assert_eq!(decode(&trailing), Err(SecurityCodecError::TrailingBytes));
+    assert_eq!(decode(&trailing), Err(CredentialCodecError::Malformed));
     let too_large = alloc::vec![0; MAX_CREDENTIAL_SIZE as usize + 1];
-    assert_eq!(decode(&too_large), Err(SecurityCodecError::TooLarge));
+    assert_eq!(
+        decode(&too_large),
+        Err(CredentialCodecError::Refused(
+            SecurityError::CredentialTooLarge
+        ))
+    );
 }
 
 #[test]
@@ -275,7 +284,7 @@ fn decoding_refuses_what_the_model_refuses() {
     not_admitted.slots[0].group = Principal::new(GROUPS, 2);
     assert_eq!(
         Credential::from_bytes(&not_admitted.to_bytes().unwrap()),
-        Err(SecurityCodecError::Refused(SecurityError::NotAdmitted))
+        Err(CredentialCodecError::Refused(SecurityError::NotAdmitted))
     );
 }
 

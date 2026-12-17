@@ -9,9 +9,9 @@ use litebox_broker_protocol::message::{
     BrokerOperation, BrokerResult, CredentialRequest, CredentialResponse,
 };
 use litebox_broker_protocol::security::{
-    CommitCredentialRequest, CommitRejection, CommitScope, Credential, CredentialRef,
-    CredentialSnapshot, CredentialVersion, MAX_CREDENTIAL_SIZE, ReadCredentialRequest,
-    SecurityCodecError, SecurityError,
+    CommitCredentialRequest, CommitRejection, CommitScope, Credential, CredentialCodecError,
+    CredentialRef, CredentialSnapshot, CredentialVersion, MAX_CREDENTIAL_SIZE,
+    ReadCredentialRequest,
 };
 use litebox_broker_protocol::shared_buffer::SharedBufferSequence;
 use litebox_broker_transport::channel::LocalCallChannel;
@@ -50,8 +50,9 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
     ///
     /// Returns the holder's current credential if it has another version and
     /// the proposal is valid on its own, and the model's refusal if it refuses
-    /// the change, such as [`SecurityError::CredentialTooLarge`] for a proposal
-    /// whose encoding exceeds [`MAX_CREDENTIAL_SIZE`]. `buffer` carries the
+    /// the change, such as
+    /// [`CredentialTooLarge`](litebox_broker_protocol::security::SecurityError::CredentialTooLarge)
+    /// for a proposal whose encoding exceeds [`MAX_CREDENTIAL_SIZE`]. `buffer` carries the
     /// credential both ways and may be at most [`MAX_CREDENTIAL_SIZE`] bytes:
     /// if it is longer, or a proposal within that limit or the conflict
     /// response does not fit, the call fails with
@@ -74,15 +75,10 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         Self::check_credential_buffer(buffer)?;
         let encoded = match credential.to_bytes() {
             Ok(encoded) => encoded,
-            Err(SecurityCodecError::TooLarge) => {
-                return Ok(Err(CommitRejection::Refused(
-                    SecurityError::CredentialTooLarge,
-                )));
-            }
-            Err(SecurityCodecError::Refused(error)) => {
+            Err(CredentialCodecError::Refused(error)) => {
                 return Ok(Err(CommitRejection::Refused(error)));
             }
-            Err(SecurityCodecError::OutOfMemory) => {
+            Err(CredentialCodecError::OutOfMemory) => {
                 return Err(BrokerLocalError::Broker(ErrorCode::OutOfMemory));
             }
             Err(error) => unreachable!("encoding a credential cannot fail with {error:?}"),
@@ -140,7 +136,7 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         self.read_shared_buffer(buffer, &mut encoded);
         match Credential::from_bytes(&encoded) {
             Ok(credential) => Ok((snapshot.version, credential)),
-            Err(SecurityCodecError::OutOfMemory) => {
+            Err(CredentialCodecError::OutOfMemory) => {
                 Err(BrokerLocalError::Broker(ErrorCode::OutOfMemory))
             }
             Err(error) => panic!("broker returned a malformed credential: {error}"),
@@ -164,7 +160,9 @@ mod tests {
     use alloc::vec;
 
     use litebox_broker_protocol::ThreadId;
-    use litebox_broker_protocol::security::{DomainId, Principal, PrincipalSet, Subject, Term};
+    use litebox_broker_protocol::security::{
+        DomainId, Principal, PrincipalSet, SecurityError, Subject, Term,
+    };
     use litebox_broker_protocol::shared_buffer::{
         MAX_SHARED_BUFFER_SEQUENCE_SLOTS, SHARED_BUFFER_SLOT_SIZE, SharedBufferSlotIndex,
     };

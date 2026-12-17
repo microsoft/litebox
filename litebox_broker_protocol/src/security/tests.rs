@@ -893,11 +893,11 @@ fn credential_validation_bounds_encoded_size_and_ids() {
         Err(SecurityError::CredentialTooLarge)
     );
     // Decoding counts ids across the term and slots as it goes, so it refuses the payload
-    // before reaching its end: cut short by a byte, it is too large, not truncated.
+    // before reaching its end: cut short by a byte, it is too large, not malformed.
     let bytes = credential.to_bytes().unwrap();
     assert_eq!(
         Credential::from_bytes(&bytes[..bytes.len() - 1]),
-        Err(SecurityCodecError::Refused(
+        Err(CredentialCodecError::Refused(
             SecurityError::CredentialTooLarge
         ))
     );
@@ -917,7 +917,12 @@ fn credential_validation_bounds_encoded_size_and_ids() {
         credential.validate(),
         Err(SecurityError::CredentialTooLarge)
     );
-    assert_eq!(credential.to_bytes(), Err(SecurityCodecError::TooLarge));
+    assert_eq!(
+        credential.to_bytes(),
+        Err(CredentialCodecError::Refused(
+            SecurityError::CredentialTooLarge
+        ))
+    );
 }
 
 #[test]
