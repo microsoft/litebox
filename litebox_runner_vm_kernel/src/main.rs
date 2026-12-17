@@ -28,7 +28,9 @@ extern crate alloc;
 
 #[cfg(feature = "optee")]
 mod client;
+mod console_driver;
 mod devices;
+mod fs_driver;
 mod init;
 mod payload;
 #[cfg(debug_assertions)]
@@ -37,6 +39,7 @@ mod self_check;
 mod service;
 #[cfg(debug_assertions)]
 mod test_hooks;
+mod vsock_driver;
 
 use alloc::ffi::CString;
 use alloc::string::ToString as _;
@@ -63,7 +66,10 @@ fn kernel_main(kernel: Kernel) -> ! {
     set_platform_root_key(&litebox_hal::prk::development());
     let payload =
         payload::Payload::read(kernel.boot_info).unwrap_or_else(|e| panic!("payload: {e}"));
-    let devices = devices::Devices::init(kernel.platform, kernel.clock);
+    let runner = payload.file(init::RUNNER);
+    let images = payload.drivers().unwrap_or_else(|e| panic!("drivers: {e}"));
+    let mut discovery = litebox_hal::virtio::Discovery::default();
+    let devices = devices::Devices::init(kernel.platform, kernel.clock, &images, &mut discovery);
     let scheduler = SCHEDULER.call_once(|| Scheduler::new(devices, devices, kernel.platform));
     litebox_platform_vm_kernel::kthread::set_preemption(scheduler);
     #[cfg(debug_assertions)]
@@ -71,9 +77,16 @@ fn kernel_main(kernel: Kernel) -> ! {
     devices::init_steal_clock(kernel.platform);
     kernel.start_cpus(devices, cpu_main);
     let wall_clock = devices::wall_clock(kernel.platform, kernel.clock);
-    let Some(runner) = payload.file(init::RUNNER) else {
+    let Some(runner) = runner else {
         #[cfg(feature = "optee")]
-        run_optee(&kernel, &payload, devices, scheduler, wall_clock);
+        run_optee(
+            &kernel,
+            &payload,
+            images.console,
+            devices,
+            scheduler,
+            wall_clock,
+        );
         #[cfg(not(feature = "optee"))]
         panic!(
             "payload has no {}, and the kernel has no OP-TEE support",
@@ -102,7 +115,42 @@ fn kernel_main(kernel: Kernel) -> ! {
     let mut binds = payload.file(init::BINDS).map_or_else(Vec::new, |text| {
         share::parse(text).unwrap_or_else(|error| panic!("{}: {error}", init::BINDS))
     });
-    let shares: Vec<share::Share> = (devices.shares().into_iter())
+    let mut waiting = Vec::new();
+    if let (Some(image), Some(endpoint)) = (images.console, devices.console_driver()) {
+        waiting.push(init::Driver {
+            name: console_driver::IMAGE,
+            image,
+            endpoint,
+        });
+    }
+    if let (Some(image), Some(endpoint)) = (images.vsock, devices.vsock_driver.as_deref()) {
+        waiting.push(init::Driver {
+            name: vsock_driver::IMAGE,
+            image,
+            endpoint,
+        });
+    }
+    // An unmounted export needs no queues or DMA buffers.
+    // Skip filesystem probing altogether when there are no binds.
+    let probed = if binds.is_empty() {
+        Vec::new()
+    } else {
+        let Some(image) = images.fs else {
+            litebox_util_log::warn!("virtio-fs binds require virtio-fs.elf");
+            power::exit(false);
+        };
+        devices.shares(&mut discovery, &binds, || {
+            let endpoint = fs_driver::Proxy::new(kernel.platform);
+            waiting.push(init::Driver {
+                name: fs_driver::IMAGE,
+                image,
+                endpoint,
+            });
+            endpoint
+        })
+    };
+    let shares: Vec<share::Share> = probed
+        .into_iter()
         .map(|(tag, transport)| share::Share {
             binds: binds.extract_if(.., |bind| bind.tag == tag).collect(),
             tag,
@@ -112,7 +160,8 @@ fn kernel_main(kernel: Kernel) -> ! {
     if let Some(bind) = binds.first() {
         panic!("{}: no virtio-fs device is {:?}", init::BINDS, bind.tag);
     }
-    // Before any broker thread exists: a share's connection (FUSE's init) halts.
+    // The first root handshake mounts only bound shares, requesting their
+    // decoders when the first FUSE_INIT replies arrive.
     let broker = litebox_broker_vm_kernel::Broker::new(litebox_broker_vm_kernel::Config {
         platform: kernel.platform,
         console: devices,
@@ -141,11 +190,13 @@ fn kernel_main(kernel: Kernel) -> ! {
         #[cfg(debug_assertions)]
         give_up_once: kernel.boot_info.cmdline_value(init::REPLAY_KEY) == Some("1"),
     };
+    let handle = broker.handle();
+    let init = init::spawn(scheduler, devices, &handle, &config, waiting);
     let status = init::run(
         scheduler,
-        kernel.platform,
-        &broker.handle(),
-        &config,
+        devices,
+        &handle,
+        init,
         path,
         runner_args,
         #[cfg(debug_assertions)]
@@ -196,6 +247,7 @@ fn guest_user_args(kernel: &Kernel) -> Vec<CString> {
 fn run_optee(
     kernel: &Kernel,
     payload: &payload::Payload,
+    console_image: Option<&'static [u8]>,
     devices: &'static devices::Devices,
     scheduler: &'static Scheduler,
     wall_clock: litebox_common_vm_abi::WallClock,
@@ -215,6 +267,29 @@ fn run_optee(
         events: devices,
     });
     scheduler.start_broker(&broker);
+    // Scripted TA tests explicitly request a console for their input and
+    // output. They use the same isolated service, not a native fallback.
+    let console = devices.console_driver().map(|endpoint| {
+        let config = ProcessConfig {
+            runner: console_image.expect("console image"),
+            images: &[],
+            identity: [0; litebox_common_vm_abi::IDENTITY_LEN],
+            clock_khz: kernel.clock.khz(),
+            wall_clock,
+            timer: devices,
+            started_runner: None,
+            #[cfg(debug_assertions)]
+            give_up_once: false,
+        };
+        litebox_shim_vm_kernel::Process::spawn_driver(
+            scheduler,
+            kernel.platform,
+            &broker.handle(),
+            &config,
+            endpoint,
+        )
+        .expect("TA console driver")
+    });
     let mut service = service::optee::Optee::new(
         scheduler.clone(),
         kernel.platform,
@@ -226,6 +301,13 @@ fn run_optee(
     );
     client::script::run(payload, &mut service);
     drop(service);
+    if let Some(proxy) = devices.console_driver() {
+        assert!(
+            proxy.close_if_unused() || proxy.flush(scheduler, kernel.platform),
+            "TA console failed"
+        );
+    }
+    drop(console);
     scheduler.shut_down_broker(broker);
     print_slices(scheduler);
     // Whatever the log level, for the test scripts.

@@ -11,6 +11,7 @@ use litebox_common_vm_abi::program::{self, ExitStatus, Program};
 use litebox_hal::serial_println;
 use litebox_platform::time::{Instant as _, TimeProvider as _};
 use litebox_platform_vm_kernel::{VmKernel, cpu};
+use litebox_shim_vm_kernel::driver::{DriverProcess, Endpoint};
 use litebox_shim_vm_kernel::sched::Scheduler;
 use litebox_shim_vm_kernel::{Dead, MAX_MESSAGE_LEN, Process, ProcessConfig};
 
@@ -55,27 +56,115 @@ pub const BINDS: &str = "binds";
 pub enum RunError {
     /// The request does not encode or does not fit the message window.
     BadProgram,
+    Console,
     Dead(Dead),
+}
+
+/// An image and its kernel-owned mailbox. No address space, ELF mappings
+/// or user stack exist until the endpoint publishes its first work.
+pub struct Driver {
+    pub name: &'static str,
+    pub image: &'static [u8],
+    pub endpoint: &'static dyn Endpoint,
+}
+
+pub struct Init {
+    process: Process,
+    config: ProcessConfig<'static>,
+    waiting: Vec<Driver>,
+}
+
+pub fn spawn(
+    scheduler: &Scheduler,
+    devices: &'static crate::devices::Devices,
+    broker: &BrokerHandle,
+    config: &ProcessConfig<'static>,
+    waiting: Vec<Driver>,
+) -> Init {
+    let platform = devices.platform;
+    // No runner has been published yet, even on SMP. The only kernel
+    // thread is the shared broker source, regardless of driver count.
+    debug_assert_eq!(broker.threads(), 0, "drivers created broker associations");
+    debug_assert_eq!(
+        litebox_platform_vm_kernel::kthread::stacks(),
+        1,
+        "drivers allocated broker stacks"
+    );
+    let process = Process::spawn(scheduler, platform, broker, config)
+        .unwrap_or_else(|error| panic!("failed to spawn init's runner: {error}"));
+    Init {
+        process,
+        config: config.clone(),
+        waiting,
+    }
 }
 
 pub fn run(
     scheduler: &Scheduler,
-    platform: &'static VmKernel,
+    devices: &'static crate::devices::Devices,
     broker: &BrokerHandle,
-    config: &ProcessConfig<'_>,
+    init: Init,
     path: &str,
     runner_args: Vec<CString>,
     #[cfg(debug_assertions)] hooks: &crate::test_hooks::Boot,
 ) -> Result<ExitStatus, RunError> {
-    let mut process = Process::spawn(scheduler, platform, broker, config)
-        .unwrap_or_else(|error| panic!("failed to spawn init's runner: {error}"));
-    let status = run_program(
-        &mut process,
+    let Init {
+        mut process,
+        config,
+        mut waiting,
+    } = init;
+    let platform = devices.platform;
+    let mut drivers: Vec<DriverProcess> = Vec::new();
+    // Only the boot CPU loads driver ELFs, between scheduler steps. Remove
+    // each entry exactly once; no retry or privileged fallback on failure.
+    let mut activate = || {
+        for driver in waiting.extract_if(.., |d| d.endpoint.pending()) {
+            let config = ProcessConfig {
+                runner: driver.image,
+                started_runner: None,
+                ..config.clone()
+            };
+            match Process::spawn_driver(scheduler, platform, broker, &config, driver.endpoint) {
+                Ok(process) => {
+                    serial_println!("[litebox] loaded {}", driver.name);
+                    drivers.push(process);
+                }
+                Err(error) => {
+                    litebox_util_log::warn!(driver = driver.name, error:% = error; "virtio driver unavailable");
+                    driver.endpoint.stopped();
+                    broker.wake_source();
+                }
+            }
+        }
+    };
+    let mut status = program_request(
         path,
         runner_args,
         #[cfg(debug_assertions)]
         hooks,
-    );
+    )
+    .and_then(|request| {
+        process.start_with(&mut activate).map_err(RunError::Dead)?;
+        process.submit(&request).map_err(RunError::Dead)?;
+        scheduler.run_until(|| {
+            activate();
+            process.is_stopped()
+        });
+        let reply = process.reply().map_err(RunError::Dead)?;
+        program::decode_reply(&reply)
+            .ok_or_else(|| RunError::Dead(process.kill("malformed program reply")))
+    });
+    if let Some(proxy) = devices.console_driver() {
+        // A final write can race init's exit. Recheck pending work after
+        // synchronizing with the writer, before dropping the driver handles.
+        if !proxy.close_if_unused() {
+            activate();
+            if !proxy.flush(scheduler, platform) {
+                status = Err(RunError::Console);
+            }
+        }
+    }
+    drop(drivers);
     process.finish();
     // Before the debug checks, which a descendant that never ends blocks.
     report(status);
@@ -115,6 +204,9 @@ fn report(status: Result<ExitStatus, RunError>) {
             serial_println!("[litebox] init exit status: signaled {signal}");
         }
         Ok(ExitStatus::Unknown) => serial_println!("[litebox] init exit status: unknown"),
+        Err(RunError::Console) => {
+            serial_println!("[litebox] init exit status: console driver failed");
+        }
         Err(RunError::BadProgram) => {
             serial_println!("[litebox] init exit status: not run (bad program)");
         }
@@ -124,12 +216,11 @@ fn report(status: Result<ExitStatus, RunError>) {
     }
 }
 
-fn run_program(
-    process: &mut Process,
+fn program_request(
     path: &str,
     runner_args: Vec<CString>,
     #[cfg(debug_assertions)] hooks: &crate::test_hooks::Boot,
-) -> Result<ExitStatus, RunError> {
+) -> Result<Vec<u8>, RunError> {
     let argv0 = CString::new(path).map_err(|_| RunError::BadProgram)?;
     #[cfg(debug_assertions)]
     let argv = core::iter::once(Ok(argv0))
@@ -138,18 +229,14 @@ fn run_program(
         .map_err(|_| RunError::BadProgram)?;
     #[cfg(not(debug_assertions))]
     let argv = alloc::vec![argv0];
-    let request = program::encode_request(&Program {
+    program::encode_request(&Program {
         path: path.into(),
         argv,
         envp: alloc::vec![],
         runner_args,
     })
     .filter(|request| request.len() as u64 <= MAX_MESSAGE_LEN)
-    .ok_or(RunError::BadProgram)?;
-    process.start().map_err(RunError::Dead)?;
-    let reply = process.call(&request).map_err(RunError::Dead)?;
-    program::decode_reply(&reply)
-        .ok_or_else(|| RunError::Dead(process.kill("malformed program reply")))
+    .ok_or(RunError::BadProgram)
 }
 
 fn check_released(scheduler: &Scheduler, platform: &VmKernel) {

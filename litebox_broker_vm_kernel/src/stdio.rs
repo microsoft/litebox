@@ -46,6 +46,11 @@ pub trait Console: Sync {
     /// Whether [`Self::write`] would take something now.
     fn can_write(&self) -> bool;
 
+    /// A stopped console cannot make progress even after a readiness wake.
+    fn failed(&self) -> bool {
+        false
+    }
+
     fn interrupts(&self) -> bool;
 }
 
@@ -254,6 +259,9 @@ impl StdioProvider for ConsoleStdio {
             }
         }
         if written == 0 {
+            if self.console.failed() {
+                return Err(StdioProviderError::Failed);
+            }
             // For `Self::poll` to wake the writer, which may wait.
             self.full(serving::served());
             return Err(StdioProviderError::WouldBlock);

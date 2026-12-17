@@ -9,6 +9,14 @@ use litebox_bootloader::handoff::BootInfo;
 use litebox_broker_core::fs::tar_ro::archive_entries;
 use litebox_platform_vm_kernel::KERNEL_OFFSET;
 
+/// Borrow images from the immutable boot archive, not from a mounted
+/// filesystem or a workload's writable view. No ELF is loaded here.
+pub struct Drivers {
+    pub console: Option<&'static [u8]>,
+    pub vsock: Option<&'static [u8]>,
+    pub fs: Option<&'static [u8]>,
+}
+
 pub struct Payload {
     files: BTreeMap<&'static str, &'static [u8]>,
 }
@@ -46,6 +54,44 @@ impl Payload {
 
     pub fn file(&self, name: &str) -> Option<&'static [u8]> {
         self.files.get(name).copied()
+    }
+
+    /// Top-level boot files take precedence over the system root's copies.
+    /// Never search inside container subtrees, symlinks, or virtio-fs shares.
+    pub fn drivers(&self) -> Result<Drivers, &'static str> {
+        use crate::{console_driver, fs_driver, vsock_driver};
+        let mut images = Drivers {
+            console: self.file(console_driver::IMAGE),
+            vsock: self.file(vsock_driver::IMAGE),
+            fs: self.file(fs_driver::IMAGE),
+        };
+        if let Some(root) = self.file("rootfs.tar")
+            && [images.console, images.vsock, images.fs].contains(&None)
+        {
+            for entry in archive_entries(root) {
+                let (entry, content) = entry.map_err(|_| "invalid rootfs archive")?;
+                if !entry.is_file() {
+                    continue;
+                }
+                let Ok(path) = core::str::from_utf8(&entry.path) else {
+                    continue;
+                };
+                let Some(name) = path
+                    .trim_start_matches("./")
+                    .strip_prefix(".litebox/drivers/")
+                else {
+                    continue;
+                };
+                let slot = match name {
+                    console_driver::IMAGE => &mut images.console,
+                    vsock_driver::IMAGE => &mut images.vsock,
+                    fs_driver::IMAGE => &mut images.fs,
+                    _ => continue,
+                };
+                slot.get_or_insert(&root[content]);
+            }
+        }
+        Ok(images)
     }
 
     /// Files whose names start with `prefix`, as (the rest of the name, data).

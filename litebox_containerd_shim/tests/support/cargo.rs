@@ -35,6 +35,12 @@ pub(crate) fn build_programs(backend: Backend, destination: &Path) -> (PathBuf, 
         Backend::Vm | Backend::CloudHypervisor => build_vm_kernel_and_runner(&target),
     };
     std::fs::create_dir_all(destination).unwrap();
+    #[cfg(target_os = "linux")]
+    if matches!(backend, Backend::Vm | Backend::CloudHypervisor) {
+        for name in ["virtio-console", "virtio-fs", "virtio-net", "virtio-vsock"] {
+            std::fs::copy(runner.with_file_name(name), destination.join(name)).unwrap();
+        }
+    }
     let [guest_service, program, runner] = [guest_service, program, runner].map(|source| {
         let copy = destination.join(source.file_name().unwrap());
         std::fs::copy(source, &copy).unwrap();
@@ -161,6 +167,12 @@ fn build_vm_kernel_and_runner(target: &Path) -> (PathBuf, PathBuf) {
     let runner_dir = target.join("vm_userland");
     let runner = "litebox_runner_linux_on_vm_userland";
     cargo_build(runner, &args, &runner_dir, RustFlags::Configured);
+    cargo_build(
+        "litebox_runner_virtio_on_vm_userland",
+        &args,
+        &runner_dir,
+        RustFlags::Configured,
+    );
     (
         target.join(TARGET).join("debug/litebox_runner_vm_kernel"),
         runner_dir.join(TARGET).join("debug").join(runner),

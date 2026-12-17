@@ -80,7 +80,11 @@ echo "[*] building litebox_runner_vm_kernel and litebox_runner_optee_on_vm_userl
 # RUSTFLAGS would replace the codegen flags in its .cargo/config.toml.
 # shellcheck disable=SC2086
 (cd "$USERLAND_DIR" && env -u RUSTFLAGS $CARGO_BUILD "${cargo_flags[@]}")
-built=("$KERNEL" "$USERLAND")
+driver_dir="$REPO_DIR/litebox_runner_virtio_on_vm_userland"
+# shellcheck disable=SC2086 # CARGO_BUILD is a command line
+(cd "$driver_dir" && env -u RUSTFLAGS $CARGO_BUILD "${cargo_flags[@]}" --bin virtio-console)
+console_driver="$(target_dir "$driver_dir")/x86_64-unknown-none/$profile/virtio-console"
+built=("$KERNEL" "$USERLAND" "$console_driver")
 if [[ $rewrite -eq 1 ]]; then
     # shellcheck disable=SC2086
     (cd "$REPO_DIR" && $CARGO_BUILD -p litebox_syscall_rewriter)
@@ -150,7 +154,8 @@ for ta in "${tas[@]}"; do
     mkdir -p "$WORK/$ta/tas"
     cp "$USERLAND" "$WORK/$ta/runner.elf"
     prepare "$TESTS_DIR/ldelf.elf" "$WORK/$ta/ldelf.elf"
-    files=(runner.elf ldelf.elf)
+    cp "$console_driver" "$WORK/$ta/virtio-console.elf"
+    files=(runner.elf ldelf.elf virtio-console.elf)
     for t in "${test_tas[@]}"; do
         [[ -f "$TESTS_DIR/$t.elf" ]] || { echo "error: no TA $TESTS_DIR/$t.elf" >&2; exit 2; }
         prepare "$TESTS_DIR/$t.elf" "$WORK/$ta/tas/$t.elf"

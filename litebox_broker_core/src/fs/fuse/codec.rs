@@ -398,8 +398,12 @@ impl Decoder {
             return Ok(Decoded::Empty);
         };
         let Some(session) = session else {
-            // Transports without a separate decoder keep local decoding.
+            // Hosted clients may decode locally. The VM kernel only verifies
+            // projections; the decoder itself is linked into the driver ELF.
+            #[cfg(not(target_os = "none"))]
             return decode(tag, bytes);
+            #[cfg(target_os = "none")]
+            return Err(Error::Io);
         };
         if bytes.len() > MAX_METADATA {
             return Err(Error::InvalidResponse);

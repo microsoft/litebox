@@ -5,7 +5,7 @@
 //! ([`cloud_hypervisor`]), which boots the guest service as process 1. The guardian runs the VMM,
 //! whose pid is the broker's, and its daemons.
 //!
-//! The payload, the VMM's initrd, holds the VM's Linux runner, the root archive, the `policy`, the
+//! The payload, the VMM's initrd, holds the VM's Linux runner, its driver images, the root archive, the `policy`, the
 //! egress rules, and the `binds` (see `litebox_broker_vm_kernel`'s docs). Directory binds, which
 //! need mount privilege, are served by one `virtiofsd` (see [`share`]), and kept read-only by the
 //! kernel; `virtiofsd` runs without its sandbox, which needs user namespaces, as the broker's user.
@@ -14,7 +14,8 @@
 //! `vhost-device-vsock`, and Cloud Hypervisor's passt, which faces remote peers.
 //!
 //! The kernel and the runner are next to this executable unless `LITEBOX_VM_KERNEL` or
-//! `LITEBOX_VM_RUNNER` name them, and must be of this executable's build. The VMM, `virtiofsd` and
+//! `LITEBOX_VM_RUNNER` name them. The four virtio binaries are installed beside the Linux
+//! runner. All must be of this executable's build. The VMM, `virtiofsd` and
 //! passt are, unless their variables name them, the first that the broker's user can run next to
 //! this executable, on the `PATH`, or in `/usr/libexec`, where distributions install `virtiofsd`.
 
@@ -57,6 +58,7 @@ fn kernel_command_line() -> String {
 /// The installed names of the VM's kernel, its Linux runner and the virtio-fs daemon.
 const KERNEL: &str = "litebox_runner_vm_kernel";
 const RUNNER: &str = "litebox_runner_linux_on_vm_userland";
+const DRIVERS: [&str; 4] = ["virtio-console", "virtio-fs", "virtio-net", "virtio-vsock"];
 const VIRTIOFSD: &str = "virtiofsd";
 /// The share's virtio-fs tag, which its `binds` name.
 const SHARE_TAG: &str = "share";
@@ -264,7 +266,15 @@ fn pack_payload(
     let unreadable = |source: &Path, error: io::Error| {
         internal(format!("cannot read {}: {error}", source.display()))
     };
-    let runner_file = File::open(runner).map_err(|error| unreadable(runner, error))?;
+    // System images are siblings of the trusted runner, never taken from
+    // the container bundle. The kernel starts only drivers with actual work.
+    let mut images = Vec::new();
+    for (name, source) in std::iter::once(("linux-runner.elf".to_owned(), runner.to_owned()))
+        .chain(DRIVERS.map(|driver| (format!("{driver}.elf"), runner.with_file_name(driver))))
+    {
+        let file = File::open(&source).map_err(|error| unreadable(&source, error))?;
+        images.push((name, file, source));
+    }
     archive
         .seek(SeekFrom::Start(0))
         .map_err(|error| unreadable(&state.archive(), error))?;
@@ -279,15 +289,13 @@ fn pack_payload(
     // The VMM opens it by path.
     super::grant_read(state, &payload).map_err(failed)?;
     let mut writer = BufWriter::new(payload);
-    for (name, file, source) in [
-        ("linux-runner.elf", runner_file, runner.to_owned()),
-        ("rootfs.tar", archive, state.archive()),
-    ] {
+    images.push(("rootfs.tar".to_owned(), archive, state.archive()));
+    for (name, file, source) in images {
         let size = file
             .metadata()
             .map_err(|error| unreadable(&source, error))?
             .len();
-        append_file(&mut writer, name, Box::new(file), size).map_err(failed)?;
+        append_file(&mut writer, &name, Box::new(file), size).map_err(failed)?;
     }
     for (name, content) in [("policy", policy), ("binds", binds)] {
         let size = u64::try_from(content.len()).expect("small");
@@ -330,6 +338,9 @@ mod tests {
         std::fs::create_dir_all(&state.path).unwrap();
         let runner = root.join("runner");
         std::fs::write(&runner, "RUNNER").unwrap();
+        for driver in super::DRIVERS {
+            std::fs::write(root.join(driver), format!("image:{driver}")).unwrap();
+        }
         let mut archive = File::options()
             .read(true)
             .write(true)
@@ -354,6 +365,10 @@ mod tests {
         let payload = std::fs::read(state.payload()).unwrap();
         let holds = |bytes: &[u8]| payload.windows(bytes.len()).any(|window| window == bytes);
         assert!(holds(b"archive") && holds(b"RUNNER") && !holds(b"secret"));
+        for driver in super::DRIVERS {
+            assert!(holds(format!("{driver}.elf").as_bytes()));
+            assert!(holds(format!("image:{driver}").as_bytes()));
+        }
         let mode = std::fs::metadata(state.payload()).unwrap().mode();
         assert_eq!(mode & 0o777, 0o600);
     }

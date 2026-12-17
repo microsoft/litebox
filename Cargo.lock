@@ -2516,6 +2516,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "litebox_runner_virtio_on_vm_userland"
+version = "0.1.0"
+dependencies = [
+ "litebox_broker_core",
+ "litebox_broker_net",
+ "litebox_common_vm_abi",
+ "litebox_hal",
+ "litebox_platform_vm_userland",
+ "smoltcp",
+]
+
+[[package]]
 name = "litebox_runner_vm_kernel"
 version = "0.1.0"
 dependencies = [

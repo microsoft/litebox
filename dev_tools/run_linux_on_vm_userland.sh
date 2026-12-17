@@ -438,12 +438,16 @@ fi
 KERNEL="$(target_dir "$KERNEL_DIR")/x86_64-unknown-none/$profile/litebox_runner_vm_kernel"
 USERLAND="$(target_dir "$USERLAND_DIR")/x86_64-unknown-none/$profile/litebox_runner_linux_on_vm_userland"
 
-echo "[*] building litebox_runner_vm_kernel and litebox_runner_linux_on_vm_userland ($profile)"
+echo "[*] building VM kernel, Linux runner and virtio drivers ($profile)"
 # shellcheck disable=SC2086 # CARGO_BUILD is a command line
 (cd "$KERNEL_DIR" && $CARGO_BUILD "${cargo_flags[@]}")
 # RUSTFLAGS would replace the codegen flags in its .cargo/config.toml.
 # shellcheck disable=SC2086
 (cd "$USERLAND_DIR" && env -u RUSTFLAGS $CARGO_BUILD "${cargo_flags[@]}")
+driver_dir="$REPO_DIR/litebox_runner_virtio_on_vm_userland"
+# shellcheck disable=SC2086 # CARGO_BUILD is a command line
+(cd "$driver_dir" && env -u RUSTFLAGS $CARGO_BUILD "${cargo_flags[@]}" --bins)
+driver_out="$(target_dir "$driver_dir")/x86_64-unknown-none/$profile"
 build_guest_service_and_client "$profile" "${cargo_flags[@]}"
 # The image test's LocalFs run's (see the header).
 BROKER="$(target_dir "$REPO_DIR")/$profile/litebox-broker-userland"
@@ -549,7 +553,11 @@ while read -r lib; do
         cp -L "$lib" "$WORK/rootfs$lib"
     fi
 done <<<"$libs"
-mkdir -p "$WORK/rootfs/.litebox"
+# Every VM gets the same drivers, outside application container roots.
+mkdir -p "$WORK/rootfs/.litebox/drivers"
+for driver in virtio-console virtio-net virtio-vsock virtio-fs; do
+    cp "$driver_out/$driver" "$WORK/rootfs/.litebox/drivers/$driver.elf"
+done
 copy_rewritten "$GUEST_SERVICE" "$WORK/rootfs/.litebox/guest-service"
 mv "$WORK/rootfs/container_init" "$WORK/container_init"
 copy_rewritten "$WORK/container_init" "$WORK/rootfs/container_init"

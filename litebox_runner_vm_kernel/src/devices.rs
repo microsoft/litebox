@@ -4,8 +4,8 @@
 //! Devices the kernel drives, from `litebox_hal`, for the broker
 //! ([`litebox_broker_vm_kernel::Config`]) and processes:
 //!
-//! - [`Console`]: the VM's console device, else output to the serial port
-//!   and no input.
+//! - [`Console`]: the VM's console device. Without a console, application
+//!   streams are closed; serial output is reserved for kernel diagnostics.
 //! - [`Network`]: the VM's network device, if any.
 //! - [`VsockTransport`]: the VM's socket device (virtio-vsock), if any, for
 //!   the broker's vsock sockets.
@@ -38,9 +38,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
 use litebox_broker_core::fs::fuse::transport as fuse;
 use litebox_broker_core::stdio::StdioOutputStream;
-use litebox_broker_core::vsock_socket::transport::{
-    ConnectState, ConnectionId, ConnectionStatus, VsockTransport,
-};
+use litebox_broker_core::vsock_socket::transport::{ConnectionId, VsockTransport};
 use litebox_broker_net::Network;
 use litebox_broker_protocol::vsock_socket::VsockPort;
 use litebox_broker_vm_kernel::Events;
@@ -50,7 +48,9 @@ use litebox_hal::devices::{
     self as hal, ConsoleDevice, FuseDevice, NetworkDevice, Polled, VsockDevice,
 };
 use litebox_hal::interrupt::{LocalApic, SPURIOUS_VECTORS, StartupIpi};
+use litebox_hal::virtio::Discovery;
 use litebox_hal::virtio::fs::Shared as FuseShared;
+use litebox_hal::virtio::vsock::mediated::queues::MediatedVsock;
 use litebox_platform::buffer::RawBytes;
 use litebox_platform::time::{Instant as _, TimeProvider as _};
 use litebox_platform_vm_kernel::cpu::{self, CpuId, InterruptController, Ipi, MAX_CPUS};
@@ -107,16 +107,16 @@ const ARMED_UNKNOWN: u64 = u64::MAX;
 pub const VSOCK_STARTED: &str = "[litebox] vsock device started";
 
 pub struct Devices {
-    platform: &'static VmKernel,
+    pub(crate) platform: &'static VmKernel,
+    pub(crate) vsock_driver: Option<Arc<crate::vsock_driver::Proxy>>,
     apic: LocalApic,
     clock: Clock,
-    console: KernelMutex<ConsoleDevice>,
+    console: Option<crate::console_driver::Proxy>,
     /// Whether the console interrupts; else it is polled.
     console_interrupts: bool,
     network: Option<KernelMutex<NetworkDevice>>,
     /// Whether the network device interrupts; else it is polled.
     network_interrupts: bool,
-    vsock: Option<KernelMutex<VsockDevice>>,
     /// Whether the socket device interrupts; else it is polled.
     vsock_interrupts: bool,
     /// Per CPU, what [`ProcessTimer::arm`] last programmed into its timer
@@ -138,63 +138,69 @@ fn armed(deadline: Option<Instant>) -> u64 {
 
 impl Devices {
     /// Brings up the devices and enables their interrupts. Call once.
-    pub fn init(platform: &'static VmKernel, clock: Clock) -> &'static Self {
+    pub fn init(
+        platform: &'static VmKernel,
+        clock: Clock,
+        images: &crate::payload::Drivers,
+        discovery: &mut Discovery,
+    ) -> &'static Self {
         let apic = LocalApic::init(platform, TIMER_VECTOR, clock);
         apic.enable_pv_eoi(cpu::current().index());
-        let console = match ConsoleDevice::probe(platform, apic.target(DEVICE_VECTOR)) {
-            Ok(Some(device)) => device,
-            Ok(None) => ConsoleDevice::serial(),
-            Err(error) => {
+        let target = apic.target(DEVICE_VECTOR);
+        // Only arm hardware queues here. A bundled ELF is not a request to
+        // create a process, and a missing device needs no service at all.
+        let console = images.console.and_then(|_| {
+            ConsoleDevice::probe_mediated(platform, target, discovery).unwrap_or_else(|error| {
                 litebox_util_log::warn!(error:% = error; "console device unusable");
-                ConsoleDevice::serial()
-            }
-        };
-        litebox_util_log::info!(device:% = console; "standard streams");
-        let network = match NetworkDevice::probe(platform, apic.target(DEVICE_VECTOR)) {
+                litebox_hal::power::exit(false);
+            })
+        });
+        let console_interrupts = console
+            .as_ref()
+            .is_some_and(litebox_hal::virtio::console::mediated::MediatedConsole::interrupts);
+        let network = match NetworkDevice::probe(platform, target) {
             Ok(device) => device,
             Err(error) => {
                 litebox_util_log::warn!(error:% = error; "network device unusable");
                 None
             }
         };
-        match &network {
-            Some(device) => litebox_util_log::info!(device:% = device; "network"),
-            None => litebox_util_log::info!("no network device: sockets stay in the guest"),
-        }
-        let vsock = match VsockDevice::probe(platform, apic.target(DEVICE_VECTOR)) {
-            Ok(device) => device,
-            Err(error) => {
+        let vsock = images.vsock.and_then(|_| {
+            VsockDevice::probe_mediated(platform, target, discovery).unwrap_or_else(|error| {
                 litebox_util_log::warn!(error:% = error; "vsock device unusable");
                 None
-            }
-        };
-        match &vsock {
-            Some(device) => {
-                litebox_util_log::info!(device:% = device; "vsock");
-                litebox_hal::serial_println!("{VSOCK_STARTED}");
-            }
-            None => litebox_util_log::info!("no vsock device: no host AF_VSOCK connections"),
-        }
+            })
+        });
+        let vsock_interrupts = vsock.as_ref().is_some_and(MediatedVsock::interrupts);
         let devices: &'static Self = Box::leak(Box::new(Self {
             platform,
             apic,
             clock,
-            console_interrupts: console.interrupts(),
+            console_interrupts,
             network_interrupts: network.as_ref().is_some_and(NetworkDevice::interrupts),
             network: network.map(KernelMutex::new),
-            vsock_interrupts: vsock.as_ref().is_some_and(VsockDevice::interrupts),
-            vsock: vsock.map(KernelMutex::new),
+            vsock_interrupts,
+            vsock_driver: vsock.map(|device| Arc::new(crate::vsock_driver::Proxy::new(device))),
             armed: [const { AtomicU64::new(ARMED_UNKNOWN) }; MAX_CPUS],
             device_interrupted: AtomicBool::new(false),
             #[cfg(debug_assertions)]
             timer_fired: AtomicU64::new(0),
             waiters: WaitQueue::new(),
-            console: KernelMutex::new(console),
+            console: console.map(crate::console_driver::Proxy::new),
         }));
         litebox_platform_vm_kernel::set_interrupt_handler(Box::leak(Box::new(|cpu, vector| {
             devices.on_interrupt(cpu, vector)
         })));
+        // Host clients must be able to initiate the first connection before
+        // the stream driver runs. RX and event descriptors are now posted.
+        if devices.vsock_driver.is_some() {
+            litebox_hal::serial_println!("{VSOCK_STARTED}");
+        }
         devices
+    }
+
+    pub fn console_driver(&self) -> Option<&crate::console_driver::Proxy> {
+        self.console.as_ref()
     }
 
     /// Waits, up to a second, until the host took the console's output, lost at power-off.
@@ -205,7 +211,11 @@ impl Devices {
             .now()
             .checked_add(TIMEOUT)
             .expect("the clock is far from overflowing");
-        while !self.console.lock().is_drained() && self.platform.now() < deadline {
+        let drained = || {
+            self.console_driver()
+                .is_none_or(crate::console_driver::Proxy::is_drained)
+        };
+        while !drained() && self.platform.now() < deadline {
             cpu::relax();
         }
     }
@@ -224,25 +234,24 @@ impl Devices {
 
     /// The socket device, if any, for the broker's vsock sockets.
     pub fn vsock(&'static self) -> Option<Arc<dyn VsockTransport>> {
-        self.vsock
-            .is_some()
-            .then(|| Arc::new(VmVsock(self)) as Arc<dyn VsockTransport>)
+        self.vsock_driver
+            .clone()
+            .map(|proxy| proxy as Arc<dyn VsockTransport>)
     }
 
-    fn vsock_device(&self) -> KernelMutexGuard<'_, VsockDevice> {
-        self.vsock
-            .as_ref()
-            .expect("the broker has vsock sockets only with a device")
-            .lock()
-    }
-
-    /// The VM's virtio-fs devices, brought up, as shares' transports, by tag.
+    /// The bound virtio-fs devices, brought up as shares' transports, by tag.
     /// Devices that cannot be driven, or whose tag is not UTF-8 or repeats
     /// another's, are skipped. Call once.
-    pub fn shares(&'static self) -> Vec<(String, Box<dyn fuse::Transport>)> {
+    pub fn shares(
+        &'static self,
+        discovery: &mut Discovery,
+        binds: &[litebox_broker_vm_kernel::share::Bind],
+        mut driver: impl FnMut() -> &'static crate::fs_driver::Proxy,
+    ) -> Vec<(String, Box<dyn fuse::Transport>)> {
         let target = self.apic.target(DEVICE_VECTOR);
         let mut shares: Vec<(String, Box<dyn fuse::Transport>)> = Vec::new();
-        for probed in FuseDevice::probe_all(self.platform, target) {
+        let wanted = |tag: &[u8]| binds.iter().any(|bind| bind.tag.as_bytes() == tag);
+        for probed in FuseDevice::probe_matching(self.platform, target, discovery, wanted) {
             let device = match probed {
                 Ok(device) => device,
                 Err(error) => {
@@ -268,6 +277,7 @@ impl Devices {
             }
             litebox_util_log::info!(device:% = device, tag:? = tag; "share");
             let transport = Box::new(FuseShare {
+                driver: driver(),
                 devices: self,
                 device,
                 failed: false,
@@ -410,6 +420,16 @@ unsafe impl InterruptController for Devices {
 
 impl Events for Devices {
     fn wait(&self, deadline: Option<Instant>) -> bool {
+        // A driver on another CPU can finish the shutdown flush without a
+        // device interrupt. Let the boot CPU recheck the queue and timeout.
+        if cpu::current() == CpuId::BOOT
+            && self
+                .console_driver()
+                .is_some_and(crate::console_driver::Proxy::flushing)
+        {
+            cpu::relax();
+            return true;
+        }
         if deadline.is_none()
             && !self.console_interrupts
             && !self.network_interrupts
@@ -428,6 +448,12 @@ impl Events for Devices {
         let interrupted = self.device_interrupted.load(Ordering::Relaxed)
             && self.device_interrupted.swap(false, Ordering::SeqCst);
         if interrupted {
+            if let Some(proxy) = self.console_driver() {
+                proxy.interrupt();
+            }
+            if let Some(proxy) = &self.vsock_driver {
+                proxy.interrupt();
+            }
             self.waiters.wake(usize::MAX);
         }
         interrupted
@@ -517,22 +543,27 @@ pub fn wall_clock(platform: &'static VmKernel, clock: Clock) -> litebox_common_v
 /// A console that receives nothing is at the end of its input.
 impl Console for Devices {
     fn read(&self, output: &mut [u8]) -> Option<usize> {
-        let mut console = self.console.lock();
-        console.receives().then(|| console.read(output))
+        self.console_driver().and_then(|proxy| proxy.read(output))
     }
 
     fn has_input(&self) -> bool {
-        let mut console = self.console.lock();
-        !console.receives() || console.has_input()
+        self.console_driver()
+            .is_none_or(crate::console_driver::Proxy::has_input)
     }
 
     /// One attempt; both streams share the device.
     fn write(&self, _stream: StdioOutputStream, input: &[u8]) -> usize {
-        self.console.lock().write(input)
+        self.console_driver().map_or(0, |proxy| proxy.write(input))
     }
 
     fn can_write(&self) -> bool {
-        self.console.lock().can_write()
+        self.console_driver()
+            .is_none_or(crate::console_driver::Proxy::can_write)
+    }
+
+    fn failed(&self) -> bool {
+        self.console_driver()
+            .is_none_or(crate::console_driver::Proxy::admission_closed)
     }
 
     fn interrupts(&self) -> bool {
@@ -562,99 +593,14 @@ impl Network for Devices {
     }
 }
 
-/// The VM's socket device ([`VsockDevice`]), locked per call; the driver
-/// meets [`VsockTransport`]'s bounds, keeping all but
-/// [`MAX_USER_CONNECTIONS`](litebox_hal::virtio::vsock::MAX_USER_CONNECTIONS)
-/// connections for the host's requests.
-struct VmVsock(&'static Devices);
-
-impl VsockTransport for VmVsock {
-    fn guest_cid(&self) -> u64 {
-        self.0.vsock_device().guest_cid()
-    }
-
-    fn take_request(&self) -> Option<ConnectionId> {
-        self.0.vsock_device().take_request().map(broker_id)
-    }
-
-    fn accept(&self, id: ConnectionId) -> bool {
-        self.0.vsock_device().accept(device_id(id))
-    }
-
-    fn refuse(&self, id: ConnectionId) {
-        self.0.vsock_device().refuse(device_id(id));
-    }
-
-    fn connect(&self, id: ConnectionId) -> bool {
-        self.0.vsock_device().connect(device_id(id))
-    }
-
-    fn connect_state(&self, id: ConnectionId) -> ConnectState {
-        match self.0.vsock_device().connect_state(device_id(id)) {
-            hal::ConnectState::Connecting => ConnectState::Connecting,
-            hal::ConnectState::Established => ConnectState::Established,
-            hal::ConnectState::Failed => ConnectState::Failed,
-        }
-    }
-
-    fn read(&self, id: ConnectionId, output: &mut [u8]) -> Option<usize> {
-        self.0.vsock_device().read(device_id(id), output)
-    }
-
-    fn write(&self, id: ConnectionId, bytes: &[u8]) -> Option<usize> {
-        self.0.vsock_device().write(device_id(id), bytes)
-    }
-
-    fn status(&self, id: ConnectionId) -> ConnectionStatus {
-        let hal::ConnectionStatus {
-            readable,
-            host_sending_ended,
-            writable,
-        } = self.0.vsock_device().status(device_id(id));
-        ConnectionStatus {
-            readable,
-            host_sending_ended,
-            writable,
-        }
-    }
-
-    fn shutdown_sending(&self, id: ConnectionId) {
-        self.0.vsock_device().shutdown_sending(device_id(id));
-    }
-
-    fn shutdown_receiving(&self, id: ConnectionId) {
-        self.0.vsock_device().shutdown_receiving(device_id(id));
-    }
-
-    fn close(&self, id: ConnectionId) {
-        self.0.vsock_device().close(device_id(id));
-    }
-
-    fn is_closed(&self, id: ConnectionId) -> bool {
-        self.0.vsock_device().is_closed(device_id(id))
-    }
-
-    fn forget(&self, id: ConnectionId) {
-        self.0.vsock_device().forget(device_id(id));
-    }
-
-    fn take_backlog(&self) -> bool {
-        self.0.vsock_device().take_backlog()
-    }
-
-    fn interrupts(&self) -> bool {
-        self.0.vsock_interrupts
-    }
-}
-
-fn device_id(id: ConnectionId) -> hal::ConnectionId {
+pub(crate) fn device_id(id: ConnectionId) -> hal::ConnectionId {
     hal::ConnectionId {
         guest_port: id.guest_port.0,
         host_port: id.host_port.0,
     }
 }
 
-fn broker_id(id: hal::ConnectionId) -> ConnectionId {
+pub(crate) fn broker_id(id: hal::ConnectionId) -> ConnectionId {
     ConnectionId {
         guest_port: VsockPort(id.guest_port),
         host_port: VsockPort(id.host_port),
@@ -671,6 +617,7 @@ const _: () = {
 };
 
 struct FuseShare {
+    driver: &'static crate::fs_driver::Proxy,
     devices: &'static Devices,
     device: FuseDevice,
     /// A request timed out, and the device may still answer it, or access
@@ -679,6 +626,10 @@ struct FuseShare {
 }
 
 impl FuseShare {
+    fn unavailable(&self) -> bool {
+        self.failed || self.driver.failed()
+    }
+
     fn wait<R>(
         &mut self,
         prepared: Option<Prepared<'static>>,
@@ -711,6 +662,10 @@ fn raw_bytes(shared: FuseShared<'_>) -> RawBytes<'_> {
 }
 
 impl fuse::Transport for FuseShare {
+    fn session(&self) -> Option<&'static dyn litebox_broker_core::fs::fuse::codec::Session> {
+        Some(self.driver)
+    }
+
     fn max_request_size(&self) -> usize {
         FuseDevice::MAX_REQUEST_SIZE
     }
@@ -720,7 +675,7 @@ impl fuse::Transport for FuseShare {
     }
 
     fn payload(&mut self) -> Option<RawBytes<'_>> {
-        if self.failed {
+        if self.unavailable() {
             return None;
         }
         self.device.payload().map(raw_bytes)
@@ -732,7 +687,7 @@ impl fuse::Transport for FuseShare {
         payload: usize,
         room: usize,
     ) -> Result<fuse::Reply<'_>, fuse::TransportError> {
-        if self.failed {
+        if self.unavailable() {
             return Err(fuse::TransportError);
         }
         let Some(buffer) = self.device.request() else {
@@ -779,7 +734,7 @@ impl fuse::Transport for FuseShare {
     /// That queue's interrupt is never turned off: a kernel thread waits without
     /// polling.
     fn send(&mut self, request: &[u8]) -> Result<(), fuse::TransportError> {
-        if self.failed || request.len() > FuseDevice::MAX_ONEWAY_SIZE {
+        if self.unavailable() || request.len() > FuseDevice::MAX_ONEWAY_SIZE {
             return Err(fuse::TransportError);
         }
         self.wait(None, |device| device.oneway_done().then_some(()))?;

@@ -54,7 +54,7 @@ jobs:
           save-if: false
       - run: ./.github/tools/github_actions_run_cargo fmt
       - run: |
-          ./.github/tools/github_actions_run_cargo clippy --all-targets --all-features --workspace --exclude litebox_runner_lvbs --exclude litebox_runner_optee_on_qemu --exclude litebox_runner_optee_on_vm_userland --exclude litebox_runner_linux_on_vm_userland --exclude litebox_runner_vm_kernel --exclude litebox_runner_snp --exclude litebox_runner_optee_on_linux_userland --exclude litebox_runner_linux_on_macos_userland --exclude litebox_runner_magnetar
+          ./.github/tools/github_actions_run_cargo clippy --all-targets --all-features --workspace --exclude litebox_runner_lvbs --exclude litebox_runner_optee_on_qemu --exclude litebox_runner_optee_on_vm_userland --exclude litebox_runner_linux_on_vm_userland --exclude litebox_runner_virtio_on_vm_userland --exclude litebox_runner_vm_kernel --exclude litebox_runner_snp --exclude litebox_runner_optee_on_linux_userland --exclude litebox_runner_linux_on_macos_userland --exclude litebox_runner_magnetar
           ./.github/tools/github_actions_run_cargo clippy --all-targets --all-features -p litebox_runner_optee_on_linux_userland
           (cd litebox_runner_optee_on_qemu && ../.github/tools/github_actions_run_cargo clippy --all-features)
           (cd litebox_runner_vm_kernel && ../.github/tools/github_actions_run_cargo clippy --all-features)
@@ -63,13 +63,14 @@ jobs:
           # `dev_tools/run_optee_on_vm_userland.sh` builds it.
           (cd litebox_runner_optee_on_vm_userland && env -u RUSTFLAGS ../.github/tools/github_actions_run_cargo clippy --all-features -- -D warnings)
           (cd litebox_runner_linux_on_vm_userland && env -u RUSTFLAGS ../.github/tools/github_actions_run_cargo clippy --all-features -- -D warnings)
+          (cd litebox_runner_virtio_on_vm_userland && env -u RUSTFLAGS ../.github/tools/github_actions_run_cargo clippy --no-deps --lib --bins --examples --all-features -- -F unsafe-code -D warnings)
+          cargo test --locked -p litebox_runner_virtio_on_vm_userland --lib
           # We exclude `litebox_runner_lvbs` because it requires a custom target and nightly
           # features. `build_and_test_lvbs` covers it.
           # `litebox_runner_magnetar` is the library of a Magnetar guest image, which requires a
           # custom target and nightly features, and is empty elsewhere. `build_magnetar` covers it.
           # `litebox_runner_optee_on_qemu` and `litebox_runner_vm_kernel` are kernels, and
-          # `litebox_runner_optee_on_vm_userland` and `litebox_runner_linux_on_vm_userland` are
-          # ring-3 programs for them, all for
+          # `litebox_runner_*_on_vm_userland` are their ring-3 programs, all for
           # `x86_64-unknown-none` as set by their `.cargo/config.toml`, so they are linted from
           # their directories and tested in the `test_vmm` job.
           # `litebox_runner_optee_on_linux_userland` conflicts with `litebox_runner_linux_userland` due to
@@ -133,7 +134,7 @@ jobs:
       - name: Build documentation (fail on warnings)
         env:
           RUSTDOCFLAGS: -Dwarnings
-        run: ./.github/tools/github_actions_run_cargo doc --no-deps --all-features --document-private-items --workspace --exclude litebox_runner_lvbs --exclude litebox_runner_optee_on_qemu --exclude litebox_runner_optee_on_vm_userland --exclude litebox_runner_linux_on_vm_userland --exclude litebox_runner_vm_kernel --exclude litebox_runner_snp --exclude litebox_runner_linux_on_macos_userland --exclude litebox_runner_magnetar
+        run: ./.github/tools/github_actions_run_cargo doc --no-deps --all-features --document-private-items --workspace --exclude litebox_runner_lvbs --exclude litebox_runner_optee_on_qemu --exclude litebox_runner_optee_on_vm_userland --exclude litebox_runner_linux_on_vm_userland --exclude litebox_runner_virtio_on_vm_userland --exclude litebox_runner_vm_kernel --exclude litebox_runner_snp --exclude litebox_runner_linux_on_macos_userland --exclude litebox_runner_magnetar
       # Base-branch saves avoid large PR-scoped caches evicting dependency caches.
       # Save before cleanup: rust-cache's post step does not preserve these fixtures.
       - name: Save Linux test fixtures
