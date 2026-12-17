@@ -1,0 +1,68 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT license.
+
+--- a/src/vhu_vsock_thread.rs
++++ b/src/vhu_vsock_thread.rs
+@@ -613,6 +613,15 @@
+                         PKT_HEADER_SIZE + pkt.len() as usize
+                     } else {
+                         queue.iter(mem).unwrap().go_to_previous_position();
++                        // Several queue entries can name the same connection,
++                        // but its pending operations are a bitset. A stale key
++                        // was consumed: reuse this descriptor for the next key
++                        // rather than leaving unrelated work waiting for a kick.
++                        if matches!(recv_result, Err(Error::NoRequestRx))
++                            && self.thread_backend.pending_rx()
++                        {
++                            continue;
++                        }
+                         break;
+                     }
+                 }
+@@ -991,6 +1000,46 @@
+     }
+
+     #[test]
++    fn stale_rx_key_does_not_strand_another_connection() {
++        use virtio_bindings::bindings::virtio_ring::VRING_DESC_F_WRITE;
++        use virtio_queue::desc::split::Descriptor;
++        use vm_memory::Bytes;
++
++        let dir = tempdir().unwrap();
++        let mut t = VhostUserVsockThread::new(
++            BackendType::UnixDomainSocket(dir.path().join("vsock")),
++            3,
++            CONN_TX_BUF_SIZE,
++            vec!["default".into()],
++            Arc::default(),
++        )
++        .unwrap();
++        // One writable descriptor, and no more guest kicks.
++        let mem = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x2000)]).unwrap();
++        let desc = Descriptor::new(0x1000, 4096, VRING_DESC_F_WRITE as u16, 0);
++        mem.write_obj(desc, GuestAddress(0x100)).unwrap();
++        mem.write_obj(1u16, GuestAddress(0x202)).unwrap();
++        let mem = GuestMemoryAtomic::new(mem);
++        t.mem = Some(mem.clone());
++        let vring = VringRwLock::new(mem, 8).unwrap();
++        vring.set_queue_info(0x100, 0x200, 0x300).unwrap();
++        vring.set_queue_ready(true);
++
++        for port in [1, 2] {
++            let (sock, _peer) = UnixStream::pair().unwrap();
++            t.add_new_connection_from_host(sock.as_raw_fd(), StreamType::Unix(sock), port, 1234);
++        }
++        // The first operation was coalesced, leaving a stale key at the front.
++        let conns = &mut t.thread_backend.conn_map;
++        let first = conns.get_mut(&ConnMapKey::new(1, 1234)).unwrap();
++        assert_eq!(first.rx_queue.dequeue(), Some(RxOps::Request));
++        t.process_rx(&vring, false).unwrap();
++        assert!(!t.thread_backend.pending_rx());
++        let second = &t.thread_backend.conn_map[&ConnMapKey::new(2, 1234)];
++        assert!(!second.rx_queue.pending_rx());
++    }
++
++    #[test]
+     fn test_vsock_thread_unix_backend() {
+         let groups: Vec<String> = vec![String::from("default")];
+         let cid_map: Arc<RwLock<CidMap>> = Arc::new(RwLock::new(HashMap::new()));

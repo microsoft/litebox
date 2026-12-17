@@ -331,6 +331,14 @@ jobs:
           if sysctl -n kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
+      - name: Check per-device activation and multi-share isolation (Cloud Hypervisor, KVM)
+        run: |
+          (cd litebox_runner_vm_kernel && ../.github/tools/github_actions_run_cargo build --release)
+          (cd litebox_runner_linux_on_vm_userland && env -u RUSTFLAGS ../.github/tools/github_actions_run_cargo build --release)
+          (cd litebox_runner_virtio_on_vm_userland && env -u RUSTFLAGS ../.github/tools/github_actions_run_cargo build --release --bins)
+          python3 -u dev_bench/vm_footprint/run.py --check-drivers --cpus 1 4 \
+            --kernel target/x86_64-unknown-none/release/litebox_runner_vm_kernel \
+            --output "$RUNNER_TEMP/driver-activation.json"
       - name: Test the containerd shim on the VM backends, QEMU and Cloud Hypervisor (KVM)
         # The privileged ones run under `unshare`, as in the build job.
         run: |
