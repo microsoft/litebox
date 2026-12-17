@@ -8,6 +8,7 @@ mod socket;
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::Ordering;
 
+use hashbrown::hash_map::Entry;
 use litebox_broker_protocol::fd::{
     DupTarget, EpollControl, FdIoMode, FdIoTarget, FdKind, FdPollEvent, FdPollState, FdResponse,
     GuestFd, MAX_FD_IO_SIZE, PidfdWaitTarget, SignalMaskOperation,
@@ -279,32 +280,27 @@ impl BrokerProcess {
         cancel: bool,
         readiness: &Arc<dyn ReadinessSink>,
     ) -> Result<FdResponse> {
-        let pending = {
+        let pipe = self.fifo_endpoint(handle);
+        let (pipe, pending) = {
             let mut opens = self.pending_opens.lock();
-            match opens.remove(&handle) {
-                Some(pending) if Arc::ptr_eq(&pending.table, &target.files) => pending,
-                Some(pending) => {
-                    opens.insert(handle, pending);
-                    return Err(BrokerError::UnknownObject);
-                }
-                None => return Err(BrokerError::UnknownObject),
+            let Entry::Occupied(entry) = opens.entry(handle) else {
+                return Err(BrokerError::UnknownObject);
+            };
+            if !Arc::ptr_eq(&entry.get().table, &target.files) {
+                return Err(BrokerError::UnknownObject);
             }
+            let pipe = pipe?.ok_or(BrokerError::InvalidArgument)?;
+            if !cancel && pipe.waiting_for_peer() {
+                return Ok(FdResponse::OpenPending(handle));
+            }
+            (pipe, entry.remove())
         };
-        let pipe = self
-            .fifo_endpoint(handle)?
-            .ok_or(BrokerError::InvalidArgument)?;
+        pipe.end_open_wait();
         if cancel {
-            pipe.end_open_wait();
             drop(pending);
             self.close_object_reference(handle)?;
             return Ok(FdResponse::Done);
         }
-        if pipe.waiting_for_peer() {
-            // The entry's capacity remains reserved.
-            self.pending_opens.lock().insert(handle, pending);
-            return Ok(FdResponse::OpenPending(handle));
-        }
-        pipe.end_open_wait();
         pending.install_file(self, target, handle, readiness)
     }
 
@@ -736,19 +732,14 @@ impl BrokerProcess {
             mode,
             FdIoMode::Write { .. } | FdIoMode::WriteVector { .. } | FdIoMode::EventWords { .. }
         );
-        let (kind, fs_file) = {
+        let (kind, fs_file, pipe_write) = {
             let object = file.object.read();
+            let kind = object.transferred_fd_kind();
             match &*object {
-                ObjectEntry::File(file) if file.pipe().is_some() => {
-                    let kind = if write {
-                        FdKind::PipeWrite
-                    } else {
-                        FdKind::PipeRead
-                    };
-                    (Some(kind), None)
-                }
-                ObjectEntry::File(file) => (Some(FdKind::File), Some(file.clone())),
-                _ => (object.transferred_fd_kind(), None),
+                // FIFOs retain their file kind but share anonymous pipe write retries.
+                ObjectEntry::File(file) if file.pipe().is_some() => (kind, None, write),
+                ObjectEntry::File(file) => (kind, Some(file.clone()), false),
+                _ => (kind, None, write && kind == Some(FdKind::PipeWrite)),
             }
         };
         if let FdIoMode::EmptyVector { write } = mode {
@@ -852,7 +843,7 @@ impl BrokerProcess {
         let limit = match kind {
             FdKind::PipeRead if write => return Err(BrokerError::InvalidRights),
             FdKind::PipeWrite if !write => return Err(BrokerError::InvalidRights),
-            FdKind::PipeWrite => file.pipe_write_remaining.take().unwrap_or(MAX_FD_IO_SIZE),
+            _ if pipe_write => file.pipe_write_remaining.take().unwrap_or(MAX_FD_IO_SIZE),
             FdKind::Timer if write => return Err(BrokerError::InvalidArgument),
             FdKind::Event if matches!(mode, FdIoMode::WriteVector { .. }) => {
                 file.require(ObjectRights::WRITE)?;
@@ -940,7 +931,7 @@ impl BrokerProcess {
         let result = match result {
             Ok(true) | Err(BrokerError::WouldBlock) => (|| {
                 let object = file.identity;
-                if kind == FdKind::PipeWrite && result == Err(BrokerError::WouldBlock) {
+                if pipe_write && result == Err(BrokerError::WouldBlock) {
                     file.pipe_write_remaining = Some(len - transferred);
                 }
                 let retry = self.retain_io(file)?;
@@ -954,9 +945,7 @@ impl BrokerProcess {
                     }
                 })
             })(),
-            Err(BrokerError::PeerClosed) if write && kind == FdKind::PipeWrite => {
-                Ok(FdResponse::WriteClosed)
-            }
+            Err(BrokerError::PeerClosed) if pipe_write => Ok(FdResponse::WriteClosed),
             result => result.map(|_| FdResponse::Io(transferred)),
         };
         // Report bytes already transferred even if the attempt cannot continue.

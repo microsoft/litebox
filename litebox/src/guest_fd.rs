@@ -245,6 +245,34 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
         }
     }
 
+    /// Resumes an [`FdResponse::OpenPending`] and cancels it if the wait fails.
+    pub fn fd_resume_open(
+        &self,
+        pending_child: Option<ProcessId>,
+        object: ObjectHandle,
+        cx: &WaitContext<'_, P>,
+    ) -> Result<FdResponse, FdIoError> {
+        let resume = |cancel| {
+            self.fd_request(FdRequest {
+                pending_child,
+                operation: FdOperation::ResumeOpen { object, cancel },
+            })
+        };
+        let mut wait = self.fd_readiness_wait(cx);
+        loop {
+            let sequence = wait.begin_scan();
+            let response = resume(false)?;
+            if response != FdResponse::OpenPending(object) {
+                return Ok(response);
+            }
+            // During open, either endpoint reports readable when its peer arrives.
+            if let Err(error) = wait.wait(cx, sequence, [(object, Events::IN)]) {
+                resume(true)?;
+                return Err(error);
+            }
+        }
+    }
+
     /// Performs one poll/select scan, including the soft open-file limit check.
     pub fn poll_fds(
         &self,

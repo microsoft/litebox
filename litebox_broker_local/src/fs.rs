@@ -460,8 +460,7 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         }
     }
 
-    /// Creates a directory, or a non-directory node without opening it, at an optionally
-    /// anchored path.
+    /// Creates a node with the specified type, at an optionally anchored path.
     ///
     /// # Panics
     ///

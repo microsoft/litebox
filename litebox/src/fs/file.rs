@@ -27,10 +27,10 @@ use crate::{LiteBox, sync};
 use litebox_platform::buffer::{Buffer, ReadBuffer, WriteBuffer};
 
 use super::errors::{
-    ChmodError, ChownError, FilePathError, FileStatusError, LockError, MkdirError, OpenError,
-    PathError, ReadDirError, ReadError, RenameError, RmdirError, SeekError, SetTimesError,
-    SharedObjectError, StatusFlagsError, SymlinkError, SyncError, TerminalControlError,
-    TruncateError, UnlinkError, WalkError, WriteError,
+    ChmodError, ChownError, CreateNodeError, FilePathError, FileStatusError, LockError, MkdirError,
+    OpenError, PathError, ReadDirError, ReadError, RenameError, RmdirError, SeekError,
+    SetTimesError, SharedObjectError, StatusFlagsError, SymlinkError, SyncError,
+    TerminalControlError, TruncateError, UnlinkError, WalkError, WriteError,
 };
 
 /// A file's host shared object, as returned by [`LiteBox::fd_shared_object`].
@@ -424,8 +424,8 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
         path: &str,
         mode: Mode,
         file_type: FileType,
-    ) -> Result<(), MkdirError> {
-        let broker = self.broker_control().ok_or(MkdirError::Io)?;
+    ) -> Result<(), CreateNodeError> {
+        let broker = self.broker_control().ok_or(CreateNodeError::Io)?;
         let dir = Self::path_anchor(&broker, dir, path)?;
         broker
             .create_node_file(
@@ -435,8 +435,8 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
                 mode & Mode::SUPPORTED,
                 file_type,
             )
-            .map_err(|_| MkdirError::Io)?
-            .map_err(MkdirError::from)
+            .map_err(|_| CreateNodeError::Io)?
+            .map_err(CreateNodeError::from)
     }
 
     /// Mount at the absolute directory path `target`: a fresh in-memory filesystem, or the
@@ -1126,7 +1126,7 @@ impl From<FileError> for RenameError {
     }
 }
 
-impl From<FileError> for MkdirError {
+impl From<FileError> for CreateNodeError {
     fn from(error: FileError) -> Self {
         if let Some(error) = path_error(error) {
             return error.into();

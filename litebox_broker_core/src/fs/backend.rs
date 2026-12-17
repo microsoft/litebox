@@ -338,16 +338,18 @@ pub trait Backend: Send + Sync + Any {
     }
 
     /// Broker-local pipe state shared by all opens of this FIFO inode.
-    fn fifo(&self, _h: &FileHandle) -> Option<Arc<crate::pipe::Fifo>> {
+    #[expect(unused_variables, reason = "default body, non-underscored param names")]
+    fn fifo(&self, h: &FileHandle) -> Option<Arc<crate::pipe::Fifo>> {
         None
     }
 
     /// Create a FIFO inode without opening it.
+    #[expect(unused_variables, reason = "default body, non-underscored param names")]
     fn mkfifo_at(
         &self,
-        _parent: ResolvedDir<'_>,
-        _name: &str,
-        _metadata: CreationMetadata,
+        parent: ResolvedDir<'_>,
+        name: &str,
+        metadata: CreationMetadata,
     ) -> Result<(), MkdirError> {
         Err(MkdirError::NotSupported)
     }

@@ -379,16 +379,15 @@ impl From<litebox::fs::errors::SymlinkError> for Errno {
     }
 }
 
-impl From<litebox::fs::errors::MkdirError> for Errno {
-    fn from(value: litebox::fs::errors::MkdirError) -> Self {
+impl From<litebox::fs::errors::CreateNodeError> for Errno {
+    fn from(value: litebox::fs::errors::CreateNodeError) -> Self {
         match value {
-            litebox::fs::errors::MkdirError::PathError(path_error) => path_error.into(),
-            litebox::fs::errors::MkdirError::AlreadyExists => Errno::EEXIST,
-            litebox::fs::errors::MkdirError::ReadOnlyFileSystem => Errno::EROFS,
-            // As for `mknod` of a node type the filesystem does not support.
-            litebox::fs::errors::MkdirError::NotSupported => Errno::EPERM,
-            litebox::fs::errors::MkdirError::NoWritePerms => Errno::EACCES,
-            litebox::fs::errors::MkdirError::Io => Errno::EIO,
+            litebox::fs::errors::CreateNodeError::PathError(path_error) => path_error.into(),
+            litebox::fs::errors::CreateNodeError::AlreadyExists => Errno::EEXIST,
+            litebox::fs::errors::CreateNodeError::ReadOnlyFileSystem => Errno::EROFS,
+            litebox::fs::errors::CreateNodeError::NotSupported => Errno::EPERM,
+            litebox::fs::errors::CreateNodeError::NoWritePerms => Errno::EACCES,
+            litebox::fs::errors::CreateNodeError::Io => Errno::EIO,
             _ => unimplemented!(),
         }
     }

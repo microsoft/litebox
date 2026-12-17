@@ -549,27 +549,17 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 flags.contains(OFlags::CLOEXEC),
             )
             .map_err(|error| fd_errno(error, Errno::ENOBUFS))??;
-        if let FdResponse::OpenPending(object) = response {
-            let cx = self.wait_cx();
-            let mut wait = self.global.litebox.fd_readiness_wait(&cx);
-            loop {
-                let sequence = wait.begin_scan();
-                let response = self.fd_request(FdOperation::ResumeOpen {
-                    object,
-                    cancel: false,
-                })?;
-                if response != FdResponse::OpenPending(object) {
-                    return Ok(installed_fds(response)?.0.0);
-                }
-                if let Err(error) = wait.wait(&cx, sequence, [(object, Events::IN)]) {
-                    self.fd_request(FdOperation::ResumeOpen {
-                        object,
-                        cancel: true,
-                    })?;
-                    return Err(fd_io_errno(error));
-                }
-            }
-        }
+        let response = if let FdResponse::OpenPending(object) = response {
+            self.global
+                .litebox
+                .fd_resume_open(pending_child, object, &self.wait_cx())
+                .map_err(|error| match error {
+                    FdIoError::Broker(error) => fd_errno(error, Errno::ENOBUFS),
+                    error => fd_io_errno(error),
+                })?
+        } else {
+            response
+        };
         Ok(installed_fds(response)?.0.0)
     }
 

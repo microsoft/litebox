@@ -703,7 +703,6 @@ wire_enum! {
         /// Create a directory, or a non-directory node without opening it, by path.
         CreateNode {
             dir: PathAnchor,
-            /// Shared-buffer region containing one UTF-8 path.
             path: SharedBufferSequence,
             user: FileUser,
             mode: crate::fs::FileMode,

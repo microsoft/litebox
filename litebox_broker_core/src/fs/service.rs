@@ -47,6 +47,7 @@ pub struct File {
     /// Readiness of a file whose reads or writes can fail with `WouldBlock`.
     readiness: Option<Arc<dyn ReadinessSource>>,
     terminal: Option<Arc<dyn TerminalEndpoint>>,
+    pipe: Option<Arc<crate::pipe::PipeObject>>,
 }
 
 impl File {
@@ -109,7 +110,7 @@ impl File {
 
     /// The pipe endpoint of an open FIFO.
     pub(crate) fn pipe(&self) -> Option<&Arc<crate::pipe::PipeObject>> {
-        self.state.pipe()
+        self.pipe.as_ref()
     }
 
     pub(crate) fn get_status_flags(&self) -> FileStatusFlags {
@@ -267,12 +268,6 @@ enum DirectoryReadMode {
 }
 
 trait OpenFile: Send + Sync {
-    fn fifo(&self) -> Option<Arc<crate::pipe::Fifo>> {
-        None
-    }
-    fn pipe(&self) -> Option<&Arc<crate::pipe::PipeObject>> {
-        None
-    }
     fn is_directory(&self) -> bool;
     fn reopen(
         &self,
@@ -335,6 +330,7 @@ impl PathOnlyObject {
             state: Arc::new(self),
             readiness: None,
             terminal: None,
+            pipe: None,
         })
     }
 }
@@ -449,10 +445,6 @@ struct FifoFile {
 }
 
 impl OpenFile for FifoFile {
-    fn pipe(&self) -> Option<&Arc<crate::pipe::PipeObject>> {
-        Some(&self.pipe)
-    }
-
     fn is_directory(&self) -> bool {
         false
     }
@@ -745,17 +737,45 @@ where
             .transpose()
     }
 
-    fn opened_file(self: Arc<Self>, entry: ResolverEntry<Backend>) -> File {
+    fn opened_file(
+        self: Arc<Self>,
+        entry: ResolverEntry<Backend>,
+        caller: Caller<'_>,
+        controlling_terminal: &dyn Fn() -> Option<Arc<dyn TerminalEndpoint>>,
+    ) -> ServiceResult<File> {
+        let entry = match self.bind_terminal(entry, controlling_terminal) {
+            Ok(entry) => entry,
+            Err(error) => return Ok(Err(file_open_error(error))),
+        };
+        let fifo = self.fifo(&entry);
         let readiness = self.readiness_source(&entry);
         let terminal = self.terminal(&entry);
-        File {
-            state: Arc::new(ResolverFile {
-                entry: RwLock::new(entry),
-                resolver: self,
-            }),
+        let node = Arc::new(ResolverFile {
+            entry: RwLock::new(entry),
+            resolver: self,
+        });
+        if let Some(fifo) = fifo {
+            let process = caller.process().ok_or(BrokerError::Internal)?;
+            let pipe = match fifo.open(process, node.get_status_flags())? {
+                Ok(pipe) => pipe,
+                Err(error) => return Ok(Err(error)),
+            };
+            return Ok(Ok(File {
+                state: Arc::new(FifoFile {
+                    node,
+                    pipe: Arc::clone(&pipe),
+                }),
+                readiness: Some(pipe.clone()),
+                terminal: None,
+                pipe: Some(pipe),
+            }));
+        }
+        Ok(Ok(File {
+            state: node,
             readiness,
             terminal,
-        }
+            pipe: None,
+        }))
     }
 }
 
@@ -798,6 +818,7 @@ where
         controlling_terminal: &dyn Fn() -> Option<Arc<dyn TerminalEndpoint>>,
     ) -> ServiceResult<HeldFile> {
         let oflags = open_flags(access, flags)?;
+        let caller = context.caller();
         let context = context.with_service(&*self);
         match self.open_entry(
             context,
@@ -807,12 +828,11 @@ where
             mode & FileMode::SUPPORTED,
         ) {
             Ok(PathOutcome::Value(entry)) => Ok(self
-                .bind_terminal(entry, controlling_terminal)
-                .map(|entry| HeldFile {
-                    file: self.opened_file(entry),
+                .opened_file(entry, caller, controlling_terminal)?
+                .map(|file| HeldFile {
+                    file,
                     rights: ObjectRights::all(),
-                })
-                .map_err(file_open_error)),
+                })),
             Ok(PathOutcome::Object(object)) => object.reopen(
                 context,
                 oflags,
@@ -1074,10 +1094,6 @@ where
     Backend: super::backend::Backend,
     Platform: RawSyncPrimitivesProvider,
 {
-    fn fifo(&self) -> Option<Arc<crate::pipe::Fifo>> {
-        self.resolver.fifo(&self.entry.read())
-    }
-
     fn is_directory(&self) -> bool {
         self.entry.read().is_directory()
     }
@@ -1088,11 +1104,11 @@ where
         flags: OFlags,
         controlling_terminal: &dyn Fn() -> Option<Arc<dyn TerminalEndpoint>>,
     ) -> ServiceResult<File> {
-        let reopened = self.resolver.reopen(context, &self.entry.read(), flags);
-        Ok(reopened
-            .and_then(|entry| self.resolver.bind_terminal(entry, controlling_terminal))
-            .map(|entry| Arc::clone(&self.resolver).opened_file(entry))
-            .map_err(file_open_error))
+        let entry = match self.resolver.reopen(context, &self.entry.read(), flags) {
+            Ok(entry) => entry,
+            Err(error) => return Ok(Err(file_open_error(error))),
+        };
+        Arc::clone(&self.resolver).opened_file(entry, context.caller(), controlling_terminal)
     }
 
     fn read(&self, output: &mut dyn ReadBuffer, offset: Option<u64>) -> ServiceResult<usize> {
@@ -1450,7 +1466,7 @@ pub fn open(
     let rights = process.require_object_rights(open_required_rights(access, flags)?)?;
     with_path_anchor(process, directory, path, |directory| {
         let mut reference = process.reserve_object_reference(rights)?;
-        let HeldFile { mut file, rights } = match process.file_service()?.open(
+        let HeldFile { file, rights } = match process.file_service()?.open(
             directory,
             path,
             Context::new(user, Caller::new(process)),
@@ -1462,17 +1478,6 @@ pub fn open(
             Ok(file) => file,
             Err(error) => return Ok(Err(error)),
         };
-        if let Some(fifo) = file.state.fifo() {
-            let pipe = match fifo.open(process, file.get_status_flags())? {
-                Ok(pipe) => pipe,
-                Err(error) => return Ok(Err(error)),
-            };
-            file.readiness = Some(pipe.clone());
-            file.state = Arc::new(FifoFile {
-                node: file.state,
-                pipe,
-            });
-        }
         let readiness = file.watch(reference.handle(), readiness_sink)?;
         let terminal = file.terminal.clone().filter(|_| {
             !flags.contains(FileOpenFlags::NO_CONTROLLING_TERMINAL) && readable(access)

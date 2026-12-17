@@ -684,7 +684,7 @@ wire_enum! {
         FileRead { count: u32, object: ObjectHandle, more: bool },
         /// The broker consumed only a prefix of a staged filesystem write window.
         WriteRemainder { retry: u64, transferred: u32 },
-        /// The descriptor is reserved but not installed until a peer opens.
+        /// The descriptor is reserved but not installed.
         OpenPending(ObjectHandle),
     }
 }

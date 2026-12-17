@@ -76,17 +76,25 @@ static void test_endpoints(const char *path) {
 static void test_interrupt(const char *path) {
     int metadata = open(path, O_PATH);
     TEST_ASSERT(metadata >= 0, "path-only open does not block");
+    int next = dup(metadata);
+    TEST_ASSERT(next >= 0, "find next available descriptor");
+    close(next);
     set_handler(SIGALRM, handle_signal, 0);
     // One-shot, as LiteBox does not support periodic interval timers. Disarm the watchdog so
     // that only this timer can interrupt the open.
     alarm(0);
-    TEST_ASSERT(ualarm(100000, 0) != (useconds_t)-1, "arm interrupt timer");
-    int fd = open(path, O_RDONLY);
-    int error = errno;
-    ualarm(0, 0);
+    for (int i = 0; i < 2; ++i) {
+        TEST_ASSERT(ualarm(100000, 0) != (useconds_t)-1, "arm interrupt timer");
+        int fd = open(path, O_RDONLY);
+        int error = errno;
+        ualarm(0, 0);
+        TEST_ASSERT(fd == -1 && error == EINTR, "interrupt blocking open");
+        int reused = dup(metadata);
+        TEST_ASSERT(reused == next, "cancelled open releases its reserved descriptor");
+        close(reused);
+    }
     set_handler(SIGALRM, SIG_DFL, 0);
     alarm(15);
-    TEST_ASSERT(fd == -1 && error == EINTR, "interrupt blocking open");
     TEST_ASSERT(open(path, O_WRONLY | O_NONBLOCK) == -1 && errno == ENXIO,
                 "neither path-only nor cancelled open counts as a reader");
     close(metadata);
@@ -95,6 +103,16 @@ static void test_interrupt(const char *path) {
 static void test_recreate(const char *path, const char *name) {
     int old = open(path, O_RDWR);
     TEST_ASSERT(old >= 0, "read-write open without peer");
+    char link[64];
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", old);
+    int reopened = open(link, O_RDONLY | O_NONBLOCK);
+    TEST_ASSERT(reopened >= 0, "reopen FIFO through proc");
+    int flags = fcntl(reopened, F_GETFL);
+    TEST_ASSERT(flags >= 0 && (flags & (O_ACCMODE | O_NONBLOCK)) == (O_RDONLY | O_NONBLOCK),
+                "reopened FIFO has independent access and status flags");
+    TEST_ASSERT(write(old, "r", 1) == 1, "write to original endpoint");
+    expect_byte(reopened, 'r');
+    close(reopened);
     TEST_ASSERT(unlink(path) == 0, "unlink open FIFO");
     TEST_ASSERT(open(path, O_RDONLY | O_NONBLOCK) == -1 && errno == ENOENT, "name removed");
     int dir = open(test_dir(), O_RDONLY | O_DIRECTORY);
