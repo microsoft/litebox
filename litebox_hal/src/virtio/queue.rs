@@ -181,11 +181,29 @@ impl VirtQueue {
     /// it is empty or there are not enough free descriptors. The device
     /// learns of it at the next [`super::pci::PciTransport::notify`].
     ///
+    /// Its device-writable buffers must follow all device-readable ones, none
+    /// may be empty (whether an empty buffer counts in that order is
+    /// ambiguous, so devices differ), and together they must be at most
+    /// 4 GiB long (§2.7.4, §2.7.5).
+    ///
     /// # Safety
     ///
     /// The buffers must stay valid DMA memory, accessed only as the device
     /// permits, until the device returns the chain ([`Self::pop_used`]).
     pub unsafe fn add(&mut self, chain: &[Buffer]) -> Option<u16> {
+        debug_assert!(
+            chain.is_sorted_by_key(|buffer| buffer.device_writes),
+            "device-readable buffers after device-writable ones"
+        );
+        debug_assert!(chain.iter().all(|buffer| buffer.len != 0), "empty buffers");
+        debug_assert!(
+            chain
+                .iter()
+                .map(|buffer| u64::from(buffer.len))
+                .sum::<u64>()
+                <= 1 << 32,
+            "a chain longer than 4 GiB"
+        );
         let len = u16::try_from(chain.len()).ok()?;
         if len == 0 || len > self.num_free {
             return None;
@@ -542,6 +560,52 @@ mod tests {
         assert!(q.asks_to_interrupt());
         device_returns(&q, 1, u32::from(head), 1);
         assert_eq!(q.pop_used(), Some((head, 1)));
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "device-readable buffers after device-writable ones")]
+    fn readable_after_writable_is_refused() {
+        // Safety: as above (it panics before publishing anything).
+        let _ = unsafe { queue(4).add(&[buffer(true), buffer(false)]) };
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "empty buffers")]
+    fn empty_buffers_are_refused() {
+        let empty = Buffer {
+            len: 0,
+            ..buffer(true)
+        };
+        // Safety: as above.
+        let _ = unsafe { queue(4).add(&[buffer(false), empty]) };
+    }
+
+    #[test]
+    fn chains_of_4_gib_are_accepted() {
+        let half = Buffer {
+            len: 1 << 31,
+            ..buffer(true)
+        };
+        // Safety: as above.
+        assert!(unsafe { queue(4).add(&[half, half]) }.is_some());
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "a chain longer than 4 GiB")]
+    fn chains_longer_than_4_gib_are_refused() {
+        let half = Buffer {
+            len: 1 << 31,
+            ..buffer(true)
+        };
+        let byte = Buffer {
+            len: 1,
+            ..buffer(true)
+        };
+        // Safety: as above.
+        let _ = unsafe { queue(4).add(&[half, half, byte]) };
     }
 
     #[test]
