@@ -6,7 +6,7 @@
 //! Fixed-size values use [`Wire`]. A [`Credential`] can hold hundreds of thousands of
 //! principals, so it crosses in a shared-buffer payload through a byte codec instead. Its sets
 //! and patterns group principals by domain, and they usually repeat one another's id lists (a
-//! POSIX credential's supplementary groups are its grantable pattern, its binding and its
+//! non-root POSIX credential's supplementary groups are its grantable pattern, its binding and its
 //! identities), so the payload holds each distinct id list once, in a table that sets and
 //! patterns index:
 //!
@@ -23,7 +23,7 @@
 //! Domains and ids strictly ascend, lists strictly ascend (comparing them as id sequences), and
 //! the credential uses every list, so each credential has exactly one encoding. Decoding refuses
 //! any other encoding, bounds every count by the bytes that remain before allocating, stops
-//! before the value would hold more than [`MAX_CREDENTIAL_IDS`] ids, and refuses a credential
+//! before the value would list more than [`MAX_CREDENTIAL_IDS`] ids, and refuses a credential
 //! the model refuses.
 
 use alloc::vec::Vec;
@@ -209,7 +209,7 @@ impl<'a> CredentialParts<'a> {
 struct ListTable {
     lists: Vec<Vec<u32>>,
     used: Vec<bool>,
-    /// Ids the decoded value holds so far, counting each use of a list.
+    /// Ids the decoded value lists so far, counting each use of a list.
     ids: usize,
 }
 
@@ -338,7 +338,8 @@ impl Credential {
     /// Encodes the credential as a payload.
     ///
     /// Fails with [`SecurityCodecError::TooLarge`] if the encoding would exceed
-    /// [`MAX_CREDENTIAL_SIZE`], with [`SecurityError::SlotCount`] if the credential holds more
+    /// [`MAX_CREDENTIAL_SIZE`], with [`SecurityCodecError::Refused`] holding
+    /// [`SecurityError::SlotCount`] if the credential holds more
     /// slots than the encoding can count, and with [`SecurityCodecError::OutOfMemory`] if
     /// allocating the buffer fails. It does not otherwise check the credential, so the broker
     /// refuses an invalid one when it decodes it.

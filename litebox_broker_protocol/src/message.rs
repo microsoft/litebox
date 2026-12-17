@@ -338,8 +338,10 @@ wire_enum! {
 wire_enum! {
     /// Request about the credentials the caller's threads and pending children hold.
     ///
-    /// The broker returns `UnknownObject` if the holder is not one of the caller's, and
-    /// `ResourceExhausted` if a credential it writes does not fit the request's buffer.
+    /// The broker returns `UnknownObject` if the holder is not one of the caller's, `PeerClosed`
+    /// if the caller is not running or the pending child no longer awaits startup, and
+    /// `ResourceExhausted` if a credential it writes does not fit the request's buffer or, on a
+    /// commit, once versions run out.
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum CredentialRequest {
         /// Read a holder's credential.
@@ -359,10 +361,12 @@ wire_enum! {
         /// The broker returns `UnsupportedOperation` if the request asks for a new
         /// PID namespace while the caller's children already go to another one,
         /// `PolicyDenied` if process creation is disabled or the request asks for
-        /// a sibling of a process without a parent, `WouldBlock` if the caller
-        /// already holds as many pending children as it may, `ResourceExhausted` at a
-        /// process limit or a namespace count or nesting limit, and `PeerClosed`
-        /// if the child's namespace has ended.
+        /// a sibling of a process without a parent, `UnknownObject` if `creator` is
+        /// not one of the caller's threads or exits or is taken over before the
+        /// child is recorded, `WouldBlock` if the caller already holds as many
+        /// pending children as it may, `ResourceExhausted` at a process limit, a
+        /// namespace count or nesting limit, or once credential versions run out,
+        /// and `PeerClosed` if the child's namespace has ended.
         AllocateChild(AllocateChildRequest),
         /// Duplicate object references into the selected pending child.
         DuplicateObjectsToChild(DuplicateObjectsToChildRequest),

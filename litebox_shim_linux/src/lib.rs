@@ -31,7 +31,7 @@ use litebox::{
     user_pointers::{UserPtr, UserPtrMut},
     utils::{ReinterpretSignedExt as _, ReinterpretUnsignedExt as _},
 };
-use litebox_broker_protocol::process::ProcessExitStatus;
+use litebox_broker_protocol::process::{CloneIo, ProcessExitStatus};
 use litebox_common_linux::{
     FcntlArg, IoReadVec, IoWriteVec, IoctlArg, PAGE_SIZE, PrctlArg, SyscallRequest,
     errno::Errno,
@@ -1955,6 +1955,19 @@ struct VforkState<Platform: ShimPlatform> {
     parent_signals: syscalls::signal::VforkParentSignals<Platform>,
 }
 
+impl<Platform: ShimPlatform> Task<Platform> {
+    /// Creates a broker thread for a new thread of this process, sharing the credential object
+    /// of this task's broker thread (see [`Task::broker_thread_id`]) and the descriptor table and
+    /// working directory `io` names.
+    fn create_thread(
+        &self,
+        io: CloneIo,
+    ) -> Result<litebox::thread::Thread, litebox::thread::CreateError> {
+        self.global
+            .litebox
+            .create_thread_with_io(self.broker_thread_id(), io)
+    }
+}
 impl<Platform: ShimPlatform> Drop for Task<Platform> {
     fn drop(&mut self) {
         // Cancel the pending child and let the broker release its table.
@@ -2024,11 +2037,7 @@ mod test_utils {
     impl<Platform: ShimPlatform> Task<Platform> {
         /// Returns a clone of this task with a new TID for testing.
         pub(crate) fn clone_for_test(&self) -> Option<Self> {
-            let litebox_thread = self
-                .global
-                .litebox
-                .create_thread(self.broker_thread_id())
-                .ok()?;
+            let litebox_thread = self.create_thread(CloneIo::SHARE).ok()?;
             let tid = i32::try_from(litebox_thread.id())
                 .expect("the assigned thread ID must fit Linux pid_t");
             let signals = self.signals.clone_for_new_task();

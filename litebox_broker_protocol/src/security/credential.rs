@@ -21,7 +21,7 @@ pub(crate) struct CredentialParts<'a> {
     pub(crate) native: &'a [u8],
 }
 
-/// Ids one pattern holds, counting both listed and excluded ids.
+/// Counts the ids one pattern lists, an `AllBut` part's excluded ids included.
 fn pattern_ids(pattern: &Pattern) -> usize {
     pattern
         .domains()
@@ -43,8 +43,8 @@ impl<'a> CredentialParts<'a> {
         )
     }
 
-    /// The ids the credential holds, counting each pattern, set and slot that holds an id
-    /// separately.
+    /// The ids the credential's patterns and sets list in total (see [`MAX_CREDENTIAL_IDS`]).
+    /// Slot owners and groups are not counted.
     pub(crate) fn id_count(self) -> usize {
         [&self.term.owners, &self.term.groups, &self.term.grantable]
             .into_iter()
@@ -100,10 +100,10 @@ impl Credential {
     ///
     /// The credential holds between one and [`MAX_SLOTS`] slots and at most [`MAX_NATIVE_SIZE`]
     /// bytes of native data; its term is valid (see [`Term::validate`]), names no `UNMAPPED`
-    /// principal and admits every slot, and no slot names an `UNMAPPED` principal; it holds at
-    /// most [`MAX_CREDENTIAL_IDS`] ids and encodes in at most [`MAX_CREDENTIAL_SIZE`] bytes; and
-    /// if it has a user, every slot holds the user, which the term offers as an owner choice and
-    /// holds in `grantable`.
+    /// principal and admits every slot, and no slot names an `UNMAPPED` principal; its patterns
+    /// and sets list at most [`MAX_CREDENTIAL_IDS`] ids, and it encodes in at most
+    /// [`MAX_CREDENTIAL_SIZE`] bytes; and if it has a user, every slot holds the user, which the
+    /// term offers as an owner choice and holds in `grantable`.
     pub fn validate(&self) -> Result<(), SecurityError> {
         self.parts().validate()
     }

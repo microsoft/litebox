@@ -47,7 +47,8 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
     ///
     /// # Panics
     ///
-    /// Panics if the broker returns a response for a different operation.
+    /// Panics if the broker reports an unrecoverable error or returns a
+    /// response for a different operation.
     pub fn take_over_initial_thread(&self, thread_id: ThreadId) -> Result<(), Channel::Error> {
         match self.request_thread(ThreadRequest::TakeOverInitial(thread_id))? {
             ThreadResponse::TakeOverInitial => Ok(()),

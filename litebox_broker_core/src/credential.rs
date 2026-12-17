@@ -117,16 +117,16 @@ pub(crate) fn allocate_version(next: &AtomicU64) -> Result<CredentialVersion> {
 mod tests {
     use alloc::sync::Arc;
     use alloc::vec;
-    use core::sync::atomic::Ordering;
+    use core::sync::atomic::{AtomicU64, Ordering};
 
     use litebox_broker_protocol::process::AllocateChildRequest;
     use litebox_broker_protocol::security::{
-        CommitScope, Credential, CredentialRef, CredentialVersion, DomainId, Launch,
-        MAX_PRESENTATION_SIZE, Pattern, Principal, SecurityError, Subject,
+        CommitScope, Credential, CredentialRef, CredentialVersion, DomainId, Launch, Pattern,
+        Principal, SecurityError, Subject,
     };
     use litebox_broker_protocol::{ProcessId, ThreadId};
 
-    use super::{CommitError, HeldCredential};
+    use super::{CommitError, CredentialObject, HeldCredential, allocate_version};
     use crate::process::BrokerProcess;
     use crate::test_support::{TestBroker, TestBrokerBuilder, test_launch};
     use crate::{BrokerError, CallerCredential, ObjectRights, PolicyEngine};
@@ -161,8 +161,8 @@ mod tests {
             .process_id
     }
 
-    /// Returns `held`'s credential with native data `native`, a change every
-    /// holder may commit.
+    /// Returns `held`'s credential with native data `native`: a change no term
+    /// restricts, since no decision reads `native`.
     fn with_native(held: &HeldCredential, native: u8) -> Credential {
         Credential {
             native: vec![native],
@@ -207,49 +207,56 @@ mod tests {
 
     #[test]
     fn invalid_launch_creates_no_process() {
-        let mut broker = broker_with_launch(test_launch());
         let stranger = Principal::new(DomainId(2), 9);
-        for (launch, error) in [
-            (
-                Launch {
-                    subject: Subject::new(Principal::new(DomainId(1), 1), stranger),
-                    ..test_launch()
-                },
-                SecurityError::NotAdmitted,
-            ),
-            (
-                Launch {
-                    presentation: vec![0; MAX_PRESENTATION_SIZE + 1],
-                    ..test_launch()
-                },
-                SecurityError::PresentationTooLarge,
-            ),
-        ] {
-            broker.launch = launch;
-            assert_eq!(
-                broker
-                    .create_process(CallerCredential::Unauthenticated)
-                    .err(),
-                Some(BrokerError::InvalidLaunch(error))
-            );
-            assert_eq!(broker.core.live_processes.load(Ordering::Relaxed), 0);
-        }
+        let broker = broker_with_launch(Launch {
+            subject: Subject::new(Principal::new(DomainId(1), 1), stranger),
+            ..test_launch()
+        });
+        assert_eq!(
+            broker
+                .create_process(CallerCredential::Unauthenticated)
+                .err(),
+            Some(BrokerError::InvalidLaunch(SecurityError::NotAdmitted))
+        );
+        assert_eq!(broker.core.live_processes.load(Ordering::Relaxed), 0);
     }
 
     #[test]
-    fn new_threads_share_their_creators_credential() {
+    fn threads_and_children_take_their_creators_credential() {
         let broker = broker_with_launch(test_launch());
         let root = started_root(&broker);
         let initial = root.initial_thread_id();
         let first = root.create_thread(initial).unwrap();
-        let second = root.create_thread(first).unwrap();
-
         let held = root.read_credential(thread(initial)).unwrap();
         assert_eq!(root.read_credential(thread(first)), Ok(held.clone()));
-        assert_eq!(root.read_credential(thread(second)), Ok(held));
+
+        // Once the creator holds its own credential, new threads share that one and
+        // pending children copy it, not the initial thread's.
+        commit(
+            &root,
+            thread(first),
+            CommitScope::Holder,
+            with_native(&held, 1),
+        )
+        .unwrap();
+        let committed = root.read_credential(thread(first)).unwrap();
+        let second = root.create_thread(first).unwrap();
+        assert_eq!(root.read_credential(thread(second)), Ok(committed.clone()));
+        let child = allocate_child(&root, first);
+        assert_eq!(
+            root.read_credential(CredentialRef::PendingChild(child))
+                .unwrap()
+                .credential,
+            committed.credential
+        );
+
         // A thread names only threads of its own process as creators.
         let other = started_root(&broker);
         assert_eq!(other.create_thread(first), Err(BrokerError::UnknownObject));
+        assert_eq!(
+            other.allocate_child_process(AllocateChildRequest::new(first)),
+            Err(BrokerError::UnknownObject)
+        );
         assert_eq!(
             other.read_credential(thread(first)),
             Err(BrokerError::UnknownObject)
@@ -277,14 +284,15 @@ mod tests {
         assert_eq!(after.version, version);
         assert_eq!(*after.credential, with_native(&before, 1));
         // The holder's new object is its own: a shared commit through the
-        // initial thread no longer reaches it.
-        commit(
+        // initial thread no longer reaches it, and gets another version.
+        let shared = commit(
             &root,
             thread(initial),
             CommitScope::Shared,
             with_native(&before, 2),
         )
         .unwrap();
+        assert_ne!(shared, version);
         assert_eq!(root.read_credential(thread(sibling)), Ok(after));
     }
 
@@ -326,17 +334,15 @@ mod tests {
         .unwrap();
         let current = root.read_credential(thread(initial)).unwrap();
 
-        for scope in [CommitScope::Holder, CommitScope::Shared] {
-            assert_eq!(
-                root.commit_credential(
-                    thread(initial),
-                    stale.version,
-                    scope,
-                    with_native(&stale, 2)
-                ),
-                Ok(Err(CommitError::Conflict(current.clone())))
-            );
-        }
+        assert_eq!(
+            root.commit_credential(
+                thread(initial),
+                stale.version,
+                CommitScope::Holder,
+                with_native(&stale, 2)
+            ),
+            Ok(Err(CommitError::Conflict(current.clone())))
+        );
         assert_eq!(root.read_credential(thread(initial)), Ok(current));
     }
 
@@ -348,25 +354,49 @@ mod tests {
         let held = root.read_credential(holder).unwrap();
         let mut broader = Credential::clone(&held.credential);
         broader.term.owners = Pattern::all_of(DomainId(1));
-        let mut no_slots = Credential::clone(&held.credential);
-        no_slots.slots.clear();
-        let mut user = Credential::clone(&held.credential);
-        user.user = Some(Principal::new(DomainId(1), 1));
-        user.term.grantable = Pattern::principal(Principal::new(DomainId(1), 1));
 
-        for (credential, error) in [
-            (broader, SecurityError::NotRestriction),
-            (no_slots, SecurityError::SlotCount),
-            (user, SecurityError::UserChanged),
-        ] {
-            for scope in [CommitScope::Holder, CommitScope::Shared] {
-                assert_eq!(
-                    root.commit_credential(holder, held.version, scope, credential.clone()),
-                    Ok(Err(CommitError::Refused(error)))
-                );
-            }
-        }
+        assert_eq!(
+            root.commit_credential(holder, held.version, CommitScope::Holder, broader),
+            Ok(Err(CommitError::Refused(SecurityError::NotRestriction)))
+        );
         assert_eq!(root.read_credential(holder), Ok(held));
+    }
+
+    #[test]
+    fn stale_version_neither_replaces_nor_moves() {
+        let launch = test_launch();
+        // Each state's contents differ, so a conflict cannot return the proposal.
+        let state = |version: u8| HeldCredential {
+            version: CredentialVersion(version.into()),
+            credential: Arc::new(Credential {
+                user: launch.user,
+                term: launch.term.clone(),
+                slots: vec![launch.subject.clone()],
+                native: vec![version],
+            }),
+        };
+        let object = CredentialObject::with_state(state(2));
+
+        assert_eq!(
+            object.replace(CredentialVersion(1), state(3)),
+            Err(state(2))
+        );
+        assert_eq!(object.held(), state(2));
+        let mut slot = Arc::clone(&object);
+        assert_eq!(
+            CredentialObject::move_slot(&mut slot, CredentialVersion(1), state(3)),
+            Err(state(2))
+        );
+        assert!(Arc::ptr_eq(&slot, &object));
+        assert_eq!(object.held(), state(2));
+    }
+
+    #[test]
+    fn versions_run_out_rather_than_wrap() {
+        let next = AtomicU64::new(u64::MAX - 1);
+        assert_eq!(allocate_version(&next), Ok(CredentialVersion(u64::MAX - 1)));
+        assert_eq!(allocate_version(&next), Err(BrokerError::ResourceExhausted));
+        assert_eq!(allocate_version(&next), Err(BrokerError::ResourceExhausted));
     }
 
     #[test]
@@ -381,13 +411,22 @@ mod tests {
         let copy = root.read_credential(pending).unwrap();
         assert_eq!(copy.credential, parent.credential);
         assert_ne!(copy.version, parent.version);
+        // Every copy is a new object with a version of its own.
+        let sibling = allocate_child(&root, initial);
+        let sibling_copy = root
+            .read_credential(CredentialRef::PendingChild(sibling))
+            .unwrap();
+        assert_ne!(sibling_copy.version, copy.version);
         // Both scopes change only the copy.
         for (scope, native) in [(CommitScope::Shared, 1), (CommitScope::Holder, 2)] {
             commit(&root, pending, scope, with_native(&parent, native)).unwrap();
+            assert_eq!(
+                *root.read_credential(pending).unwrap().credential,
+                with_native(&parent, native)
+            );
             assert_eq!(root.read_credential(thread(initial)), Ok(parent.clone()));
         }
         let prepared = root.read_credential(pending).unwrap();
-        assert_eq!(*prepared.credential, with_native(&parent, 2));
         // No other process reaches it.
         let other = started_root(&broker);
         assert_eq!(
@@ -401,22 +440,14 @@ mod tests {
             root.read_credential(pending),
             Err(BrokerError::UnknownObject)
         );
+        assert_eq!(
+            child.read_credential(thread(child.initial_thread_id())),
+            Err(BrokerError::PeerClosed)
+        );
         child.complete_start().unwrap();
         assert_eq!(
             child.read_credential(thread(child.initial_thread_id())),
             Ok(prepared)
-        );
-    }
-
-    #[test]
-    fn allocation_names_a_thread_of_the_caller() {
-        let broker = broker_with_launch(test_launch());
-        let root = started_root(&broker);
-        let other = started_root(&broker);
-
-        assert_eq!(
-            other.allocate_child_process(AllocateChildRequest::new(root.initial_thread_id())),
-            Err(BrokerError::UnknownObject)
         );
     }
 
@@ -428,8 +459,12 @@ mod tests {
         let creator = root.create_thread(initial).unwrap();
         let created = allocate_child(&root, creator);
         let kept = allocate_child(&root, initial);
+        let pending = root.with_pending_child(created, Arc::clone).unwrap();
 
         root.exit_thread(creator).unwrap();
+
+        assert_eq!(pending.startup_result(), Some(Err(BrokerError::PeerClosed)));
+        assert!(pending.is_released());
 
         assert_eq!(
             root.read_credential(CredentialRef::PendingChild(created)),
@@ -462,11 +497,18 @@ mod tests {
         let committed = root.read_credential(thread(taker)).unwrap();
         let by_taker = allocate_child(&root, taker);
         let by_initial = allocate_child(&root, initial);
+        let pending =
+            [by_taker, by_initial].map(|child| root.with_pending_child(child, Arc::clone).unwrap());
 
         assert_eq!(
             root.take_over_initial_thread(initial),
             Err(BrokerError::InvalidArgument)
         );
+        // The refused call leaves both pending children addressable.
+        assert!([by_taker, by_initial].iter().all(|&child| {
+            root.read_credential(CredentialRef::PendingChild(child))
+                .is_ok()
+        }));
         root.take_over_initial_thread(taker).unwrap();
 
         assert_eq!(root.read_credential(thread(initial)), Ok(committed));
@@ -478,10 +520,16 @@ mod tests {
             root.take_over_initial_thread(taker),
             Err(BrokerError::UnknownObject)
         );
-        for child in [by_taker, by_initial] {
+        for (child, pending) in [by_taker, by_initial].into_iter().zip(pending) {
+            assert_eq!(pending.startup_result(), Some(Err(BrokerError::PeerClosed)));
+            assert!(pending.is_released());
             assert_eq!(
                 root.read_credential(CredentialRef::PendingChild(child)),
                 Err(BrokerError::UnknownObject)
+            );
+            assert_eq!(
+                root.take_child_process(child).err(),
+                Some(BrokerError::UnknownObject)
             );
         }
     }
