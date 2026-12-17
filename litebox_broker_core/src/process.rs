@@ -1694,11 +1694,9 @@ impl BrokerProcess {
     }
 
     /// Returns this process's soft limit on file size, or `None` if it is unlimited.
-    pub(crate) fn file_size_limit(&self) -> Result<Option<u64>> {
-        let limit = self
-            .get_resource_limit(self.id(), ResourceKind::FileSize)?
-            .soft();
-        Ok((limit != ResourceLimit::INFINITY).then_some(limit))
+    pub(crate) fn file_size_limit(&self) -> Option<u64> {
+        let limit = self.resource_limits.lock().limits.file_size.soft();
+        (limit != ResourceLimit::INFINITY).then_some(limit)
     }
 
     /// Replaces the limit on `resource` of this process or of its pending
@@ -5324,7 +5322,9 @@ mod tests {
                 ),
                 (ResourceKind::FileSize, ResourceLimit::UNLIMITED),
             ];
-            assert_eq!(initial.len(), expected.len());
+            for pair in initial.iter() {
+                assert!(expected.contains(pair), "unexpected initial limit {pair:?}");
+            }
             for pair in expected {
                 assert!(initial.contains(&pair), "missing initial limit {pair:?}");
             }

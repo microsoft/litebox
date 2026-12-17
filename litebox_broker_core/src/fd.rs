@@ -670,7 +670,7 @@ impl BrokerProcess {
                 return Ok(FdResponse::Fault);
             }
             match if write {
-                fs_file.write(&&*buffer, file.offset, self.file_size_limit()?)
+                fs_file.write(&&*buffer, file.offset, self.file_size_limit())
             } else {
                 fs_file.read(&mut buffer, file.offset)
             } {

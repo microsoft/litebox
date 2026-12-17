@@ -2,7 +2,7 @@
 // Licensed under the MIT license.
 
 // Checks RLIMIT_FSIZE: writes stop at the limit, then fail with EFBIG and SIGXFSZ, as do extending
-// truncations, while overwrites, shrinking, and non-regular files are unaffected.
+// truncations, while shrinking and non-regular files are unaffected.
 
 #include "helpers.h"
 #include <sys/resource.h>

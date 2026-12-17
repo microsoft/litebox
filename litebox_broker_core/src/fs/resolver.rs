@@ -1284,8 +1284,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         Ok(read)
     }
 
-    /// Writes without moving the position.
-    pub(crate) fn write_without_position_update(
+    pub(super) fn write_without_position_update(
         &self,
         entry: &ResolverEntry<Backend>,
         buf: &dyn WriteBuffer,
@@ -1488,8 +1487,8 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         Ok(())
     }
 
-    /// Truncates without resetting the position. Growing the file beyond `size_limit` fails.
-    pub(crate) fn truncate_without_position_update(
+    /// Growing the file beyond `size_limit` fails.
+    pub(super) fn truncate_without_position_update(
         &self,
         entry: &ResolverEntry<Backend>,
         length: usize,

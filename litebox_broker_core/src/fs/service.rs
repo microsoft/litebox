@@ -1427,7 +1427,7 @@ pub fn write(
         return Err(BrokerError::ResourceExhausted);
     }
     let file = file(process, handle, ObjectRights::WRITE)?;
-    file.write(input, offset, process.file_size_limit()?)
+    file.write(input, offset, process.file_size_limit())
 }
 
 /// Repositions the shared offset of a broker-owned open file.
@@ -1479,7 +1479,7 @@ pub fn fd_operation(
                 ));
             }
             file.state
-                .truncate(length, process.file_size_limit()?)?
+                .truncate(length, process.file_size_limit())?
                 .map(|()| FdResponse::Done)
         }
         FdFileOperation::Sync { data_only } => {

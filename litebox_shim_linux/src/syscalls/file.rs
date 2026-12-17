@@ -948,6 +948,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         offset: Option<usize>,
         event_words: Option<&dyn Fn() -> Result<alloc::vec::Vec<u8>, FdIoError>>,
     ) -> Result<usize, Errno> {
+        // TODO: Apply RLIMIT_FSIZE before reporting EFAULT for bytes beyond the permitted write.
         let result = self.global.litebox.fd_write(
             self.pending_fd_child(),
             fd,
