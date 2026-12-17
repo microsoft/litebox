@@ -5,16 +5,15 @@
 
 use std::ffi::{OsStr, OsString, c_void};
 use std::io::{self, Read};
-use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
 use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::SyncSender;
 
 use windows_sys::Win32::Foundation::{
     E_OUTOFMEMORY, E_UNEXPECTED, ERROR_BROKEN_PIPE, GENERIC_ALL, HANDLE,
-    HCS_E_SYSTEM_ALREADY_STOPPED, HCS_E_SYSTEM_NOT_FOUND, LocalFree,
+    HCS_E_SYSTEM_ALREADY_STOPPED, HCS_E_SYSTEM_NOT_FOUND,
 };
-use windows_sys::Win32::Storage::FileSystem::ReadFile;
 use windows_sys::Win32::System::HostComputeSystem::{
     HCS_EVENT, HCS_OPERATION, HCS_PROCESS, HCS_PROCESS_INFORMATION, HCS_SYSTEM,
     HcsCloseComputeSystem, HcsCloseOperation, HcsCloseProcess, HcsCreateComputeSystem,
@@ -25,10 +24,10 @@ use windows_sys::Win32::System::HostComputeSystem::{
 };
 use windows_sys::core::{HRESULT, PWSTR};
 
-use super::super::bridge::{event, overlapped};
 use super::super::is;
-use super::super::security::{from_wide, wide};
+use super::super::strings::{WideOutput, wide};
 use super::Error;
+use crate::overlapped::Event;
 
 /// How long an operation may take: hcsshim's default for starting a container.
 const OPERATION_TIMEOUT_MS: u32 = 240_000;
@@ -63,18 +62,9 @@ impl Operation {
         if started < 0 {
             return Err(Error::new(started));
         }
-        let mut document = null_mut();
-        let code = wait(self.0, &raw mut document);
-        let document = if document.is_null() {
-            String::new()
-        } else {
-            // SAFETY: the HCS returned a NUL-terminated string for the caller to free.
-            unsafe {
-                let text = from_wide(document);
-                LocalFree(document.cast());
-                text
-            }
-        };
+        let mut document = WideOutput::local();
+        let code = wait(self.0, document.as_mut_ptr());
+        let document = document.into_string();
         if code < 0 {
             return Err(Error { code, document });
         }
@@ -107,15 +97,15 @@ impl System {
         // gives the default.
         let started = unsafe {
             HcsCreateComputeSystem(
-                wide(OsStr::new(id)).as_ptr(),
-                wide(OsStr::new(document)).as_ptr(),
+                wide(id).as_ptr(),
+                wide(document).as_ptr(),
                 operation.0,
                 null(),
                 &raw mut system,
             )
         };
         // Owned before the wait, so that its failure closes it.
-        let system = (!system.is_null()).then_some(Self(system));
+        let system = (!system.is_null()).then(|| Self(system));
         operation.wait(started)?;
         system.ok_or_else(|| Error::new(E_UNEXPECTED))
     }
@@ -123,12 +113,11 @@ impl System {
     pub fn open(id: &str) -> Result<Option<Self>, Error> {
         let mut system = null_mut();
         // SAFETY: the NUL-terminated `id` and `system` outlive the call, which is synchronous.
-        let code = unsafe {
-            HcsOpenComputeSystem(wide(OsStr::new(id)).as_ptr(), GENERIC_ALL, &raw mut system)
-        };
+        let code = unsafe { HcsOpenComputeSystem(wide(id).as_ptr(), GENERIC_ALL, &raw mut system) };
         match code {
             HCS_E_SYSTEM_NOT_FOUND => Ok(None),
             code if code < 0 => Err(Error::new(code)),
+            _ if system.is_null() => Err(Error::new(E_UNEXPECTED)),
             _ => Ok(Some(Self(system))),
         }
     }
@@ -176,13 +165,13 @@ impl System {
         let started = unsafe {
             HcsCreateProcess(
                 self.0,
-                wide(OsStr::new(parameters)).as_ptr(),
+                wide(parameters).as_ptr(),
                 operation.0,
                 null(),
                 &raw mut process,
             )
         };
-        let process = (!process.is_null()).then_some(Process(process));
+        let process = (!process.is_null()).then(|| Process(process));
         let mut information = HCS_PROCESS_INFORMATION::default();
         operation.wait_with(started, |operation, document| {
             // SAFETY: the operation is open, and `information` and `document` outlive the call.
@@ -331,14 +320,14 @@ unsafe fn owned(handle: HANDLE) -> Option<OwnedHandle> {
 /// A process's output pipe, which ends at the process's exit.
 pub struct Pipe {
     handle: OwnedHandle,
-    event: OwnedHandle,
+    event: Event,
 }
 
 impl Pipe {
     fn new(handle: OwnedHandle) -> io::Result<Self> {
         Ok(Self {
             handle,
-            event: event()?,
+            event: Event::new()?,
         })
     }
 }
@@ -346,14 +335,7 @@ impl Pipe {
 impl Read for Pipe {
     /// Whether the HCS made the pipe overlapped or not.
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let length = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
-        let handle = self.handle.as_raw_handle();
-        let read = overlapped(&self.handle, &self.event, |overlapped| {
-            // SAFETY: `buffer` holds `length` bytes, and it and `overlapped` outlive the operation,
-            // which `overlapped` waits for.
-            unsafe { ReadFile(handle, buffer.as_mut_ptr(), length, null_mut(), overlapped) }
-        });
-        match read {
+        match self.event.read(&self.handle, buffer) {
             Err(error) if is(&error, ERROR_BROKEN_PIPE) => Ok(0),
             read => read,
         }

@@ -35,10 +35,11 @@ url = "2.5.8"
 
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2.177", default-features = false }
-rustix = { version = "1.1.2", default-features = false, features = ["std", "event", "fs", "mount", "process"] }
+rustix = { version = "1.1.2", default-features = false, features = ["std", "event", "fs", "mount", "net", "process", "stdio", "thread"] }
 
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
 socket2 = { version = "0.6.3", default-features = false }
+time = { version = "0.3.55", default-features = false, features = ["std"] }
 windows-sys = { version = "0.60.2", features = [
   "Win32_Foundation",
   "Win32_Networking_WinSock",
@@ -50,15 +51,11 @@ windows-sys = { version = "0.60.2", features = [
   "Win32_System_HostComputeSystem",
   "Win32_System_IO",
   "Win32_System_Pipes",
-  "Win32_System_SystemInformation",
   "Win32_System_Threading",
 ] }
 
 [target.'cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))'.dev-dependencies]
 tempfile = "3"
-
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-rustix = { version = "1.1.2", default-features = false, features = ["net"] }
 
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dev-dependencies]
 windows-sys = { version = "0.60.2", features = ["Win32_System_Diagnostics_ToolHelp"] }

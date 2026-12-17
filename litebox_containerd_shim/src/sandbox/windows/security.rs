@@ -1,10 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use std::path::Path;
@@ -33,6 +31,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
+use super::strings::{WideOutput, wide};
 use super::{is, size_u32, win32_result};
 
 /// Rights that let their holder change a directory's contents, or who may.
@@ -205,11 +204,10 @@ fn is_private(file: &File, user: &User) -> io::Result<bool> {
             &raw mut descriptor,
         )
     })?;
-    // SAFETY: `owner` and `dacl` point into `descriptor`, which is freed only after.
-    let is_private = unsafe { EqualSid(owner, user.sid()) != 0 && writable_only_by(dacl, user) };
-    // SAFETY: `GetSecurityInfo` allocated `descriptor` for the caller to free.
-    unsafe { LocalFree(descriptor) };
-    Ok(is_private)
+    let _descriptor = SecurityDescriptor(descriptor);
+    // SAFETY: the non-null owner and any DACL point into the descriptor, kept alive here.
+    Ok(!owner.is_null()
+        && unsafe { EqualSid(owner, user.sid()) != 0 && writable_only_by(dacl, user) })
 }
 
 /// Inherit-only ACEs count: they grant on what the directory will hold. An ACE type this cannot
@@ -236,19 +234,18 @@ unsafe fn writable_only_by(dacl: *const ACL, user: &User) -> bool {
         }
         // SAFETY: an ACE of these types is an `ACCESS_ALLOWED_ACE`, whose SID starts at
         // `SidStart` and is valid in a valid ACL.
-        let (mask, sid) = unsafe {
+        unsafe {
             let mask = ace.cast::<ACCESS_ALLOWED_ACE>().read_unaligned().Mask;
-            (
-                mask,
-                ace.byte_add(std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart)),
-            )
-        };
-        mask & WRITE_RIGHTS == 0 || is_trusted(sid, user)
+            let sid = ace.byte_add(std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart));
+            mask & WRITE_RIGHTS == 0 || is_trusted(sid, user)
+        }
     })
 }
 
-/// `sid` must be valid.
-fn is_trusted(sid: PSID, user: &User) -> bool {
+/// # Safety
+///
+/// `sid` must point to a valid SID for the duration of this call.
+unsafe fn is_trusted(sid: PSID, user: &User) -> bool {
     let trusted = [
         WinLocalSystemSid,
         WinBuiltinAdministratorsSid,
@@ -278,24 +275,18 @@ impl User {
     }
 
     /// Borrowed from `self`.
-    pub(super) fn sid(&self) -> PSID {
+    fn sid(&self) -> PSID {
         // SAFETY: `token_user` holds a `TOKEN_USER` (see `current`), whose SID points into it.
         unsafe { (*self.token_user.as_ptr().cast::<TOKEN_USER>()).User.Sid }
     }
 
     pub(super) fn sid_string(&self) -> io::Result<String> {
-        let mut string = null_mut();
-        // SAFETY: the SID is valid, and `string` outlives the call.
-        if unsafe { ConvertSidToStringSidW(self.sid(), &raw mut string) } == 0 {
+        let mut string = WideOutput::local();
+        // SAFETY: the SID is valid and the call returns a LocalFree-owned string.
+        if unsafe { ConvertSidToStringSidW(self.sid(), string.as_mut_ptr()) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: the call returned a NUL-terminated string for the caller to free.
-        let sid = unsafe {
-            let sid = from_wide(string);
-            LocalFree(string.cast());
-            sid
-        };
-        Ok(sid)
+        Ok(string.into_string())
     }
 }
 
@@ -307,7 +298,7 @@ impl SecurityDescriptor {
         // SAFETY: the SDDL is NUL-terminated, and `descriptor` outlives the call.
         if unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                wide(OsStr::new(sddl)).as_ptr(),
+                wide(sddl).as_ptr(),
                 SDDL_REVISION_1,
                 &raw mut descriptor,
                 null_mut(),
@@ -347,26 +338,8 @@ impl SecurityDescriptor {
 
 impl Drop for SecurityDescriptor {
     fn drop(&mut self) {
-        // SAFETY: the conversion allocated the descriptor for the caller to free.
+        // SAFETY: both GetSecurityInfo and the SDDL conversion transfer a local allocation.
         unsafe { LocalFree(self.0) };
-    }
-}
-
-pub(super) fn wide(text: &OsStr) -> Vec<u16> {
-    text.encode_wide().chain([0]).collect()
-}
-
-/// # Safety
-///
-/// `text` is a NUL-terminated string.
-pub(super) unsafe fn from_wide(text: *const u16) -> String {
-    let mut length = 0;
-    // SAFETY: the caller's: every unit up to the NUL is readable.
-    unsafe {
-        while *text.add(length) != 0 {
-            length += 1;
-        }
-        String::from_utf16_lossy(std::slice::from_raw_parts(text, length))
     }
 }
 

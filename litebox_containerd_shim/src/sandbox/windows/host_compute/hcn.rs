@@ -4,21 +4,20 @@
 //! Network namespaces and their endpoints, through the Host Compute Network service
 //! (`computenetwork.dll`).
 
-use std::ffi::{OsStr, c_void};
+use std::ffi::c_void;
 use std::io;
 use std::mem::DropGuard;
 use std::net::IpAddr;
 use std::ptr::null_mut;
 
 use serde_json::Value;
-use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::HostComputeNetwork::{
     HcnCloseEndpoint, HcnCloseNamespace, HcnOpenEndpoint, HcnOpenNamespace,
     HcnQueryEndpointProperties, HcnQueryNamespaceProperties,
 };
 use windows_sys::core::{GUID, HRESULT, PCWSTR, PWSTR};
 
-use super::super::security::{from_wide, wide};
+use super::super::strings::{WideOutput, wide};
 use super::Error;
 use crate::rootfs::Dns;
 use crate::spec::Guid;
@@ -151,24 +150,30 @@ fn query(object: Object) -> io::Result<Value> {
         ),
     };
     let guid = GUID::from_u128(id.0);
-    let (mut handle, mut record) = (null_mut(), null_mut());
-    // SAFETY: `guid`, `handle` and `record` outlive the call.
-    let code = unsafe { open(&raw const guid, &raw mut handle, &raw mut record) };
-    // SAFETY: HCN gives the caller its error record, if any.
-    unsafe { check(code, record) }?;
+    let mut handle = null_mut();
+    let mut record = WideOutput::com();
+    // SAFETY: the arguments outlive the call. HCN returns a COM-allocated record or null.
+    let code = unsafe { open(&raw const guid, &raw mut handle, record.as_mut_ptr()) };
+    check(code, record)?;
     let handle = DropGuard::new(handle, |handle| {
         // SAFETY: the object is open, and `close` is its kind's.
         unsafe { close(handle) };
     });
-    let text = wide(OsStr::new(QUERY));
-    let (mut properties, mut record) = (null_mut(), null_mut());
-    // SAFETY: the object is open, and the NUL-terminated query, `properties` and `record` outlive
-    // the call.
-    let code = unsafe { read(*handle, text.as_ptr(), &raw mut properties, &raw mut record) };
-    // SAFETY: HCN gives the caller its error record, if any.
-    unsafe { check(code, record) }?;
-    // SAFETY: HCN gives the caller its document on success.
-    let properties = unsafe { take(properties) };
+    let text = wide(QUERY);
+    let mut properties = WideOutput::com();
+    let mut record = WideOutput::com();
+    // SAFETY: the object is open, the query is NUL-terminated, and HCN fills the two slots
+    // with COM-allocated strings or null before returning.
+    let code = unsafe {
+        read(
+            *handle,
+            text.as_ptr(),
+            properties.as_mut_ptr(),
+            record.as_mut_ptr(),
+        )
+    };
+    check(code, record)?;
+    let properties = properties.into_string();
     serde_json::from_str(&properties).map_err(|error| {
         io::Error::other(format!(
             "HCN's document {properties:?} is not JSON: {error}"
@@ -176,12 +181,8 @@ fn query(object: Object) -> io::Result<Value> {
     })
 }
 
-/// # Safety
-///
-/// `record` is null, or a NUL-terminated string that HCN allocated for the caller.
-unsafe fn check(code: HRESULT, record: PWSTR) -> Result<(), Error> {
-    // SAFETY: the caller's.
-    let document = unsafe { take(record) };
+fn check(code: HRESULT, record: WideOutput) -> Result<(), Error> {
+    let document = record.into_string();
     // As hcsshim's `checkForErrors`: HCN may report a failure in the record alone.
     if code < 0 || !document.is_empty() {
         return Err(Error { code, document });
@@ -189,26 +190,25 @@ unsafe fn check(code: HRESULT, record: PWSTR) -> Result<(), Error> {
     Ok(())
 }
 
-/// # Safety
-///
-/// As [`check`]'s `record`.
-unsafe fn take(text: PWSTR) -> String {
-    if text.is_null() {
-        return String::new();
-    }
-    // SAFETY: the caller's.
-    unsafe {
-        let string = from_wide(text);
-        CoTaskMemFree(text.cast());
-        string
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_record_alone_reports_an_error() {
+        use windows_sys::Win32::System::Com::StringFromCLSID;
+
+        check(0, WideOutput::com()).unwrap();
+        // Get a real COM-allocated string without requiring a running HCN service.
+        let mut record = WideOutput::com();
+        // SAFETY: the GUID and output slot outlive the call, which uses the COM allocator.
+        let code = unsafe { StringFromCLSID(&GUID::from_u128(0), record.as_mut_ptr()) };
+        assert_eq!(code, 0);
+        let error = check(code, record).unwrap_err();
+        assert_eq!(error.document, "{00000000-0000-0000-0000-000000000000}");
+    }
 
     #[test]
     fn the_endpoints_dns_settings_are_merged() {

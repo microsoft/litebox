@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
-use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::Path;
@@ -101,6 +101,40 @@ pub fn wait_readable(fifo: &File) -> bool {
     true
 }
 
+/// Spawns `command` with `sources` at consecutive descriptors starting at `first`. Consume
+/// the command so the mapping runs only in a child, never in this process via `exec`.
+pub(crate) fn spawn_with_fds(
+    mut command: Command,
+    first: RawFd,
+    sources: &[BorrowedFd<'_>],
+) -> io::Result<Child> {
+    use rustix::io::Errno;
+
+    if first < 3 {
+        return Err(Errno::INVAL.into());
+    }
+    let count = RawFd::try_from(sources.len()).map_err(|_| Errno::INVAL)?;
+    let end = first.checked_add(count).ok_or(Errno::INVAL)?;
+    // Copy every source above the whole target range. Otherwise dup2 can overwrite a later
+    // source, or leave CLOEXEC set when a source already has its target number.
+    let inherited = sources
+        .iter()
+        .map(|fd| rustix::io::fcntl_dupfd_cloexec(fd, end))
+        .collect::<rustix::io::Result<Vec<_>>>()?;
+    // SAFETY: the hook owns the copies and only calls async-signal-safe dup2 after fork.
+    unsafe {
+        command.pre_exec(move || {
+            for (fd, target) in inherited.iter().zip(first..end) {
+                if libc::dup2(fd.as_raw_fd(), target) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    command.spawn()
+}
+
 /// A logging program, run as containerd's runc shim runs it: descriptors 3 and 4 read the
 /// process's stdout and stderr, and it closes or writes to 5 once ready. Dropping it reaps it,
 /// as containerd's runc shim ends it: `SIGTERM`, then `SIGKILL`.
@@ -122,12 +156,6 @@ impl Logger {
         let (stdout, stdout_end) = io::pipe().map_err(|error| failed(&error))?;
         let (stderr, stderr_end) = io::pipe().map_err(|error| failed(&error))?;
         let (ready, ready_end) = io::pipe().map_err(|error| failed(&error))?;
-        // Above 5, so that `dup2` onto 3 to 5 neither clobbers them nor keeps them close-on-exec.
-        let mut inherited = Vec::new();
-        for fd in [stdout.as_fd(), stderr.as_fd(), ready_end.as_fd()] {
-            let fd = rustix::io::fcntl_dupfd_cloexec(fd, 6).map_err(|error| failed(&error))?;
-            inherited.push(fd);
-        }
         let mut command = Command::new(&program);
         command
             .args(args.map(Cow::into_owned))
@@ -137,19 +165,10 @@ impl Logger {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        // SAFETY: the hook makes async-signal-safe calls only, on descriptors it owns.
-        unsafe {
-            command.pre_exec(move || {
-                for (fd, target) in inherited.iter().zip(3..) {
-                    if libc::dup2(fd.as_raw_fd(), target) < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                }
-                Ok(())
-            });
-        }
-        let mut logger = Self(command.spawn().map_err(|error| failed(&error))?);
-        drop((command, stdout, stderr, ready_end));
+        let sources = [stdout.as_fd(), stderr.as_fd(), ready_end.as_fd()];
+        let mut logger =
+            Self(spawn_with_fds(command, 3, &sources).map_err(|error| failed(&error))?);
+        drop((stdout, stderr, ready_end));
         // Ready at EOF or a byte, without a time limit, as containerd does.
         let ready = loop {
             match (&ready).read(&mut [0]) {
@@ -195,6 +214,26 @@ mod tests {
     use std::time::Duration;
 
     use super::Logger;
+
+    #[test]
+    fn inherited_descriptors_can_overlap_their_targets() {
+        use std::fs::File;
+        use std::os::fd::{AsFd as _, AsRawFd as _};
+        use std::process::Command;
+
+        let zero = File::open("/dev/zero").unwrap();
+        let null = File::open("/dev/null").unwrap();
+        // The first mapping would overwrite the source of the second one.
+        let first = zero.as_raw_fd();
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(format!(
+            "test /proc/self/fd/{first} -ef /dev/null && test /proc/self/fd/{} -ef /dev/zero",
+            first + 1
+        ));
+        let mut child =
+            super::spawn_with_fds(command, first, &[null.as_fd(), zero.as_fd()]).unwrap();
+        assert!(child.wait().unwrap().success());
+    }
 
     #[test]
     fn a_child_that_cannot_be_waited_for_is_killed_and_reaped() {

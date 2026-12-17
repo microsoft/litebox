@@ -12,7 +12,7 @@
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{Read as _, Write as _};
-use std::os::fd::AsRawFd as _;
+use std::os::fd::AsFd as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::os::unix::process::CommandExt as _;
@@ -39,6 +39,7 @@ use containerd_shim::protos::ttrpc::{self, Code, Server, context};
 use containerd_shim::protos::types::empty::Empty;
 use containerd_shim::protos::types::introspection::RuntimeInfo;
 use containerd_shim::protos::types::mount::Mount;
+use rustix::thread::{LinkNameSpaceType, move_into_link_name_space};
 
 const NAMESPACE: &str = "litebox-test";
 
@@ -252,6 +253,51 @@ fn each_backends_shim_reports_its_runtime() {
     }
 }
 
+#[test]
+fn the_mount_helper_inherits_the_bundle_lock_on_stdin() {
+    let bundle = tempfile::tempdir().unwrap();
+    let lock = File::open(bundle.path()).unwrap();
+    lock.lock().unwrap();
+    // No mounts, so checking the lock needs no mount privilege.
+    let mount = |stdin: File| {
+        Command::new(Backend::Userland.shim())
+            .arg("__litebox-mount")
+            .arg(bundle.path().join("rootfs"))
+            .arg("[]")
+            .stdin(stdin)
+            .output()
+            .unwrap()
+    };
+    let inherited = mount(lock.try_clone().unwrap());
+    assert!(inherited.status.success(), "{inherited:?}");
+    // A separate open of the same directory does not share the lock.
+    let reopened = mount(File::open(bundle.path()).unwrap());
+    assert!(!reopened.status.success(), "{reopened:?}");
+    let missing = mount(File::open("/dev/null").unwrap());
+    assert!(!missing.status.success(), "{missing:?}");
+}
+
+#[test]
+fn only_the_guardian_takes_the_lifeline_on_stdin() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let (mut daemon, guardian) = UnixStream::pair().unwrap();
+    let output = Command::new(Backend::Userland.shim())
+        .args(["__litebox-guardian", "/tmp", "plain", "sh", "-c"])
+        .arg("test /proc/self/fd/0 -ef /dev/null && echo $$")
+        .stdin(OwnedFd::from(guardian))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let mut pid = [0; 4];
+    daemon.read_exact(&mut pid).unwrap();
+    assert_eq!(
+        output.stdout,
+        format!("{}\n", u32::from_le_bytes(pid)).as_bytes()
+    );
+}
+
 /// A shim daemon serving the container `c` on `backend`, whose image holds the guest as
 /// `/usr/bin/guest`, `/bin -> usr/bin`, `/usr/bin/sh -> /bin/guest`, and an `/etc/passwd`.
 struct Shim {
@@ -363,20 +409,18 @@ impl Shim {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(File::create(dir.path().join("stderr")).unwrap());
-        let me = std::process::id();
-        // SAFETY: the hook makes async-signal-safe calls only.
-        unsafe {
-            daemon.pre_exec(move || {
-                // A killed test drops no `Shim`: its daemon dies with the test's thread instead. The
-                // test may have died before the death signal was armed.
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0
-                    || u32::try_from(libc::getppid()) != Ok(me)
-                {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        // A killed test drops no `Shim`: its daemon dies with the test's thread instead.
+        let me = rustix::process::getpid();
+        let die_with_test = move || {
+            rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL))?;
+            // The test may have died before the death signal was armed.
+            if rustix::process::getppid() != Some(me) {
+                return Err(rustix::io::Errno::SRCH.into());
+            }
+            Ok(())
+        };
+        // SAFETY: the hook only calls prctl and getppid, without allocating or taking locks.
+        unsafe { daemon.pre_exec(die_with_test) };
         // The daemon inherits it; even the most permissive must leave its socket its own.
         let umask = rustix::process::umask(rustix::fs::Mode::from_raw_mode(umask));
         let daemon = daemon.spawn().unwrap();
@@ -846,11 +890,7 @@ fn as_root_guest_sockets_are_those_of_the_container_s_own_network_namespace() {
     shim.wait_output("c.out", "listening\n");
     let namespace = File::open(format!("/proc/{broker}/ns/net")).unwrap();
     let hello = std::thread::spawn(move || {
-        // SAFETY: `namespace` is a network namespace's descriptor; this thread alone joins it.
-        assert_eq!(
-            unsafe { libc::setns(namespace.as_raw_fd(), libc::CLONE_NEWNET) },
-            0
-        );
+        move_into_link_name_space(namespace.as_fd(), Some(LinkNameSpaceType::Network)).unwrap();
         let stream = std::net::TcpStream::connect("127.0.0.1:80").unwrap();
         stream.set_read_timeout(Some(TIMEOUT)).unwrap();
         std::io::read_to_string(stream).unwrap()
@@ -1877,11 +1917,7 @@ fn as_root_the_broker_joins_or_creates_the_container_s_network_namespace(backend
     let held = std::fs::File::open(&path).unwrap();
     // A socket stays in the namespace it was created in.
     let server = std::thread::spawn(move || {
-        // SAFETY: `held` is a network namespace's descriptor; this thread alone joins it.
-        assert_eq!(
-            unsafe { libc::setns(held.as_raw_fd(), libc::CLONE_NEWNET) },
-            0
-        );
+        move_into_link_name_space(held.as_fd(), Some(LinkNameSpaceType::Network)).unwrap();
         std::net::TcpListener::bind("127.0.0.1:0").unwrap()
     })
     .join()

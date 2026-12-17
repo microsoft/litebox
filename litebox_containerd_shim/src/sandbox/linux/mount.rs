@@ -6,10 +6,9 @@
 //! which the daemon does not run (it reaps each of its children itself).
 
 use std::ffi::OsString;
-use std::os::fd::{AsRawFd as _, OwnedFd};
-use std::os::unix::process::CommandExt as _;
+use std::os::fd::OwnedFd;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::Duration;
 
 use containerd_shim::protos::types::mount::Mount;
@@ -35,26 +34,16 @@ pub fn mount_rootfs(target: &Path, mounts: &[Mount], lock: &OwnedFd) -> Result<(
         .map(|mount| (&mount.type_, &mount.source, &mount.options))
         .collect();
     let mounts = serde_json::to_string(&mounts).map_err(|error| failed(error.to_string()))?;
-    let lock = lock.as_raw_fd();
+    // A duplicate shares the daemon's lock; stdin survives exec and the worker's fork.
+    let lock = lock
+        .try_clone()
+        .map_err(|error| failed(error.to_string()))?;
     // The daemon's own executable, whatever replaced its file.
-    let mut command = Command::new("/proc/self/exe");
-    command
+    let output = Command::new("/proc/self/exe")
         .arg(MOUNT_MODE)
-        .arg(lock.to_string())
         .arg(target)
         .arg(mounts)
-        .stdin(Stdio::null());
-    // SAFETY: `fcntl` is async-signal-safe, and the daemon's `lock` outlives the child.
-    unsafe {
-        command.pre_exec(move || {
-            // Kept across `exec`, and by the crate's forked worker.
-            if libc::fcntl(lock, libc::F_SETFD, 0) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let output = command
+        .stdin(lock)
         .output()
         .map_err(|error| failed(error.to_string()))?;
     if !output.status.success() {
@@ -81,8 +70,8 @@ pub fn unmount_rootfs(target: &Path) -> std::result::Result<(), String> {
     }
 }
 
-/// Runs the mount mode, `<lock> <target> <mounts>` (the bundle's lock's descriptor; `[type,
-/// source, options]` in JSON), and exits.
+/// Runs the mount mode, `<target> <mounts>` (`[type, source, options]` in JSON), with the
+/// locked bundle directory on stdin, and exits.
 pub fn main(args: &[OsString]) -> ! {
     // The crate's reaper, for the helper's children, which are this process's only ones.
     std::thread::spawn(|| {
@@ -99,14 +88,15 @@ pub fn main(args: &[OsString]) -> ! {
         }
     });
     let mounted = (|| {
-        let [lock, target, mounts] = args else {
+        let [target, mounts] = args else {
             return Err("this mode is private to the shim".to_owned());
         };
         // The bundle's lock is this process's too, and its worker's (see `RootMount`).
-        let lock = lock.to_str().and_then(|lock| lock.parse().ok());
-        let lock = lock.ok_or("this mode is private to the shim")?;
-        // SAFETY: a lock that is not open here fails the call, which owns nothing.
-        let lock = unsafe { std::os::fd::BorrowedFd::borrow_raw(lock) };
+        let lock = rustix::stdio::stdin();
+        let stat = rustix::fs::fstat(lock).map_err(|error| error.to_string())?;
+        if !rustix::fs::FileType::from_raw_mode(stat.st_mode).is_dir() {
+            return Err("no bundle directory on stdin".to_owned());
+        }
         rustix::fs::flock(lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
             .map_err(|error| format!("the bundle's lock is not this process's: {error}"))?;
         let mounts: Vec<(String, String, Vec<String>)> =

@@ -13,7 +13,7 @@
 
 use std::ffi::OsString;
 use std::io::{self, Write as _};
-use std::os::fd::{AsFd, AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd as _, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt as _;
 use std::path::Path;
@@ -22,14 +22,14 @@ use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec};
 use rustix::fs::{Mode, OFlags};
-use rustix::process::{Pid, PidfdFlags, Signal};
+use rustix::process::{Pid, PidfdFlags, Signal, WaitOptions};
+
+use crate::stdio::spawn_with_fds;
 
 /// The leading argument of the broker's guardian mode, which containerd never passes.
 pub const GUARDIAN_MODE: &str = "__litebox-guardian";
 /// The leading argument of the VM's guardian mode, which containerd never passes.
 pub const VM_GUARDIAN_MODE: &str = "__litebox-vm-guardian";
-/// The guardian's end of the lifeline.
-pub const LIFELINE_FD: RawFd = 3;
 /// A `listen` daemon's listening socket (see [`guard_vm`]).
 pub const LISTENER_FD: RawFd = 3;
 /// The VMM's connection to the socket of its `connect` daemon (see [`guard_vm`]).
@@ -48,36 +48,41 @@ pub(super) fn main(guard: fn(&[OsString]) -> io::Result<i32>, args: &[OsString])
     }))
 }
 
-/// Takes the lifeline, and makes this process a child subreaper.
+/// Takes the lifeline from stdin, and makes this process a child subreaper.
 fn lifeline() -> io::Result<UnixStream> {
-    // SAFETY: F_GETFD takes only integers.
-    if unsafe { libc::fcntl(LIFELINE_FD, libc::F_GETFD) } < 0 {
-        return Err(io::Error::other("no lifeline"));
-    }
-    // SAFETY: the daemon passes the lifeline there, which nothing else owns.
-    let lifeline = unsafe { UnixStream::from_raw_fd(LIFELINE_FD) };
-    rustix::io::fcntl_setfd(&lifeline, rustix::io::FdFlags::CLOEXEC)?;
+    // Keep a close-on-exec copy and give the guardian's children only /dev/null on stdin.
+    let lifeline = UnixStream::from(rustix::stdio::stdin().try_clone_to_owned()?);
+    lifeline
+        .peer_addr()
+        .map_err(|_| io::Error::other("no lifeline"))?;
+    rustix::stdio::dup2_stdin(std::fs::File::open("/dev/null")?)?;
     rustix::process::set_child_subreaper(Some(rustix::process::getpid()))?;
     Ok(lifeline)
 }
 
 /// Spawns `command` as a child that dies with this process, and a pidfd of it.
-fn spawn(command: &mut Command) -> io::Result<(Child, OwnedFd)> {
-    let me = std::process::id();
-    // SAFETY: the hook makes async-signal-safe calls only.
-    unsafe {
-        command.pre_exec(move || {
-            // The guardian may have died before the death signal was armed.
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0
-                || u32::try_from(libc::getppid()) != Ok(me)
-            {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
+fn spawn(
+    mut command: Command,
+    inherited: Option<(RawFd, OwnedFd)>,
+) -> io::Result<(Child, OwnedFd)> {
+    let me = rustix::process::getpid();
+    let die_with_guardian = move || {
+        rustix::process::set_parent_process_death_signal(Some(Signal::KILL))?;
+        // The guardian may have died before the death signal was armed.
+        if rustix::process::getppid() != Some(me) {
+            return Err(rustix::io::Errno::SRCH.into());
+        }
+        Ok(())
+    };
+    // SAFETY: the hook only calls prctl and getppid, without allocating or taking locks.
+    unsafe { command.pre_exec(die_with_guardian) };
+    let program = command.get_program().to_owned();
+    let child = match inherited {
+        Some((number, fd)) => spawn_with_fds(command, number, &[fd.as_fd()]),
+        None => command.spawn(),
     }
-    let child = command.spawn().map_err(|error| {
-        let program = Path::new(command.get_program()).display();
+    .map_err(|error| {
+        let program = Path::new(&program).display();
         io::Error::new(error.kind(), format!("cannot start {program}: {error}"))
     })?;
     let pidfd = rustix::process::pidfd_open(Pid::from_child(&child), PidfdFlags::empty())?;
@@ -105,22 +110,8 @@ pub(super) fn guard_broker(args: &[OsString]) -> io::Result<i32> {
     };
     let mut command = Command::new(program);
     command.args(broker_args).env("TMPDIR", tmpdir);
-    let broker = spawn(&mut command)?;
+    let broker = spawn(command, None)?;
     guard(&lifeline, broker, &[])
-}
-
-/// Has `command` take `fd` as `number` (above which `fd` must be: `dup2` onto its own number would
-/// keep it close-on-exec).
-fn pass_fd(command: &mut Command, fd: OwnedFd, number: RawFd) {
-    // SAFETY: the hook makes async-signal-safe calls only, on a descriptor it owns.
-    unsafe {
-        command.pre_exec(move || {
-            if libc::dup2(fd.as_raw_fd(), number) < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
 }
 
 /// The VM's guardian, with the VM's device daemons, each `connect SOCKET PROGRAM ARGS...`,
@@ -147,7 +138,9 @@ pub(super) fn guard_vm(args: &[OsString]) -> io::Result<i32> {
             let [program, daemon_args @ ..] = daemon else {
                 return Err(private());
             };
-            let spawned = spawn(Command::new(program).args(daemon_args))?;
+            let mut command = Command::new(program);
+            command.args(daemon_args);
+            let spawned = spawn(command, None)?;
             daemons.push(Helper::new(spawned, program));
             continue;
         }
@@ -159,14 +152,13 @@ pub(super) fn guard_vm(args: &[OsString]) -> io::Result<i32> {
         match mode.to_str() {
             Some("listen") => {
                 let listener = UnixListener::bind(socket)?;
-                let listener = rustix::io::fcntl_dupfd_cloexec(listener, LISTENER_FD + 1)?;
-                pass_fd(&mut command, listener, LISTENER_FD);
-                daemons.push(Helper::new(spawn(&mut command)?, program));
+                let spawned = spawn(command, Some((LISTENER_FD, listener.into())))?;
+                daemons.push(Helper::new(spawned, program));
             }
             Some("connect") if connection.is_none() => {
-                let daemon = Helper::new(spawn(&mut command)?, program);
+                let daemon = Helper::new(spawn(command, None)?, program);
                 let connected = connect_daemon(Path::new(socket), &lifeline, &daemon.pidfd)?;
-                connection = Some(rustix::io::fcntl_dupfd_cloexec(connected, DEVICE_FD + 1)?);
+                connection = Some((DEVICE_FD, connected.into()));
                 daemons.push(daemon);
             }
             _ => return Err(private()),
@@ -174,12 +166,8 @@ pub(super) fn guard_vm(args: &[OsString]) -> io::Result<i32> {
     }
     let mut command = Command::new(vmm);
     command.args(vmm_args);
-    if let Some(connection) = connection {
-        pass_fd(&mut command, connection, DEVICE_FD);
-    }
-    let vm = spawn(&mut command)?;
-    // The VMM's copy alone keeps the connection, so that the daemon sees it end with the VMM.
-    drop(command);
+    // Only the VMM keeps the connection, so the daemon sees it end with the VMM.
+    let vm = spawn(command, connection)?;
     guard(&lifeline, vm, &daemons)
 }
 
@@ -217,7 +205,7 @@ fn connect_daemon(
 /// A child that `main` needs (see [`guard`]).
 struct Helper {
     pidfd: OwnedFd,
-    pid: u32,
+    pid: Pid,
     program: OsString,
 }
 
@@ -225,7 +213,7 @@ impl Helper {
     fn new((child, pidfd): (Child, OwnedFd), program: &OsString) -> Self {
         Self {
             pidfd,
-            pid: child.id(),
+            pid: Pid::from_child(&child),
             program: program.clone(),
         }
     }
@@ -241,8 +229,11 @@ fn guard(
 ) -> io::Result<i32> {
     // The children's stdout is their own from here on, so that the daemon sees it end with them.
     let null = std::fs::File::open("/dev/null")?;
-    // SAFETY: replacing descriptor 1 invalidates no owned descriptor.
-    unsafe { libc::dup2(null.as_raw_fd(), 1) };
+    if let Err(error) = rustix::stdio::dup2_stdout(null) {
+        crate::report(format_args!(
+            "litebox guardian: cannot redirect stdout: {error}"
+        ));
+    }
     let mut ended = None;
     if (&*lifeline).write_all(&main.id().to_le_bytes()).is_ok() {
         // The daemon never writes: the lifeline is readable once it ends.
@@ -274,34 +265,30 @@ fn guard(
     kill_children();
     let mut code = 125;
     loop {
-        let mut status = 0;
-        // SAFETY: `status` is a valid, writable int.
-        match unsafe { libc::waitpid(-1, &raw mut status, libc::WNOHANG) } {
+        let (reaped, status) = match rustix::process::wait(WaitOptions::NOHANG) {
+            Ok(Some(child)) => child,
             // None has exited since: kill those orphaned here meanwhile.
-            0 => {
+            Ok(None) => {
                 std::thread::sleep(Duration::from_millis(5));
                 kill_children();
+                continue;
             }
-            reaped if reaped == pid.as_raw_nonzero().get() => {
-                code = if libc::WIFEXITED(status) {
-                    libc::WEXITSTATUS(status)
-                } else {
-                    128 + libc::WTERMSIG(status)
-                };
-            }
-            reaped if ended.is_some_and(|helper| u32::try_from(reaped) == Ok(helper.pid)) => {
-                let helper = ended.expect("matched");
-                let how = if libc::WIFEXITED(status) {
-                    format!("exit status {}", libc::WEXITSTATUS(status))
-                } else {
-                    format!("signal {}", libc::WTERMSIG(status))
-                };
-                let program = Path::new(&helper.program).display();
-                eprintln!("litebox guardian: {program} ended ({how})");
-            }
-            reaped if reaped > 0 => {}
-            _ if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => {}
-            _ => return Ok(code),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => return Ok(code),
+        };
+        if reaped == pid {
+            let signaled = status.terminating_signal().map(|signal| 128 + signal);
+            code = status.exit_status().or(signaled).unwrap_or(code);
+        } else if let Some(helper) = ended.filter(|helper| helper.pid == reaped) {
+            let how = if let Some(exit) = status.exit_status() {
+                format!("exit status {exit}")
+            } else if let Some(signal) = status.terminating_signal() {
+                format!("signal {signal}")
+            } else {
+                continue;
+            };
+            let program = Path::new(&helper.program).display();
+            eprintln!("litebox guardian: {program} ended ({how})");
         }
     }
 }

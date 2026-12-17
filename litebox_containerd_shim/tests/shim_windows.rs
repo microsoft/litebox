@@ -11,11 +11,10 @@
 
 #![cfg(all(windows, target_arch = "x86_64"))]
 
-use std::ffi::{OsStr, c_void};
+use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
-use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use std::path::{Path, PathBuf};
@@ -29,6 +28,9 @@ use std::time::{Duration, Instant};
 mod cargo;
 #[path = "support/common.rs"]
 mod common;
+// The fixtures call HCN directly. Share its string ownership code without exposing a public API.
+#[path = "../src/sandbox/windows/strings.rs"]
+mod strings;
 
 use common::{EventLog, TIMEOUT, code, deadline, process, wait_until};
 use containerd_shim::api::{
@@ -41,6 +43,7 @@ use containerd_shim::protos::shim_sync::{Client, TaskClient, create_events};
 use containerd_shim::protos::ttrpc::{self, Code, Server};
 use containerd_shim::protos::types::empty::Empty;
 use litebox_containerd_shim::Backend;
+use strings::{WideOutput, wide};
 use tar_core::EntryType;
 use tar_core::builder::EntryBuilder;
 use windows_sys::Win32::Foundation::{
@@ -50,7 +53,6 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAGS_AND_ATTRIBUTES, PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND,
 };
-use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
@@ -586,7 +588,6 @@ fn layer_folders(dir: &Path) -> Vec<PathBuf> {
 
 /// As containerd's `windows` snapshotter prepares a container's snapshot.
 fn create_scratch(scratch: &Path, parents: &[PathBuf]) {
-    let wide = |text: &OsStr| -> Vec<u16> { text.encode_wide().chain([0]).collect() };
     let paths: Vec<Vec<u16>> = parents.iter().map(|path| wide(path.as_os_str())).collect();
     let descriptors: Vec<LayerDescriptor> = (parents.iter().zip(&paths))
         .map(|(parent, path)| {
@@ -695,7 +696,7 @@ impl TestNetwork {
                 "Routes": [{"NextHop": format!("{a}.{b}.{c}.1"), "DestinationPrefix": "0.0.0.0/0"}],
             }]}],
         });
-        let settings = wide(&network.to_string());
+        let settings = wide(network.to_string());
         let mut raw = null_mut();
         let what = format!("create the network on {subnet}/24 beside {existing:?}");
         hcn(&what, |record| {
@@ -717,7 +718,7 @@ impl TestNetwork {
             "HostComputeNetwork": hyphenated(Self::NETWORK),
             "Dns": {"ServerList": [Self::DNS_SERVER], "Search": [Self::DNS_SEARCH]},
         });
-        let settings = wide(&endpoint.to_string());
+        let settings = wide(endpoint.to_string());
         hcn("create the endpoint", |record| {
             // SAFETY: as for the network, which is open.
             unsafe {
@@ -733,22 +734,26 @@ impl TestNetwork {
         created.0.push((Self::ENDPOINT, Kind::Endpoint));
         let endpoint = HcnHandle(raw, HcnCloseEndpoint);
         let query = wide(HCN_QUERY);
-        let mut properties = null_mut();
+        let mut properties = WideOutput::com();
         hcn("query the endpoint", |record| {
             // SAFETY: the endpoint is open, and the NUL-terminated query, `properties` and `record`
             // outlive the call.
             unsafe {
-                HcnQueryEndpointProperties(endpoint.0, query.as_ptr(), &raw mut properties, record)
+                HcnQueryEndpointProperties(
+                    endpoint.0,
+                    query.as_ptr(),
+                    properties.as_mut_ptr(),
+                    record,
+                )
             }
         });
-        // SAFETY: HCN gives the caller its document.
-        let properties: serde_json::Value = serde_json::from_str(&unsafe { take(properties) })
+        let properties: serde_json::Value = serde_json::from_str(&properties.into_string())
             .expect("HCN's endpoint document is JSON");
         let address = field(&field(&properties, "IpConfigurations")[0], "IpAddress");
         let address = (address.as_str().and_then(|address| address.parse().ok()))
             .unwrap_or_else(|| panic!("the endpoint has no IPv4 address: {properties}"));
         let namespace = serde_json::json!({"SchemaVersion": schema});
-        let settings = wide(&namespace.to_string());
+        let settings = wide(namespace.to_string());
         hcn("create the namespace", |record| {
             // SAFETY: as for the network.
             unsafe {
@@ -767,7 +772,7 @@ impl TestNetwork {
             "RequestType": "Add",
             "Settings": {"EndpointId": hyphenated(Self::ENDPOINT)},
         });
-        let settings = wide(&add.to_string());
+        let settings = wide(add.to_string());
         hcn("add the endpoint to the namespace", |record| {
             // SAFETY: the namespace is open, and the NUL-terminated settings and `record` outlive
             // the call.
@@ -812,13 +817,12 @@ impl Kind {
     fn list(self) -> Vec<String> {
         let (name, enumerate, _) = self.calls();
         let query = wide(HCN_QUERY);
-        let mut ids = null_mut();
+        let mut ids = WideOutput::com();
         hcn(&format!("list the {name}s"), |record| {
             // SAFETY: the NUL-terminated query, `ids` and `record` outlive the call.
-            unsafe { enumerate(query.as_ptr(), &raw mut ids, record) }
+            unsafe { enumerate(query.as_ptr(), ids.as_mut_ptr(), record) }
         });
-        // SAFETY: HCN gives the caller its document on success.
-        let ids = unsafe { take(ids) };
+        let ids = ids.into_string();
         let listed: Option<Vec<String>> = serde_json::from_str(&ids)
             .unwrap_or_else(|error| panic!("HCN's {name} list {ids:?} is not JSON: {error}"));
         (listed.into_iter().flatten())
@@ -841,16 +845,20 @@ fn host_networks() -> Vec<(String, Vec<String>)> {
             unsafe { HcnOpenNetwork(&GUID::from_u128(guid), &raw mut raw, record) }
         });
         let network = HcnHandle(raw, HcnCloseNetwork);
-        let mut properties = null_mut();
+        let mut properties = WideOutput::com();
         hcn(&format!("query the network {id}"), |record| {
             // SAFETY: the network is open, and the NUL-terminated query, `properties` and `record`
             // outlive the call.
             unsafe {
-                HcnQueryNetworkProperties(network.0, query.as_ptr(), &raw mut properties, record)
+                HcnQueryNetworkProperties(
+                    network.0,
+                    query.as_ptr(),
+                    properties.as_mut_ptr(),
+                    record,
+                )
             }
         });
-        // SAFETY: HCN gives the caller its document on success.
-        let properties: serde_json::Value = serde_json::from_str(&unsafe { take(properties) })
+        let properties: serde_json::Value = serde_json::from_str(&properties.into_string())
             .expect("HCN's network document is JSON");
         let prefixes = (field(&properties, "Ipams").as_array().into_iter().flatten())
             .flat_map(|ipam| field(ipam, "Subnets").as_array().into_iter().flatten())
@@ -905,11 +913,9 @@ impl Drop for Created {
     fn drop(&mut self) {
         for &(id, kind) in self.0.iter().rev() {
             let (_, _, delete) = kind.calls();
-            let mut record = null_mut();
-            // SAFETY: the ID and `record` outlive the call.
-            unsafe { delete(&GUID::from_u128(id), &raw mut record) };
-            // SAFETY: HCN gives the caller its error record, if any.
-            unsafe { take(record) };
+            let mut record = WideOutput::com();
+            // SAFETY: the ID and `record` outlive the call. HCN returns a COM string or null.
+            unsafe { delete(&GUID::from_u128(id), record.as_mut_ptr()) };
         }
     }
 }
@@ -922,17 +928,21 @@ fn detach_endpoints(id: u128) {
     });
     let namespace = HcnHandle(raw, HcnCloseNamespace);
     let query = wide(HCN_QUERY);
-    let mut properties = null_mut();
+    let mut properties = WideOutput::com();
     hcn("query the namespace", |record| {
         // SAFETY: the namespace is open, and the NUL-terminated query, `properties` and `record`
         // outlive the call.
         unsafe {
-            HcnQueryNamespaceProperties(namespace.0, query.as_ptr(), &raw mut properties, record)
+            HcnQueryNamespaceProperties(
+                namespace.0,
+                query.as_ptr(),
+                properties.as_mut_ptr(),
+                record,
+            )
         }
     });
-    // SAFETY: HCN gives the caller its document on success.
-    let properties: serde_json::Value = serde_json::from_str(&unsafe { take(properties) })
-        .expect("HCN's namespace document is JSON");
+    let properties: serde_json::Value =
+        serde_json::from_str(&properties.into_string()).expect("HCN's namespace document is JSON");
     let resources = field(&properties, "Resources")
         .as_array()
         .into_iter()
@@ -943,7 +953,7 @@ fn detach_endpoints(id: u128) {
             "RequestType": "Remove",
             "Settings": {"EndpointId": field(field(resource, "Data"), "ID")},
         });
-        let settings = wide(&remove.to_string());
+        let settings = wide(remove.to_string());
         hcn(&format!("detach the endpoint {resource}"), |record| {
             // SAFETY: the namespace is open, and the NUL-terminated settings and `record` outlive
             // the call.
@@ -965,34 +975,14 @@ impl Drop for HcnHandle {
 }
 
 fn hcn(what: &str, call: impl FnOnce(*mut PWSTR) -> HRESULT) {
-    let mut record = null_mut();
-    let code = call(&raw mut record);
-    // SAFETY: HCN gives the caller its error record, if any.
-    let record = unsafe { take(record) };
+    let mut record = WideOutput::com();
+    let code = call(record.as_mut_ptr());
+    let record = record.into_string();
     assert!(
         code >= 0 && record.is_empty(),
         "cannot {what}: {} {record}",
         io::Error::from_raw_os_error(code)
     );
-}
-
-/// # Safety
-///
-/// `text` is null, or a NUL-terminated string that HCN allocated for the caller.
-unsafe fn take(text: PWSTR) -> String {
-    if text.is_null() {
-        return String::new();
-    }
-    let mut length = 0;
-    // SAFETY: the caller's.
-    while unsafe { *text.add(length) } != 0 {
-        length += 1;
-    }
-    // SAFETY: `length` units precede the NUL.
-    let string = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, length) });
-    // SAFETY: the caller's; nothing uses it any longer.
-    unsafe { CoTaskMemFree(text.cast()) };
-    string
 }
 
 /// In any case, as hcsshim's decoder (Go's) reads HCN's documents.
@@ -1012,10 +1002,6 @@ fn hyphenated(id: u128) -> String {
         &hex[20..],
     ];
     parts.join("-")
-}
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain([0]).collect()
 }
 
 fn build_guest(output: &Path) {
@@ -1434,9 +1420,8 @@ fn share_with_container_user(directory: &Path) {
     use windows_sys::Win32::Security::{
         DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, UNPROTECTED_DACL_SECURITY_INFORMATION,
     };
-    let wide = |text: &OsStr| -> Vec<u16> { text.encode_wide().chain([0]).collect() };
     // Read and execute (`FILE_GENERIC_READ | FILE_GENERIC_EXECUTE`), inherited.
-    let sddl = wide(OsStr::new("D:(A;OICI;0x1200a9;;;S-1-5-93-2-2)"));
+    let sddl = wide("D:(A;OICI;0x1200a9;;;S-1-5-93-2-2)");
     let mut descriptor = null_mut();
     // SAFETY: the SDDL is NUL-terminated, and `descriptor` outlives the call.
     let parsed = unsafe {

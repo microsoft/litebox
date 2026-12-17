@@ -3,38 +3,35 @@
 
 //! Relays the broker's `AF_UNIX` socket to a named pipe for Windows ttrpc.
 
-use std::ffi::OsStr;
 use std::hash::{BuildHasher as _, RandomState};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::windows::io::{AsRawHandle as _, AsRawSocket as _, FromRawHandle as _, OwnedHandle};
 use std::path::Path;
-use std::ptr::{null, null_mut};
+use std::ptr::null;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use containerd_shim::protos::ttrpc;
 use socket2::{Domain, SockAddr, Socket, Type};
-use windows_sys::Win32::Foundation::{
-    ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE,
-};
+use windows_sys::Win32::Foundation::{ERROR_BROKEN_PIPE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Networking::WinSock::{
     POLLRDNORM, POLLWRNORM, SOCKET, SOCKET_ERROR, WSAGetLastError, WSAPOLLFD, WSAPoll,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FlushFileBuffers, PIPE_ACCESS_DUPLEX,
-    ReadFile, WriteFile,
 };
-use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::System::IO::CancelIoEx;
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
-    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
-use windows_sys::Win32::System::Threading::CreateEventW;
 
 use super::is;
-use super::security::{SecurityDescriptor, User, wide};
+use super::security::{SecurityDescriptor, User};
+use super::strings::wide;
+use crate::overlapped::Event;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Also the pipe's buffer size.
@@ -117,7 +114,14 @@ fn relay<T>(socket: Socket, open: impl FnOnce(&str) -> io::Result<T>) -> io::Res
     );
     let pipe = owner_only_pipe(&name)?;
     let client = open(&name)?;
-    accept(&pipe)?;
+    // `open` has already connected the client, so a pending connection fails.
+    Event::new()?.try_connect(&pipe).map_err(|error| {
+        if error.kind() == io::ErrorKind::WouldBlock {
+            io::Error::other("no client opened the relay's pipe")
+        } else {
+            error
+        }
+    })?;
     let mut client_pid = 0;
     // SAFETY: `pipe` is open, and `client_pid` outlives the call.
     if unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle(), &raw mut client_pid) } == 0 {
@@ -165,7 +169,7 @@ pub(super) fn owner_only_pipe(name: &str) -> io::Result<OwnedHandle> {
     // SAFETY: the name is NUL-terminated, and `attributes` and its descriptor outlive the call.
     let pipe = unsafe {
         CreateNamedPipeW(
-            wide(OsStr::new(name)).as_ptr(),
+            wide(name).as_ptr(),
             PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             1,
@@ -182,55 +186,11 @@ pub(super) fn owner_only_pipe(name: &str) -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(pipe) })
 }
 
-/// The client has opened the pipe already, so a pending connection fails.
-fn accept(pipe: &OwnedHandle) -> io::Result<()> {
-    let event = event()?;
-    let mut overlapped = OVERLAPPED {
-        hEvent: event.as_raw_handle(),
-        ..OVERLAPPED::default()
-    };
-    // SAFETY: `overlapped` outlives the operation: it does not start, or is cancelled and waited
-    // for below.
-    if unsafe { ConnectNamedPipe(pipe.as_raw_handle(), &raw mut overlapped) } != 0 {
-        return Ok(());
-    }
-    let error = io::Error::last_os_error();
-    if is(&error, ERROR_PIPE_CONNECTED) {
-        return Ok(());
-    }
-    if is(&error, ERROR_IO_PENDING) {
-        let mut moved = 0;
-        // SAFETY: `overlapped` names the pending operation, which the wait ends.
-        unsafe {
-            CancelIoEx(pipe.as_raw_handle(), &raw const overlapped);
-            GetOverlappedResult(
-                pipe.as_raw_handle(),
-                &raw const overlapped,
-                &raw mut moved,
-                1,
-            );
-        }
-        return Err(io::Error::other("no client opened the relay's pipe"));
-    }
-    Err(error)
-}
-
 fn to_bridge(pipe: &OwnedHandle, socket: &Socket, ended: &AtomicBool) -> io::Result<()> {
-    let event = event()?;
+    let mut event = Event::new()?;
     let mut buffer = vec![0; BUFFER as usize];
-    let length = u32::try_from(buffer.len()).expect("the buffer is BUFFER long");
     while !ended.load(Ordering::Acquire) {
-        // SAFETY: `buffer` outlives the read, which `overlapped` waits for.
-        let read = overlapped(pipe, &event, |overlapped| unsafe {
-            ReadFile(
-                pipe.as_raw_handle(),
-                buffer.as_mut_ptr(),
-                length,
-                null_mut(),
-                overlapped,
-            )
-        });
-        let read = match read {
+        let read = match event.read(pipe, &mut buffer) {
             Ok(read) => read,
             Err(error) if is(&error, ERROR_BROKEN_PIPE) => return Ok(()),
             Err(error) => return Err(error),
@@ -256,7 +216,7 @@ fn to_bridge(pipe: &OwnedHandle, socket: &Socket, ended: &AtomicBool) -> io::Res
 }
 
 fn to_pipe(socket: &Socket, pipe: &OwnedHandle, ended: &AtomicBool) -> io::Result<()> {
-    let event = event()?;
+    let mut event = Event::new()?;
     let mut buffer = vec![0; BUFFER as usize];
     let mut reader = socket;
     while !ended.load(Ordering::Acquire) {
@@ -271,56 +231,10 @@ fn to_pipe(socket: &Socket, pipe: &OwnedHandle, ended: &AtomicBool) -> io::Resul
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error),
             };
-            let mut data = &buffer[..received];
-            while !data.is_empty() {
-                let length = u32::try_from(data.len()).expect("a piece is BUFFER long at most");
-                // SAFETY: `data` outlives the write, which `overlapped` waits for.
-                let written = overlapped(pipe, &event, |overlapped| unsafe {
-                    WriteFile(
-                        pipe.as_raw_handle(),
-                        data.as_ptr(),
-                        length,
-                        null_mut(),
-                        overlapped,
-                    )
-                })?;
-                data = &data[written..];
-            }
+            event.write_all(pipe, &buffer[..received])?;
         }
     }
     Ok(())
-}
-
-/// Waits for `operation`, which starts an overlapped operation on `pipe` with `event`, to end.
-pub(super) fn overlapped(
-    pipe: &OwnedHandle,
-    event: &OwnedHandle,
-    operation: impl FnOnce(*mut OVERLAPPED) -> i32,
-) -> io::Result<usize> {
-    let mut overlapped = OVERLAPPED {
-        hEvent: event.as_raw_handle(),
-        ..OVERLAPPED::default()
-    };
-    if operation(&raw mut overlapped) == 0 {
-        let error = io::Error::last_os_error();
-        if !is(&error, ERROR_IO_PENDING) {
-            return Err(error);
-        }
-    }
-    let mut moved = 0;
-    // SAFETY: `overlapped` names an operation on `pipe` that started; the wait ends it.
-    if unsafe {
-        GetOverlappedResult(
-            pipe.as_raw_handle(),
-            &raw const overlapped,
-            &raw mut moved,
-            1,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(moved as usize)
 }
 
 fn poll(socket: &Socket, events: i16, timeout: Duration) -> io::Result<i16> {
@@ -336,16 +250,6 @@ fn poll(socket: &Socket, events: i16, timeout: Duration) -> io::Result<i16> {
         return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
     }
     Ok(sockets[0].revents)
-}
-
-pub(super) fn event() -> io::Result<OwnedHandle> {
-    // SAFETY: neither attributes nor a name.
-    let event = unsafe { CreateEventW(null(), 1, 0, null()) };
-    if event.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: the call succeeded, so this owns `event`.
-    Ok(unsafe { OwnedHandle::from_raw_handle(event) })
 }
 
 #[cfg(test)]
@@ -392,6 +296,50 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let error = connect_bridge(&bridge(dir.path(), b"")).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+    }
+
+    #[test]
+    fn deletion_cancels_a_write_to_an_unread_pipe() {
+        use std::sync::mpsc;
+        use windows_sys::Win32::Foundation::ERROR_OPERATION_ABORTED;
+
+        let name = format!(r"\\.\pipe\litebox-shim-cancel-test-{}", std::process::id());
+        let server = owner_only_pipe(&name).unwrap();
+        let reader = open(&name).unwrap();
+        let mut event = Event::new().unwrap();
+        event.try_connect(&server).unwrap();
+        let deleted = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let writer = std::thread::spawn({
+            let deleted = Arc::clone(&deleted);
+            move || {
+                let data = vec![0; 2 * BUFFER as usize];
+                let result = event.append_all(&server, &data, &deleted, Duration::from_millis(10));
+                // The receiver may be gone if the test already failed.
+                drop(tx.send(result));
+            }
+        });
+        // The poll interval is not a deadline. Only deletion should end the write.
+        assert!(matches!(
+            rx.recv_timeout(POLL_INTERVAL),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        deleted.store(true, Ordering::SeqCst);
+        let result = rx.recv_timeout(HANDSHAKE_TIMEOUT);
+        drop(reader);
+        writer.join().unwrap();
+        let error = result
+            .expect("the write did not end on deletion")
+            .unwrap_err();
+        assert!(is(&error, ERROR_OPERATION_ABORTED), "{error}");
+    }
+
+    #[test]
+    fn the_relay_rejects_a_missing_pipe_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = connect_bridge(&bridge(dir.path(), b"OK 1\n")).unwrap();
+        let error = relay(socket, |_| Ok(())).unwrap_err();
+        assert_eq!(error.to_string(), "no client opened the relay's pipe");
     }
 
     #[test]

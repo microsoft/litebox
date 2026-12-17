@@ -25,7 +25,7 @@ use litebox_guest_service_protocol::guest_service_ttrpc::GuestServiceClient;
 use url::Url;
 
 #[cfg(unix)]
-pub(crate) use self::unix::Logger;
+pub(crate) use self::unix::{Logger, spawn_with_fds};
 #[cfg(unix)]
 use self::unix::{Output, create_dirs, open_fifo, open_file, pending, wait_readable};
 #[cfg(windows)]
@@ -323,7 +323,7 @@ fn copy_output(
             break;
         }
         activity.lock().expect("not poisoned").copying += 1;
-        if let Some(output) = &sink
+        if let Some(output) = &mut sink
             && output.write_all(&response.data, deleted).is_err()
         {
             sink = None;
