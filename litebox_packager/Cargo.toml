@@ -18,6 +18,8 @@ flate2 = "1.1"
 # Supported build platforms are expected to provide a `native-tls` backend.
 oci-client = { version = "0.16", default-features = false, features = ["native-tls"] }
 oci-spec = { version = "0.9", features = ["image"] }
+# Verifies the blob digests of local OCI image layout archives.
+sha2 = { version = "0.10", default-features = false }
 tokio = { version = "1", features = ["rt"] }
 
 [dev-dependencies]

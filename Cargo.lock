@@ -2146,6 +2146,7 @@ dependencies = [
  "oci-client",
  "oci-spec 0.9.0",
  "rayon",
+ "sha2",
  "tar",
  "tar-core",
  "tokio",
