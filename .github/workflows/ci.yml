@@ -1112,3 +1112,84 @@ jobs:
             -not -path './litebox_containerd_shim/Cargo.toml' \
             -print0 | \
               xargs -0 -I '{}' sh -c 'cd "$(dirname "{}")"; pwd; cargo build --locked --target x86_64-unknown-none || exit 1; echo; echo'
+
+  prune_caches:
+    name: Prune superseded caches
+    # Wait for the cache writers, including the rust-cache post steps.
+    needs:
+      - build_and_test
+      - test_vmm_qemu_linux
+      - test_vmm_optee_and_shim
+      - test_vmm_cloud_hypervisor
+      - build_and_test_riscv64
+      - build_and_test_arm64
+      - build_and_test_macos_arm64
+      - build_and_test_lvbs
+      - build_and_test_windows
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/ulitebox' }}
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    permissions:
+      actions: write
+    steps:
+      - name: Delete superseded cache entries
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Keep the rust-cache job/shared key, platform and environment hash;
+          # only its final lock/manifest hash is superseded.
+          # WSL's cache path includes the patch version, so only that family may
+          # cross GitHub's cache-version boundary.
+          KEY_PATTERNS: |
+            ^(?<prefix>v0-rust-(?:linux-x86_64-stable|nightly-bare-metal|build_and_test_riscv64)-Linux-x64-[0-9a-f]{8}-)[0-9a-f]{8}$
+            ^(?<prefix>v0-rust-build_and_test_arm64-Linux-arm64-[0-9a-f]{8}-)[0-9a-f]{8}$
+            ^(?<prefix>v0-rust-build_and_test_macos_arm64-Darwin-arm64-[0-9a-f]{8}-)[0-9a-f]{8}$
+            ^(?<prefix>v0-rust-build_and_test_windows-Windows_NT-x64-[0-9a-f]{8}-)[0-9a-f]{8}$
+            ^(?<prefix>linux-test-fixtures-v1-[A-Za-z0-9._-]+-[0-9a-f]{16}-)[0-9a-f]{64}-[0-9a-f]{64}$
+            ^(?<prefix>windows-oci-rootfs-v1-Windows-X64-[A-Za-z0-9._-]+-)[0-9a-f]{64}-[0-9a-f]{64}$
+            ^(?<prefix>custom-out-Linux-build_and_test_(?:arm64|lvbs)-)[0-9a-f]{64}-[0-9a-f]{64}$
+            ^(?<prefix>vhost-device-vsock-)[0-9]+\.[0-9]+\.[0-9]+(?<suffix>-Linux-X64)$
+            ^(?<prefix>passt-)[0-9a-f]{40}(?<suffix>-Linux-X64)$
+            ^(?<prefix>2:distributionDirectory_Ubuntu_24\.4\.)(?<ignore_cache_version>[0-9]+)$
+        run: |
+          # rust-cache saves in its post hook and doesn't expose the saved key,
+          # so use a new, nonempty cache as evidence of a save. Leave the family
+          # alone if more than one replacement could have been saved. Attempt
+          # start time has only second precision, so skip that boundary second.
+          started=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" --jq '.run_started_at // empty')
+          if [[ -z "$started" ]]; then
+            echo '::warning::Cache pruning skipped: no run attempt start time.'
+            exit 0
+          fi
+
+          ids=$(gh api --paginate --slurp --method GET "repos/$GITHUB_REPOSITORY/actions/caches" \
+            -f ref="$GITHUB_REF" -F per_page=100 | jq -r \
+            --arg ref "$GITHUB_REF" --arg started "$started" --arg patterns "$KEY_PATTERNS" '
+            ($patterns | split("\n") | map(select(length > 0))) as $patterns
+            | [.[].actions_caches[]
+               | select(.ref == $ref and .size_in_bytes > 0)
+               | . as $cache
+               | [$patterns[] as $pattern | $cache.key | capture($pattern)]
+               | select(length == 1)
+               | .[0] as $family
+               | select($family.prefix | length > 0)
+               | (if $family.ignore_cache_version != null then null else $cache.version end) as $version
+               | $cache + {family: [$family.prefix, $family.suffix, $version]}]
+            | group_by(.family)[]
+            | def created_second: .created_at | sub("\\.[0-9]+Z$"; "Z");
+              (map(select(created_second > $started) | {key, version}) | unique) as $saved
+            | select($saved | length == 1)
+            | .[] | select(created_second < $started and .key != $saved[0].key) | .id
+          ')
+          if [[ -z "$ids" ]]; then
+            exit 0
+          fi
+
+          while IFS= read -r id; do
+            # A new push can supersede this run while the batch is in progress.
+            tip=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/ulitebox" --jq .object.sha)
+            if [[ "$tip" != "$GITHUB_SHA" ]]; then
+              break
+            fi
+            gh cache delete --repo "$GITHUB_REPOSITORY" "$id"
+          done <<< "$ids"
