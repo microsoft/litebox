@@ -1029,8 +1029,8 @@ fn only_root_creates_uts_and_ipc_namespaces() {
     );
 }
 
-/// A 512 KiB host stack makes 32 generations exceed the old native fork stack-growth limit,
-/// without retaining the hundreds of live runtimes needed to exhaust the default 8 MiB stack.
+/// With a 512 KiB host stack, 32 generations are enough to overflow it if native fork
+/// accumulates runtime frames, without keeping hundreds of runtimes alive.
 #[cfg(target_os = "linux")]
 const DEEP_FORK_CHAIN_DEPTH: u32 = 32;
 

@@ -143,7 +143,7 @@ fn set_home(process: &mut GuestProcess, passwd: &[u8], uid: u32) {
 
 /// The CRI pod whose daemon and broker run `spec`'s container, if any: on Windows, not one with
 /// directory binds, which a pod's application container cannot have there yet (see
-/// `Inner::create_later`), and which runs alone, as before.
+/// `Inner::create_later`), and which runs alone.
 fn pod(spec: &Spec) -> Option<&str> {
     let pod = spec::sandbox_id(spec).filter(|pod| ContainerId::new(pod).is_some())?;
     #[cfg(windows)]

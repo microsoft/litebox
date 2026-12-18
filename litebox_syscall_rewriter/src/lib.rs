@@ -3385,7 +3385,7 @@ mod tests {
     }
 
     /// With page-sized segment alignment (the x86-64 case) the trampoline goes
-    /// in the first page past the last `PT_LOAD`, unchanged from before.
+    /// in the first page past the last `PT_LOAD`.
     #[test]
     fn trampoline_addr_page_aligned_segments_use_next_page() {
         assert_eq!(
@@ -3444,7 +3444,7 @@ mod tests {
     /// where `cfg(target_arch)` would be the wrong test.
     #[test]
     fn trampoline_addr_slow_path_rule_is_aarch64_only() {
-        // 2 MiB alignment, the x86-64 default: keeps the old next-page rule.
+        // 2 MiB alignment, the x86-64 default: uses the next-page rule.
         assert_eq!(
             trampoline_addr_for(0x20d_fd0, 0x200000, object::elf::EM_X86_64).unwrap(),
             0x20e_000

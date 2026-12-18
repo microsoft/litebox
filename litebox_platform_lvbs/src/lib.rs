@@ -625,7 +625,7 @@ impl<Host: HostInterface> LinuxKernel<Host> {
         #[cfg(not(test))]
         {
             use crate::mshv::vtl1_mem_layout::get_hvcall_page_start_address;
-            // get_hvcall_page_start_address() now returns a virtual address (two-phase relocation).
+            // Convert the virtual address from get_hvcall_page_start_address() to a physical address.
             let hvcall_phys = <crate::host::LvbsLinuxKernel as crate::mm::MemoryProvider>::va_to_pa(
                 x86_64::VirtAddr::new(get_hvcall_page_start_address()),
             );
