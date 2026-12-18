@@ -18,6 +18,8 @@ const CLOUD_HYPERVISOR: &str = "cloud-hypervisor";
 const PASST: &str = "passt";
 /// passt's socket.
 const NET_SOCKET: &str = "net";
+/// passt's default MTU.
+const PASST_MTU: u16 = 65520;
 /// The guest's MAC address.
 const GUEST_MAC: &str = "52:54:00:12:34:56";
 
@@ -84,7 +86,10 @@ pub(super) fn command(command: &mut Command, vm: &Vm) {
         command.arg("--fs").arg(fs);
     }
     if vm.network {
-        let mut net = OsString::from(format!("vhost_user=true,mac={GUEST_MAC},socket="));
+        // passt drops IPv4 fragments: at its MTU, only UDP datagrams over 65,492 bytes are.
+        let mut net = OsString::from(format!(
+            "vhost_user=true,mac={GUEST_MAC},mtu={PASST_MTU},socket="
+        ));
         net.push(vm.state.device_socket(NET_SOCKET));
         command.arg("--net").arg(net);
     }
