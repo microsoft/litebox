@@ -8,7 +8,7 @@ use core::any::Any;
 use core::sync::atomic::AtomicUsize;
 
 use litebox_broker_protocol::fd::{
-    FdFileOperation, FdIoTarget, FdResponse, FileAttributeOperation, FileTarget, GuestFd,
+    FdFileOperation, FdIoTarget, FdKind, FdResponse, FileAttributeOperation, FileTarget, GuestFd,
 };
 use litebox_broker_protocol::fs::{
     DirectoryRecordBudget, DirectoryTransferError, FileAccessMode, FileError, FileLockOperation,
@@ -32,6 +32,7 @@ use super::errors::{
 use super::resolver::{Context, DirAnchor, PathOutcome, Resolver, ResolverEntry};
 use super::shared_storage::{SharedFileMapping, SharedMapping};
 use crate::object::{ObjectEntry, ObjectRights};
+use crate::pipe::PipeObject;
 use crate::readiness::{ReadinessRegistration, ReadinessSink, ReadinessSource};
 use crate::terminal::TerminalEndpoint;
 use crate::{BrokerError, BrokerProcess, Result};
@@ -164,6 +165,37 @@ pub struct HeldFile {
     pub(super) rights: ObjectRights,
 }
 
+/// A pathname can resolve to a file or to a live pipe endpoint via procfs.
+pub struct Opened(OpenResult);
+
+enum OpenResult {
+    File(HeldFile),
+    Pipe {
+        pipe: PipeObject,
+        rights: ObjectRights,
+    },
+}
+
+impl Opened {
+    fn file(file: File, rights: ObjectRights) -> Self {
+        Self(OpenResult::File(HeldFile { file, rights }))
+    }
+
+    pub(crate) fn into_file(self) -> FileResult<HeldFile> {
+        match self.0 {
+            OpenResult::File(file) => Ok(file),
+            OpenResult::Pipe { .. } => Err(FileError::NoSuchDevice),
+        }
+    }
+
+    fn into_parts(self) -> (ObjectEntry, ObjectRights) {
+        match self.0 {
+            OpenResult::File(HeldFile { file, rights }) => (ObjectEntry::File(file), rights),
+            OpenResult::Pipe { pipe, rights } => (ObjectEntry::Pipe(pipe), rights),
+        }
+    }
+}
+
 /// An object retained while the resolver follows a procfs link.
 pub struct HeldObject(Held);
 
@@ -220,7 +252,7 @@ impl HeldObject {
         flags: OFlags,
         required: ObjectRights,
         controlling_terminal: &dyn Fn() -> Option<Arc<dyn TerminalEndpoint>>,
-    ) -> ServiceResult<HeldFile> {
+    ) -> ServiceResult<Opened> {
         match &self.0 {
             Held::File(held) if !held.rights.contains(required) => {
                 Ok(Err(FileError::AccessNotAllowed))
@@ -229,23 +261,39 @@ impl HeldObject {
                 .file
                 .state
                 .reopen(context, flags, controlling_terminal)?
-                .map(|file| HeldFile {
-                    file,
-                    rights: held.rights,
-                })),
+                .map(|file| Opened::file(file, held.rights))),
             Held::Other { object, rights } => {
                 if flags.contains(OFlags::PATH) && !rights.contains(required) {
                     return Ok(Err(FileError::AccessNotAllowed));
                 }
                 let object = object.read();
+                if let ObjectEntry::Pipe(pipe) = &*object
+                    && !flags.intersects(OFlags::PATH | OFlags::DIRECTORY)
+                {
+                    // Reopening must not grant access to the opposite endpoint.
+                    if !rights.contains(required)
+                        || flags.contains(OFlags::RDWR)
+                        || flags.contains(OFlags::WRONLY) == pipe.is_read_end()
+                    {
+                        return Ok(Err(FileError::AccessNotAllowed));
+                    }
+                    let mut status = FileOpenFlags::NONE;
+                    if flags.contains(OFlags::NONBLOCK) {
+                        status = status | FileOpenFlags::NONBLOCKING;
+                    }
+                    if flags.contains(OFlags::APPEND) {
+                        status = status | FileOpenFlags::APPEND;
+                    }
+                    return Ok(Ok(Opened(OpenResult::Pipe {
+                        pipe: pipe.reopen(status)?,
+                        rights: *rights,
+                    })));
+                }
                 let inode = PathOnlyObject {
                     status: object.non_file_status()?,
                     path: object.non_file_path()?,
                 };
-                Ok(inode.open(flags).map(|file| HeldFile {
-                    file,
-                    rights: *rights,
-                }))
+                Ok(inode.open(flags).map(|file| Opened::file(file, *rights)))
             }
         }
     }
@@ -325,7 +373,7 @@ impl PathOnlyObject {
             return Err(FileError::ComponentNotDirectory);
         }
         if !flags.contains(OFlags::PATH) {
-            // XXX: Reopening pipes for I/O needs an independent endpoint description.
+            // A path-only handle retains no live pipe endpoint to reopen.
             // Linux does not reopen sockets or anonymous inodes for I/O either.
             return Err(FileError::NoSuchDevice);
         }
@@ -557,7 +605,7 @@ impl OpenFile for FifoFile {
 mod private {
     use super::{
         Any, Arc, AtomicUsize, BrokerError, Context, DirAnchor, File, FileAccessMode, FileMode,
-        FileOpenFlags, FileStatus, FileType, HeldFile, ServiceResult, String, TerminalEndpoint,
+        FileOpenFlags, FileStatus, FileType, Opened, ServiceResult, String, TerminalEndpoint,
     };
 
     // `Any` lets an open file find whether the service of the process using it is a view of its own.
@@ -586,7 +634,7 @@ mod private {
             _flags: FileOpenFlags,
             _mode: FileMode,
             _controlling_terminal: &dyn Fn() -> Option<Arc<dyn TerminalEndpoint>>,
-        ) -> ServiceResult<HeldFile> {
+        ) -> ServiceResult<Opened> {
             Err(BrokerError::UnsupportedOperation)
         }
 
@@ -820,7 +868,7 @@ where
         flags: FileOpenFlags,
         mode: FileMode,
         controlling_terminal: &dyn Fn() -> Option<Arc<dyn TerminalEndpoint>>,
-    ) -> ServiceResult<HeldFile> {
+    ) -> ServiceResult<Opened> {
         let oflags = open_flags(access, flags)?;
         let caller = context.caller();
         let context = context.with_service(&*self);
@@ -850,10 +898,7 @@ where
         match outcome {
             PathOutcome::Value(entry) => Ok(self
                 .opened_file(entry, caller, controlling_terminal)?
-                .map(|file| HeldFile {
-                    file,
-                    rights: ObjectRights::all(),
-                })),
+                .map(|file| Opened::file(file, ObjectRights::all()))),
             PathOutcome::Object(object) => object.reopen(
                 context,
                 oflags,
@@ -1483,10 +1528,35 @@ pub fn open(
     mode: FileMode,
     readiness_sink: &Arc<dyn ReadinessSink>,
 ) -> Result<FileResult<ObjectHandle>> {
+    Ok(open_for_fd(
+        process,
+        directory,
+        path,
+        user,
+        access,
+        flags,
+        mode,
+        readiness_sink,
+    )?
+    .map(|(handle, _)| handle))
+}
+
+/// Like [`open`], but also returns the descriptor kind for the newly opened object.
+#[expect(clippy::too_many_arguments, reason = "same arguments as open")]
+pub fn open_for_fd(
+    process: &BrokerProcess,
+    directory: impl Into<PathAnchor>,
+    path: &str,
+    user: FileUser,
+    access: FileAccessMode,
+    flags: FileOpenFlags,
+    mode: FileMode,
+    readiness_sink: &Arc<dyn ReadinessSink>,
+) -> Result<FileResult<(ObjectHandle, FdKind)>> {
     let rights = process.require_object_rights(open_required_rights(access, flags)?)?;
     with_path_anchor(process, directory, path, |directory| {
         let mut reference = process.reserve_object_reference(rights)?;
-        let HeldFile { file, rights } = match process.file_service()?.open(
+        let (object, rights) = match process.file_service()?.open(
             directory,
             path,
             Context::new(user, Caller::new(process)),
@@ -1495,20 +1565,25 @@ pub fn open(
             mode,
             &|| crate::process_group::controlling_terminal(process),
         )? {
-            Ok(file) => file,
+            Ok(opened) => opened.into_parts(),
             Err(error) => return Ok(Err(error)),
         };
-        let readiness = file.watch(reference.handle(), readiness_sink)?;
-        let terminal = file.terminal.clone().filter(|_| {
-            !flags.contains(FileOpenFlags::NO_CONTROLLING_TERMINAL) && readable(access)
-        });
+        let kind = object.transferred_fd_kind().ok_or(BrokerError::Internal)?;
+        let readiness = object.watch(reference.handle(), readiness_sink)?;
+        let terminal = object
+            .as_file()
+            .ok()
+            .and_then(|file| file.terminal.clone())
+            .filter(|_| {
+                !flags.contains(FileOpenFlags::NO_CONTROLLING_TERMINAL) && readable(access)
+            });
         reference.restrict_rights(rights);
-        let handle = reference.commit_with_readiness(ObjectEntry::File(file), readiness)?;
+        let handle = reference.commit_with_readiness(object, readiness)?;
         if let Some(terminal) = terminal {
             // The open succeeds whether or not the session acquires the terminal.
             let _ = crate::process_group::acquire(process, &terminal);
         }
-        Ok(Ok(handle))
+        Ok(Ok((handle, kind)))
     })
 }
 
@@ -1557,6 +1632,10 @@ fn open_held_without_reference(
             mode,
             &|| crate::process_group::controlling_terminal(process),
         )? {
+            Ok(file) => file,
+            Err(error) => return Ok(Err(error)),
+        };
+        let held = match held.into_file() {
             Ok(file) => file,
             Err(error) => return Ok(Err(error)),
         };
@@ -2114,7 +2193,7 @@ pub fn read_link(
 
 // Pending vfork children still resolve procfs as their parent. Use the child's descriptor
 // table for direct stat/readlink lookups until procfs can resolve these as the child.
-// XXX: Only exact `/proc/self/fd/<n>` names are redirected. `/proc/<child pid>/fd/<n>`, paths
+// XXX: Only exact `/proc/self/fd/<n>` and `/dev/fd/<n>` names are redirected. `/proc/<child pid>/fd/<n>`, paths
 // through a descriptor (`/proc/self/fd/<n>/...`), and other procfs lookups still see the parent.
 fn with_proc_fd<T>(
     process: &BrokerProcess,
@@ -2129,16 +2208,19 @@ fn with_proc_fd<T>(
         _ => None,
     }?;
     let relative;
-    let name = if path.starts_with('/') {
-        path.strip_prefix("/proc/self/fd/")?
+    let absolute = if path.starts_with('/') {
+        path
     } else {
         let base = dir
             .map_or_else(|| Ok(Ok(String::from("/"))), |dir| dir.path(process))
             .ok()?
             .ok()?;
         relative = alloc::format!("{}/{path}", base.trim_end_matches('/'));
-        relative.strip_prefix("/proc/self/fd/")?
+        &relative
     };
+    let name = absolute
+        .strip_prefix("/proc/self/fd/")
+        .or_else(|| absolute.strip_prefix("/dev/fd/"))?;
     // Leave the directory itself and anything below an entry to procfs.
     if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
