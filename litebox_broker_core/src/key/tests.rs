@@ -228,3 +228,58 @@ fn updates_respect_keyring_job_and_broker_limits() {
     assert_eq!(add(&other, b"disk", b"1234567"), Ok(third));
     assert_eq!(add(&first, b"disk", b"1234567"), Ok(disk));
 }
+
+#[test]
+fn only_instances_of_the_same_ta_share_a_derived_key() {
+    use litebox_broker_protocol::key::{Kdf, KeyOperation, PERSISTENT_ROOT_KEY_NAME, ProgramId};
+    use litebox_platform::key::software::SoftwareRoots;
+
+    let broker = broker(BrokerCoreLimits::DEFAULT);
+    let roots = SoftwareRoots::new(Some([0x11; 32]), None);
+    broker
+        .core
+        .install_key_provider(Arc::new(roots), None)
+        .unwrap();
+    let first = process(&broker);
+    let second = process(&broker);
+    let ta = |id| KeyScope::Program(ProgramId::Ta { uuid: [id; 16] });
+    let lookup =
+        |scope| super::search(&first, scope, KeyType::Root, PERSISTENT_ROOT_KEY_NAME).unwrap();
+    let root = lookup(ta(1)).unwrap();
+    join_session_keyring(&first, None).unwrap().unwrap();
+    assert_eq!(lookup(SESSION), Err(KeyError::Unavailable));
+    assert_eq!(
+        super::info(&first, SESSION, root).unwrap(),
+        Err(KeyError::Unavailable)
+    );
+    assert_eq!(
+        super::read(&first, root, KeyFormat::Raw, &mut [0; 32]).unwrap(),
+        Err(KeyError::Unavailable)
+    );
+
+    let operation = KeyOperation::Derive {
+        kdf: Kdf::HmacSha256,
+        key_length: 32,
+    };
+    let derive = |process: &BrokerProcess, scope| {
+        let mut output = [0; 32];
+        super::compute(
+            process,
+            scope,
+            root,
+            operation,
+            &3u32.to_le_bytes(),
+            &mut output,
+        )
+        .unwrap()
+        .map(|_| output)
+    };
+    let key = derive(&first, ta(1)).unwrap();
+    assert_eq!(derive(&second, ta(1)).unwrap(), key);
+    assert_eq!(
+        keyring_id(&second, SESSION, false),
+        Ok(Err(KeyError::Unavailable))
+    );
+    assert_ne!(derive(&first, ta(2)).unwrap(), key);
+    assert_eq!(derive(&first, SESSION), Err(KeyError::Unsupported));
+}

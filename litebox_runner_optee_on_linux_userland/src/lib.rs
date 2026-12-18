@@ -122,8 +122,6 @@ pub fn run(cli_args: CliArgs) -> Result<()> {
         litebox_shim_optee::OpteeShimBuilder::new_with_litebox(platform, session_manager, litebox)
             .build();
 
-    platform.initialize_boot_specific_kdf_support();
-
     if cli_args.command_sequence.is_empty() {
         run_ta_with_default_commands(&shim, ldelf_data.as_slice(), prog_data);
     } else {

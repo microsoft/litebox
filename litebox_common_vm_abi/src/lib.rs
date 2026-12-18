@@ -172,10 +172,11 @@
 //! # Trust
 //!
 //! The runner is untrusted: the guest shares its address space and can make
-//! any call. Every call is scoped to the calling process, and identity-bound
-//! results (derived keys) bind to [`StartupInfo::identity`], fixed at process
-//! creation; a process clone has its parent's. An object grants only the
-//! access it was delivered with, and only to the process it was delivered to.
+//! any call. Every call is scoped to the calling process, whose
+//! [`StartupInfo::identity`] is fixed at process creation; a process clone has
+//! its parent's. Key derivation uses the broker's program scope, not this
+//! identity. An object grants only the access it was delivered with, and only
+//! to the process it was delivered to.
 //!
 //! # Broker
 //!
@@ -262,12 +263,6 @@ pub const PAGE_SIZE: u64 = 4096;
 
 /// Largest [`LogRequest::message`].
 pub const MAX_LOG_LEN: u64 = 4096;
-
-/// Largest [`DeriveKeyRequest::context`].
-pub const MAX_KDF_CONTEXT_LEN: u64 = 1024;
-
-/// Length of [`DeriveKeyReply::key`].
-pub const DERIVED_KEY_LEN: usize = 32;
 
 /// Length of [`StartupInfo::identity`].
 pub const IDENTITY_LEN: usize = 32;
@@ -470,8 +465,6 @@ kernel_calls! {
     /// [Threads](crate#threads), and, on the control ring, the
     /// [Broker](crate#broker)'s.
     7 => Futex(FutexRequest) -> FutexReply;
-    /// The key is bound to [`StartupInfo::identity`] and `context`.
-    8 => DeriveKey(DeriveKeyRequest) -> DeriveKeyReply;
     9 => Log(LogRequest) -> ();
     /// Does not return.
     10 => Exit(ExitRequest) -> ();
@@ -810,19 +803,6 @@ impl WireFrame {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout)]
 #[repr(transparent)]
 pub struct BrokerHandshakeFrame(pub WireFrame);
-
-/// `context.len` ≤ [`MAX_KDF_CONTEXT_LEN`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout)]
-#[repr(C)]
-pub struct DeriveKeyRequest {
-    pub context: UserRange,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout)]
-#[repr(C)]
-pub struct DeriveKeyReply {
-    pub key: [u8; DERIVED_KEY_LEN],
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, TryFromBytes, IntoBytes, Immutable, KnownLayout)]
 #[repr(u32)]

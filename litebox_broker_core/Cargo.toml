@@ -26,6 +26,10 @@ zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
 [target.'cfg(target_os = "none")'.dependencies]
 sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
 
+[dev-dependencies]
+litebox_platform = { path = "../litebox_platform", version = "0.1.0", features = ["software-keys"] }
+p384 = { version = "0.13.1", default-features = false, features = ["ecdsa", "pkcs8"] }
+
 [lints]
 workspace = true
 

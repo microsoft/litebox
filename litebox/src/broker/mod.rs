@@ -18,7 +18,9 @@ use litebox_broker_protocol::fs::{
     FileSeekWhence, FileStatus, FileStatusFlags, FileType, FileUser, MAX_FILE_TRANSFER_SIZE,
     MountOperation, OpenFileRequest, PathAnchor, ReadDirectoryResponse, SetFileTimes,
 };
-use litebox_broker_protocol::key::{KeyError, KeyFormat, KeyId, KeyInfo, KeyScope, KeyType};
+use litebox_broker_protocol::key::{
+    KeyError, KeyFormat, KeyId, KeyInfo, KeyOperation, KeyScope, KeyType,
+};
 use litebox_broker_protocol::process::{
     AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest, HostName,
     HostNameKind, HostNames, MAX_CHILD_MEMORY_WRITE_SIZE, MAX_CHILD_OBJECT_DUPLICATES,
@@ -105,6 +107,15 @@ pub(crate) trait KeyControl: Send + Sync {
     fn keyring_id(&self, scope: KeyScope, create: bool) -> KeyControlResult<KeyId>;
 
     fn join_session_keyring(&self, name: Option<&[u8]>) -> KeyControlResult<KeyId>;
+
+    fn compute_with_key(
+        &self,
+        scope: KeyScope,
+        key: KeyId,
+        operation: KeyOperation,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> KeyControlResult<usize>;
 }
 
 /// Local-core access to the negotiated broker control channel.
@@ -940,6 +951,19 @@ where
         };
         let lease = self.acquire_shared_buffer(name.len())?;
         self.request(|local| local.join_session_keyring(Some((lease.sequence(), name))))
+    }
+
+    fn compute_with_key(
+        &self,
+        scope: KeyScope,
+        key: KeyId,
+        operation: KeyOperation,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> KeyControlResult<usize> {
+        self.key_transfer(input.len().max(output.len()), |local, buffer| {
+            local.compute_with_key(scope, key, operation, buffer, input, output)
+        })
     }
 }
 

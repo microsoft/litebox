@@ -12,11 +12,11 @@ ctr = { version = "0.9", default-features = false, features = ["zeroize"] }
 elf = { version = "0.8.0", default-features = false }
 hashbrown = "0.15.2"
 litebox = { path = "../litebox/", version = "0.1.0" }
+litebox_broker_protocol = { path = "../litebox_broker_protocol", version = "0.1.0" }
 litebox_common_linux = { path = "../litebox_common_linux/", version = "0.1.0" }
 litebox_common_optee = { path = "../litebox_common_optee/", version = "0.1.0" }
 litebox_platform = { path = "../litebox_platform", version = "0.1.0" }
 litebox_util_log = { version = "0.1.0", path = "../litebox_util_log" }
-hmac = { version = "0.12", default-features = false }
 num_enum = { version = "0.7.3", default-features = false }
 rangemap = { version = "1.5.1", features = ["const_fn"] }
 once_cell = { version = "1.20.2", default-features = false, features = ["alloc", "race"] }
@@ -27,11 +27,8 @@ thiserror = { version = "2.0.6", default-features = false }
 x509-cert = { version = "0.2.5", default-features = false }
 zerocopy = { version = "0.8", default-features = false, features = ["derive"] }
 zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
-p384 = { version = "0.13.1", default-features = false, features = ["arithmetic", "ecdsa", "pkcs8"] }
-ecdsa = { version = "0.16.9", default-features = false, features = ["signing"] }
 
 [features]
-idks-production = []
 # Also accept raw ELF dynamic TAs; signed TAs still require certificate verification.
 allow-unsigned-dynamic-ta = []
 
@@ -39,6 +36,11 @@ allow-unsigned-dynamic-ta = []
 workspace = true
 
 [dev-dependencies]
+litebox_platform = { path = "../litebox_platform", version = "0.1.0", features = ["software-keys"] }
+litebox_broker_core = { path = "../litebox_broker_core", version = "0.1.0", features = ["test-support"] }
+litebox_broker_host = { path = "../litebox_broker_host", version = "0.1.0" }
+litebox_broker_local = { path = "../litebox_broker_local", version = "0.1.0" }
+litebox_broker_transport = { path = "../litebox_broker_transport", version = "0.1.0" }
 litebox_platform_linux_userland = { path = "../litebox_platform_linux_userland/", version = "0.1.0", default-features = false, features = ["optee_syscall"] }
 sha2 = { version = "0.10", default-features = false, features = ["oid"] }
 x509-cert = { version = "0.2.5", features = ["builder"] }

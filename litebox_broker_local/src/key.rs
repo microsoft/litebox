@@ -3,9 +3,9 @@
 
 use core::mem::DropGuard;
 use litebox_broker_protocol::key::{
-    AddKeyRequest, JoinSessionKeyringRequest, KeyError, KeyFormat, KeyId, KeyInfo, KeyScope,
-    KeyType, MAX_KEY_TRANSFER_SIZE, ReadKeyRequest, SearchKeyRequest, UnlinkKeyRequest,
-    is_valid_key_input, is_valid_key_name,
+    AddKeyRequest, ComputeKeyRequest, JoinSessionKeyringRequest, KeyError, KeyFormat, KeyId,
+    KeyInfo, KeyOperation, KeyScope, KeyType, MAX_KEY_TRANSFER_SIZE, ReadKeyRequest,
+    SearchKeyRequest, UnlinkKeyRequest, is_valid_key_input, is_valid_key_name,
 };
 use litebox_broker_protocol::message::{BrokerOperation, BrokerResult, KeyRequest, KeyResponse};
 use litebox_broker_protocol::shared_buffer::{SHARED_BUFFER_LAYOUT, SharedBufferSequence};
@@ -192,6 +192,51 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         let request = JoinSessionKeyringRequest { name };
         key_request!(self, KeyRequest::JoinSessionKeyring(request), KeyResponse::JoinedSessionKeyring(id) => id)
     }
+
+    /// Input and output share a buffer sized for the larger of the two.
+    ///
+    /// # Panics
+    ///
+    /// Panics on a mismatched or overlong response.
+    pub fn compute_with_key(
+        &self,
+        scope: KeyScope,
+        key: KeyId,
+        operation: KeyOperation,
+        buffer: SharedBufferSequence,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> Result<KeyResult<usize>, Channel::Error> {
+        if output.is_empty()
+            || !valid_key_buffer(buffer, input.len().max(output.len()))
+            || !operation.accepts_input(input.len())
+        {
+            return Ok(Err(KeyError::InvalidArgument));
+        }
+        // Otherwise the broker could write a key into the buffer that this cannot copy out.
+        let needed = operation.min_output_length();
+        if output.len() < needed {
+            return Ok(Err(KeyError::ShortBuffer(u32::try_from(needed).unwrap())));
+        }
+        let request = ComputeKeyRequest {
+            scope,
+            key,
+            operation,
+            input_length: u32::try_from(input.len()).unwrap(),
+            buffer,
+        };
+        self.with_key_buffer(buffer, |shared| {
+            shared.copy_from_slice_at(0, input)?;
+            key_request!(self, KeyRequest::Compute(request), KeyResponse::Computed(length) => {
+                assert!(length <= buffer.length(), "broker reported output longer than its buffer");
+                let Some(output) = output.get_mut(..length as usize) else {
+                    return Ok(Err(KeyError::ShortBuffer(length)));
+                };
+                shared.copy_to_slice_at(0, output)?;
+                output.len()
+            })
+        })
+    }
 }
 
 #[cfg(test)]
@@ -225,7 +270,7 @@ mod tests {
 
     #[test]
     fn invalid_key_lengths_never_reach_the_channel() {
-        use litebox_broker_protocol::key::MAX_KEY_PAYLOAD_SIZE;
+        use litebox_broker_protocol::key::{Kdf, MAX_KEY_PAYLOAD_SIZE};
         use litebox_broker_protocol::shared_buffer::SHARED_BUFFER_SLOT_SIZE;
 
         let local = test_broker_local(FakeControlChannel::new(None, None), noop_shared_memory());
@@ -253,6 +298,12 @@ mod tests {
         let mut output = alloc::vec![0; oversized.length() as usize];
         let read = local.read_key(id, KeyFormat::Raw, oversized, &mut output);
         assert_eq!(read.unwrap(), Err(KeyError::InvalidArgument));
+        let derive = KeyOperation::Derive {
+            kdf: Kdf::HmacSha256,
+            key_length: 1,
+        };
+        let result = local.compute_with_key(scope, id, derive, buffer(1), b"", &mut [0]);
+        assert_eq!(result.unwrap(), Err(KeyError::InvalidArgument));
     }
 
     #[test]

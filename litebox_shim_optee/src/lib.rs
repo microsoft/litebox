@@ -24,6 +24,7 @@ use litebox::{
     shim::ContinueOperation,
     utils::TruncateExt,
 };
+use litebox_broker_protocol::key::{KeyScope, ProgramId};
 use litebox_common_linux::{MapFlags, ProtFlags, errno::Errno, mm::VmemManager};
 use litebox_common_optee::PAGE_SIZE;
 use litebox_common_optee::{
@@ -46,7 +47,10 @@ pub(crate) mod syscalls;
 
 pub mod msg_handler;
 
-pub mod idk;
+/// Deployments accepting unsigned TAs must mark their endorsements as debug.
+pub const ACCEPTS_UNSIGNED_DYNAMIC_TAS: bool = cfg!(feature = "allow-unsigned-dynamic-ta");
+
+mod idk;
 
 pub use loader::elf::ElfLoaderError;
 // Re-export session management types for convenience
@@ -76,7 +80,6 @@ pub trait OpteeShimPlatform:
     + litebox::sync::RawSyncPrimitivesProvider
     + litebox::platform::SystemInfoProvider
     + litebox::platform::ArchSpecificProvider
-    + litebox::platform::DerivedKeyProvider
     + litebox::mm::vmap::VmapManager<{ PAGE_SIZE }>
     + 'static
     + Sized
@@ -94,7 +97,6 @@ where
         + litebox::sync::RawSyncPrimitivesProvider
         + litebox::platform::SystemInfoProvider
         + litebox::platform::ArchSpecificProvider
-        + litebox::platform::DerivedKeyProvider
         + litebox::mm::vmap::VmapManager<{ PAGE_SIZE }>
         + 'static,
     T::Reservations: litebox_common_linux::vmem::LinuxReservationStore<T, PAGE_SIZE>,
@@ -271,7 +273,6 @@ impl<Platform: OpteeShimPlatform> OpteeShimBuilder<Platform> {
             mm: MemoryManager::new(self.platform),
             litebox: self.litebox,
             embedded_ta_uuid_map: embedded_ta_uuid_map(),
-            ta_signing_cert: self.ta_signing_cert,
             ta_signing_key,
             pta_busy: spin::mutex::SpinMutex::new(HashSet::new()),
             log_file: self.log_file,
@@ -297,7 +298,6 @@ struct GlobalState<Platform: OpteeShimPlatform> {
     litebox: litebox::LiteBox<Platform>,
     /// TA binaries embedded in the runner image and shared across shim instances.
     embedded_ta_uuid_map: &'static TaUuidMap,
-    ta_signing_cert: &'static [u8],
     ta_signing_key: Option<TaVerifyKey>,
     /// Tracks which non-concurrent PTAs (i.e., PTAs w/o `TaFlags::CONCURRENT`)
     /// are currently busy. A busy PTA is *rejected* with `TeeResult::Busy`
@@ -322,13 +322,12 @@ impl<Platform: OpteeShimPlatform> GlobalState<Platform> {
         ta_uuid: &TeeUuid,
         ta_bin: Vec<u8>,
     ) -> Option<TaInfo<TaImage>> {
-        let TaInfo { head, ta_svn, elf } = if cfg!(feature = "allow-unsigned-dynamic-ta")
-            && !ta_bin.starts_with(&SHDR_MAGIC.to_le_bytes())
-        {
-            TaInfo::raw(&ta_bin)
-        } else {
-            verify_signed_ta(&ta_bin, self.ta_signing_key.as_ref())
-        }?;
+        let TaInfo { head, ta_svn, elf } =
+            if ACCEPTS_UNSIGNED_DYNAMIC_TAS && !ta_bin.starts_with(&SHDR_MAGIC.to_le_bytes()) {
+                TaInfo::raw(&ta_bin)
+            } else {
+                verify_signed_ta(&ta_bin, self.ta_signing_key.as_ref())
+            }?;
         if head.uuid != *ta_uuid {
             return None;
         }
@@ -548,6 +547,12 @@ pub struct LoadedProgram<Platform: OpteeShimPlatform> {
 }
 
 impl<Platform: OpteeShimPlatform> Task<Platform> {
+    fn key_scope(&self) -> KeyScope {
+        KeyScope::Program(ProgramId::Ta {
+            uuid: self.ta_app_id.to_le_bytes(),
+        })
+    }
+
     /// Handle OP-TEE syscalls
     ///
     /// It dispatches the syscall handling based on the current thread initialization state (ldelf or TA).
@@ -2148,7 +2153,6 @@ mod dynamic_ta_tests {
         }
 
         let shim = builder.with_ta_signing_cert(cert).build();
-        assert_eq!(shim.0.ta_signing_cert, cert);
         assert!(shim.0.ta_signing_key.is_some());
         assert!(
             shim.0

@@ -121,16 +121,17 @@ pub fn run_ta_with_test_commands(
                 "TA exits with error: return_code={:#x}",
                 ctx.rax
             );
-            handle_ta_command_output(&request);
+            handle_ta_command_output(&request, &cmd.expect_outputs);
         }
     }
 }
 
-/// Logs the TA's value and memref outputs.
+/// Logs the TA's outputs and checks any expected memref prefixes.
 ///
 /// Output kinds come from `request.params` and memref buffers from its recorded
 /// placement, not from the TA-writable `UteeParams`.
-fn handle_ta_command_output(request: &TaRequestInfo<PAGE_SIZE>) {
+fn handle_ta_command_output(request: &TaRequestInfo<PAGE_SIZE>, expectations: &[ExpectedOutput]) {
+    let mut memrefs = [const { None }; UteeParams::TEE_NUM_PARAMS];
     let params_address = request
         .ta_params_address()
         .expect("request is loaded into the TA");
@@ -153,7 +154,8 @@ fn handle_ta_command_output(request: &TaRequestInfo<PAGE_SIZE>) {
                     let len =
                         usize::try_from(value_b).map_or(buffer_len, |len| len.min(buffer_len));
                     let ptr = UserConstPtr::<Platform, u8>::from_usize(addr);
-                    let slice = ptr.to_owned_slice(len).unwrap_or_default();
+                    memrefs[idx] = ptr.to_owned_slice(len);
+                    let slice = memrefs[idx].as_deref().unwrap_or_default();
                     if slice.is_empty() {
                         litebox_util_log::info!(
                             idx:% = idx,
@@ -181,6 +183,19 @@ fn handle_ta_command_output(request: &TaRequestInfo<PAGE_SIZE>) {
             _ => {}
         }
     }
+    for expected in expectations {
+        let idx = expected.index;
+        let bytes = memrefs
+            .get(idx)
+            .and_then(Option::as_deref)
+            .unwrap_or_else(|| panic!("no memref output {idx}"));
+        let prefix = TaCommandParamsBase64::decode_base64(&expected.data_prefix_base64);
+        assert!(
+            bytes.starts_with(&prefix),
+            "command {} output {idx}",
+            request.cmd_id
+        );
+    }
 }
 
 /// OP-TEE/TA message command (base64 encoded). It consists of a function ID,
@@ -196,6 +211,14 @@ pub struct TaCommandBase64 {
     args: Vec<TaCommandParamsBase64>,
     #[serde(default)]
     client_identity: Option<ClientIdentityJson>,
+    #[serde(default)]
+    expect_outputs: Vec<ExpectedOutput>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExpectedOutput {
+    index: usize,
+    data_prefix_base64: String,
 }
 
 /// Client identity for an `OpenSession`, parsed from the test JSON.

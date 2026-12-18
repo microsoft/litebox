@@ -70,12 +70,11 @@ use litebox_broker_vm_kernel::{Association, BrokerHandle, PendingRunnerAssociati
 use litebox_common_linux::PtRegs;
 use litebox_common_vm_abi::envelope::Envelope;
 use litebox_common_vm_abi::{
-    ABI_VERSION, CallId, CloneKind, DERIVED_KEY_LEN, DeriveKeyReply, DeriveKeyRequest,
-    IDENTITY_LEN, Image, KernelCall, LogLevel, LogRequest, MAX_IMAGES, MAX_KDF_CONTEXT_LEN,
-    MAX_LOG_LEN, MAX_REQUEST_SIZE, MapReply, MapRequest, Message, PAGE_SIZE, Placement, Populate,
-    Prot, ProtectRequest, RUNNER_MANAGED_MAX, RUNNER_MANAGED_MIN, Registers, ReleaseRequest,
-    Request, RestrictRequest, SetTimerRequest, Sharing, StartupInfo, Status, UnmapRequest,
-    UpcallFlags, UpcallFrame, UpcallKind, UserRange, WallClock,
+    ABI_VERSION, CallId, CloneKind, IDENTITY_LEN, Image, KernelCall, LogLevel, LogRequest,
+    MAX_IMAGES, MAX_LOG_LEN, MAX_REQUEST_SIZE, MapReply, MapRequest, Message, PAGE_SIZE, Placement,
+    Populate, Prot, ProtectRequest, RUNNER_MANAGED_MAX, RUNNER_MANAGED_MIN, Registers,
+    ReleaseRequest, Request, RestrictRequest, SetTimerRequest, Sharing, StartupInfo, Status,
+    UnmapRequest, UpcallFlags, UpcallFrame, UpcallKind, UserRange, WallClock,
 };
 use litebox_platform::time::{Instant as _, TimeProvider as _};
 #[cfg(doc)]
@@ -98,7 +97,7 @@ pub struct ProcessConfig<'a> {
     pub runner: &'a [u8],
     /// At most [`MAX_IMAGES`]; see [`StartupInfo::images`].
     pub images: &'a [&'a [u8]],
-    /// Binds derived keys; the caller is responsible for what it names.
+    /// [`StartupInfo::identity`]; the caller is responsible for what it names.
     pub identity: [u8; IDENTITY_LEN],
     /// [`StartupInfo::clock_khz`]: the frequency of the counter behind the
     /// platform's installed clock source, which must be the same clock.
@@ -876,25 +875,6 @@ enum Flow {
     Stop,
 }
 
-/// HMAC-SHA256 keyed with the platform root key; at most 32 bytes.
-fn hmac_kdf(prk: &[u8], params: litebox::platform::KDFParams) -> Result<(), Status> {
-    use hmac::Mac as _;
-    let mut mac =
-        hmac::Hmac::<sha2::Sha256>::new_from_slice(prk).map_err(|_| Status::Unsupported)?;
-    mac.update(params.context);
-    let tag = mac.finalize().into_bytes();
-    let output = params.output;
-    if output.len() > tag.len() {
-        return Err(Status::Unsupported);
-    }
-    output.copy_from_slice(&tag[..output.len()]);
-    Ok(())
-}
-
-/// Domain separation for [`CallId::DeriveKey`]; changing it changes every
-/// derived key.
-const KDF_LABEL: &[u8] = b"litebox-vm-userland-key-v1\0";
-
 // The stack budget of `Inner::dispatch`'s request buffer.
 const _: () = assert!(MAX_REQUEST_SIZE <= 256);
 
@@ -1148,7 +1128,6 @@ impl Inner {
                 }
                 Err(status) => Flow::Return(Err(status)),
             },
-            Request::DeriveKey(r) => respond(&r, slot, self.derive_key(&r)),
             Request::Log(r) => respond(&r, slot, Self::log(&r)),
             Request::Exit(r) => {
                 self.die(Dead::Exited(r.code));
@@ -1352,30 +1331,6 @@ impl Inner {
         Self::check_wx(r.prot)?;
         self.mappings
             .protect(Self::managed(r.range.start, r.range.len)?, r.prot)
-    }
-
-    fn derive_key(&self, r: &DeriveKeyRequest) -> Result<DeriveKeyReply, Status> {
-        use litebox::platform::DerivedKeyProvider as _;
-        if r.context.len > MAX_KDF_CONTEXT_LEN {
-            return Err(Status::InvalidArgument);
-        }
-        let context = copy_from_user(r.context.start, r.context.len.trunc())?;
-        let mut input = Vec::with_capacity(KDF_LABEL.len() + IDENTITY_LEN + context.len());
-        input.extend_from_slice(KDF_LABEL);
-        input.extend_from_slice(&self.identity);
-        input.extend_from_slice(&context);
-        let mut key = [0u8; DERIVED_KEY_LEN];
-        self.platform
-            .derive_key(
-                Some(hmac_kdf),
-                litebox::platform::KDFParams {
-                    context: &input,
-                    output: &mut key,
-                },
-            )
-            .map_err(|_| Status::Unsupported)?;
-        log::debug!("derived a key for a {}-byte context", context.len());
-        Ok(DeriveKeyReply { key })
     }
 
     fn log(r: &LogRequest) -> Result<(), Status> {

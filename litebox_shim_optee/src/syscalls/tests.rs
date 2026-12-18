@@ -5,20 +5,71 @@ use litebox_platform_linux_userland::LinuxUserland as Platform;
 
 #[must_use]
 pub(crate) fn shim_builder() -> crate::OpteeShimBuilder<Platform> {
+    let (platform, session_manager) = platform_and_session_manager();
+    crate::OpteeShimBuilder::new(platform, session_manager)
+}
+
+fn platform_and_session_manager() -> (
+    &'static Platform,
+    &'static crate::session::SessionManager<Platform>,
+) {
     static PLATFORM: spin::Once<&'static Platform> = spin::Once::new();
     static SESSION_MANAGER: once_cell::race::OnceBox<crate::session::SessionManager<Platform>> =
         once_cell::race::OnceBox::new();
 
-    let platform = *PLATFORM.call_once(|| {
-        let platform = Platform::new();
-        // `compute_with_derived_key` (used by IDKS) needs the boot ID.
-        platform.initialize_boot_specific_kdf_support();
-        platform
-    });
+    let platform = *PLATFORM.call_once(Platform::new);
     let session_manager = SESSION_MANAGER
         .get_or_init(|| alloc::boxed::Box::new(crate::session::SessionManager::new()));
+    (platform, session_manager)
+}
 
-    crate::OpteeShimBuilder::new(platform, session_manager)
+pub(crate) fn key_task() -> crate::Task<Platform> {
+    use alloc::sync::Arc;
+    use litebox_broker_core::key::EndorsementConfig;
+    use litebox_broker_core::test_support::{TestBroker, TestBrokerBuilder};
+    use litebox_broker_core::{CallerCredential, ObjectRights, PolicyEngine};
+    use litebox_broker_host::in_process::InProcessBrokerSetup;
+    use litebox_broker_local::BrokerLocal;
+    use litebox_broker_transport::shared_memory::OnDemandSharedMemory;
+    use litebox_platform::key::software::SoftwareRoots;
+
+    static BROKER: spin::Once<TestBroker> = spin::Once::new();
+    let broker = BROKER.call_once(|| {
+        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
+            ObjectRights::empty(),
+        ))
+        .build()
+        .unwrap();
+        broker
+            .core
+            .install_key_provider(
+                Arc::new(SoftwareRoots::new(Some([0x11; 32]), Some([0x22; 32]))),
+                Some(EndorsementConfig {
+                    isolation_solution: *b"TEST",
+                    signing_cert: &[],
+                    debug: true,
+                }),
+            )
+            .unwrap();
+        broker
+    });
+    let root = broker
+        .create_process(CallerCredential::Unauthenticated)
+        .unwrap();
+    let setup =
+        InProcessBrokerSetup::with_shared_memory(root, Arc::new(OnDemandSharedMemory::new()));
+    let (local, _startup, ()) = BrokerLocal::negotiate(setup, |setup| {
+        let memory = setup.shared_memory();
+        Ok((setup.activate()?, memory, ()))
+    })
+    .unwrap();
+    let (platform, session_manager) = platform_and_session_manager();
+    let litebox = litebox::LiteBox::new_with_broker_local(platform, local);
+    let shim =
+        crate::OpteeShimBuilder::new_with_litebox(platform, session_manager, litebox).build();
+    let mut task = shim.0.new_test_task();
+    task.ta_app_id = litebox_common_optee::TeeUuid::from_bytes(*b"0123456789abcdef");
+    task
 }
 
 pub(crate) fn init_platform() -> crate::Task<Platform> {

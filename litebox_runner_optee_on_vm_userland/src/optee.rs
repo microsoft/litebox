@@ -123,7 +123,6 @@ const SERVING_CALLS: CallSet = CallSet::EMPTY
     .with(CallId::Map)
     .with(CallId::Unmap)
     .with(CallId::Protect)
-    .with(CallId::DeriveKey)
     .with(CallId::Log)
     // The broker's, and the platform's waits (e.g., a TA's `TEE_Wait`).
     .with(CallId::Futex);

@@ -36,6 +36,8 @@ pub mod socket;
 
 #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
 pub mod hybrid_vsock;
+#[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
+pub mod key;
 pub mod random;
 pub mod stdio;
 mod terminal;

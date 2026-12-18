@@ -6,14 +6,17 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use litebox_broker_protocol::key::{
-    KeyError, KeyFormat, KeyId, KeyInfo, KeyScope, KeyType, MAX_KEY_READ_SIZE, is_valid_key_input,
+    ATTESTATION_KEY_NAME, KEY_USAGE_SIZE, Kdf, KeyError, KeyFormat, KeyId, KeyInfo, KeyOperation,
+    KeyScope, KeyType, MAX_KEY_READ_SIZE, PER_BOOT_ROOT_KEY_NAME, PERSISTENT_ROOT_KEY_NAME,
+    ProgramId, TA_ATTRIBUTES_SIZE, TaAttributes, is_valid_derivation, is_valid_key_input,
     is_valid_key_name,
 };
+use litebox_platform::key::{DerivedKeyProvider, RootKey};
 use spin::{Mutex, Once};
 use zeroize::Zeroizing;
 
 use crate::id::{IdAllocator, MAX_ALLOCATED_ID};
-use crate::{BrokerCoreLimits, BrokerError, BrokerProcess, Result, quota};
+use crate::{BrokerCore, BrokerCoreLimits, BrokerError, BrokerProcess, Result, job::Job, quota};
 
 pub type KeyResult<T> = core::result::Result<T, KeyError>;
 
@@ -40,43 +43,50 @@ struct KeyObject {
     name: Vec<u8>,
     payload: Zeroizing<Vec<u8>>,
     lease: KeyLease,
+    /// System keys stay with the platform and have no readable payload.
+    system: Option<SystemKey>,
 }
 
 struct KeyLease {
     id: KeyId,
     ids: Arc<Mutex<IdAllocator>>,
     total: Arc<AtomicU64>,
-    job_bytes: Arc<AtomicU64>,
+    /// System keys have no owning job and carry no byte charge.
+    job_bytes: Option<Arc<AtomicU64>>,
     bytes: u64,
 }
 
 impl KeyLease {
-    fn new(process: &BrokerProcess) -> Result<Self> {
+    fn new(core: &BrokerCore, job: Option<&Job>) -> Result<Self> {
         const _: () = assert!(MAX_ALLOCATED_ID <= i32::MAX.cast_unsigned());
-        let core = &process.core;
         let id = core.key_ids.lock().allocate()?;
         Ok(Self {
             id: KeyId::new(id).ok_or(BrokerError::Internal)?,
             ids: Arc::clone(&core.key_ids),
             total: Arc::clone(&core.key_bytes),
-            job_bytes: Arc::clone(&process.job.key_bytes),
+            job_bytes: job.map(|job| Arc::clone(&job.key_bytes)),
             bytes: 0,
         })
     }
 
     fn release(&self, bytes: u64) {
         self.total.fetch_sub(bytes, Ordering::Relaxed);
-        self.job_bytes.fetch_sub(bytes, Ordering::Relaxed);
+        if let Some(job) = &self.job_bytes {
+            job.fetch_sub(bytes, Ordering::Relaxed);
+        }
     }
 
     fn resize(&mut self, bytes: u64, limits: &BrokerCoreLimits) -> bool {
         if bytes > self.bytes {
+            let Some(job) = &self.job_bytes else {
+                return false;
+            };
             let extra = bytes - self.bytes;
-            if !quota::try_add(&self.job_bytes, extra, limits.max_key_bytes_per_job) {
+            if !quota::try_add(job, extra, limits.max_key_bytes_per_job) {
                 return false;
             }
             if !quota::try_add(&self.total, extra, limits.max_total_key_bytes) {
-                self.job_bytes.fetch_sub(extra, Ordering::Relaxed);
+                job.fetch_sub(extra, Ordering::Relaxed);
                 return false;
             }
         } else if bytes < self.bytes {
@@ -94,10 +104,129 @@ impl Drop for KeyLease {
     }
 }
 
+#[derive(Clone, Copy)]
+enum SystemKey {
+    Root(RootKey),
+    Attestation,
+}
+
+impl SystemKey {
+    const ALL: [Self; 3] = [
+        Self::Root(RootKey::Persistent),
+        Self::Root(RootKey::PerBoot),
+        Self::Attestation,
+    ];
+
+    fn key_type(self) -> KeyType {
+        match self {
+            Self::Root(_) => KeyType::Root,
+            Self::Attestation => KeyType::Asymmetric,
+        }
+    }
+
+    fn name(self) -> &'static [u8] {
+        match self {
+            Self::Root(RootKey::Persistent) => PERSISTENT_ROOT_KEY_NAME,
+            Self::Root(RootKey::PerBoot) => PER_BOOT_ROOT_KEY_NAME,
+            Self::Attestation => ATTESTATION_KEY_NAME,
+        }
+    }
+}
+
+/// Deployment claims the broker includes in every endorsement.
+pub struct EndorsementConfig {
+    pub isolation_solution: [u8; 4],
+    /// DER certificate of the key that signs runtime-loaded images, or empty.
+    pub signing_cert: &'static [u8],
+    /// Whether the deployment may run debuggable or unverified code.
+    pub debug: bool,
+}
+
+pub(crate) struct SystemKeys {
+    provider: Arc<dyn DerivedKeyProvider>,
+    endorsement: Option<EndorsementConfig>,
+    public_key: Once<[u8; attestation::PUBLIC_KEY_LEN]>,
+    keyring: Arc<Keyring>,
+}
+
+impl SystemKeys {
+    fn info(&self, key: SystemKey) -> KeyResult<KeyInfo> {
+        let overhead = match key {
+            SystemKey::Root(root) if self.provider.can_derive(root) => 0,
+            SystemKey::Root(_) => return Err(KeyError::Unavailable),
+            SystemKey::Attestation => {
+                self.public_key()?;
+                self.endorsement()?.overhead()
+            }
+        };
+        Ok(KeyInfo {
+            key_type: key.key_type(),
+            size: 0,
+            endorsement_overhead: u32::try_from(overhead).map_err(|_| KeyError::InvalidArgument)?,
+        })
+    }
+
+    fn endorsement(&self) -> KeyResult<&EndorsementConfig> {
+        self.endorsement.as_ref().ok_or(KeyError::Unavailable)
+    }
+
+    fn find(&self, matches: impl Fn(&KeyObject) -> bool) -> Option<(KeyId, SystemKey)> {
+        self.keyring
+            .keys
+            .lock()
+            .iter()
+            .find_map(|key| matches(key).then_some((key.lease.id, key.system?)))
+    }
+}
+
+impl BrokerCore {
+    /// Returns `PolicyDenied` if the system keyring is already installed.
+    pub fn install_key_provider(
+        &self,
+        provider: Arc<dyn DerivedKeyProvider>,
+        endorsement: Option<EndorsementConfig>,
+    ) -> Result<()> {
+        let mut keys = Vec::new();
+        keys.try_reserve_exact(SystemKey::ALL.len())
+            .map_err(|_| BrokerError::OutOfMemory)?;
+        for system in SystemKey::ALL {
+            keys.push(KeyObject {
+                name: try_copy(system.name())?,
+                payload: Zeroizing::default(),
+                lease: KeyLease::new(self, None)?,
+                system: Some(system),
+            });
+        }
+        let keyring = Arc::new(Keyring {
+            keys: Mutex::new(keys),
+            ..Keyring::default()
+        });
+        let mut installed = false;
+        self.system_keys.call_once(|| {
+            installed = true;
+            SystemKeys {
+                provider,
+                endorsement,
+                public_key: Once::new(),
+                keyring,
+            }
+        });
+        if installed {
+            Ok(())
+        } else {
+            Err(BrokerError::PolicyDenied)
+        }
+    }
+
+    fn system_keys(&self) -> KeyResult<&SystemKeys> {
+        self.system_keys.get().ok_or(KeyError::Unavailable)
+    }
+}
+
 impl Keyring {
     fn id(&self, process: &BrokerProcess) -> Result<KeyId> {
         let lease = self.id.try_call_once(|| {
-            let mut lease = KeyLease::new(process)?;
+            let mut lease = KeyLease::new(&process.core, Some(&process.job))?;
             let bytes = self.name.as_ref().map_or(0, Vec::len) as u64;
             if !lease.resize(bytes, &process.core.limits) {
                 return Err(BrokerError::ResourceExhausted);
@@ -159,6 +288,21 @@ pub fn search(
     key_type: KeyType,
     name: &[u8],
 ) -> Result<KeyResult<KeyId>> {
+    if let KeyScope::Program(_) = scope {
+        process
+            .core
+            .policy
+            .authorize_key_access(process.caller_credential)?;
+        return Ok(process.core.system_keys().and_then(|system| {
+            let (id, key) = system
+                .find(|key| {
+                    key.system.is_some_and(|own| own.key_type() == key_type) && key.name == name
+                })
+                .ok_or(KeyError::Unavailable)?;
+            system.info(key)?;
+            Ok(id)
+        }));
+    }
     let ring = match keyring(process, scope, false)? {
         Ok(ring) => ring,
         Err(error) => return Ok(Err(error)),
@@ -219,7 +363,7 @@ pub fn add(
     if keys.len() >= limits.max_keys_per_keyring.min(MAX_READABLE_KEYS) {
         return Ok(Err(KeyError::NoSpace));
     }
-    let mut lease = KeyLease::new(process)?;
+    let mut lease = KeyLease::new(&process.core, Some(&process.job))?;
     if !lease.resize(charge, limits) {
         return Ok(Err(KeyError::NoSpace));
     }
@@ -229,6 +373,7 @@ pub fn add(
         lease,
         name: try_copy(name)?,
         payload,
+        system: None,
     });
     Ok(Ok(id))
 }
@@ -240,6 +385,18 @@ fn find(keys: &[KeyObject], id: KeyId) -> KeyResult<&KeyObject> {
 }
 
 pub fn info(process: &BrokerProcess, scope: KeyScope, id: KeyId) -> Result<KeyResult<KeyInfo>> {
+    if let KeyScope::Program(_) = scope {
+        process
+            .core
+            .policy
+            .authorize_key_access(process.caller_credential)?;
+        return Ok(process.core.system_keys().and_then(|system| {
+            let (_, key) = system
+                .find(|key| key.lease.id == id)
+                .ok_or(KeyError::Unavailable)?;
+            system.info(key)
+        }));
+    }
     Ok(keyring(process, scope, false)?.and_then(|ring| {
         let keys = ring.keys.lock();
         let (key_type, size) = if ring.has_id(id) {
@@ -250,6 +407,7 @@ pub fn info(process: &BrokerProcess, scope: KeyScope, id: KeyId) -> Result<KeyRe
         Ok(KeyInfo {
             key_type,
             size: u32::try_from(size).map_err(|_| KeyError::InvalidArgument)?,
+            endorsement_overhead: 0,
         })
     }))
 }
@@ -364,6 +522,65 @@ pub fn join_session_keyring(
     Ok(Ok(id))
 }
 
+pub fn compute(
+    process: &BrokerProcess,
+    scope: KeyScope,
+    key: KeyId,
+    operation: KeyOperation,
+    input: &[u8],
+    output: &mut [u8],
+) -> Result<KeyResult<usize>> {
+    process
+        .core
+        .policy
+        .authorize_key_access(process.caller_credential)?;
+    // TODO: As with `FileUser`, the broker trusts the shim to supply the TA UUID and attributes.
+    // Can a broker-held user credential identify the TA for derivation and endorsement,
+    // or do we need a separate program identity?
+    let KeyScope::Program(ProgramId::Ta { uuid }) = scope else {
+        return Ok(Err(KeyError::Unsupported));
+    };
+    Ok(process.core.system_keys().and_then(|system| {
+        let (_, key) = system
+            .find(|own| own.lease.id == key)
+            .ok_or(KeyError::Unavailable)?;
+        match (key, operation) {
+            (
+                SystemKey::Root(root),
+                KeyOperation::Derive {
+                    kdf: Kdf::HmacSha256,
+                    key_length,
+                },
+            ) => {
+                if !is_valid_derivation(input.len(), usize::from(key_length)) {
+                    return Err(KeyError::InvalidArgument);
+                }
+                let output = output
+                    .get_mut(..usize::from(key_length))
+                    .ok_or(KeyError::ShortBuffer(u32::from(key_length)))?;
+                // TODO: Separate OP-TEE's HUK context construction from generic derivation.
+                // Preserve `usage || uuid || rest` so existing TAs derive the same keys.
+                let (usage, rest) = input.split_at(KEY_USAGE_SIZE as usize);
+                let info = [usage, &uuid, rest].concat();
+                system
+                    .provider
+                    .derive_hmac_sha256(root, &info, output)
+                    .map_err(|_| KeyError::Unavailable)?;
+                Ok(output.len())
+            }
+            (SystemKey::Attestation, KeyOperation::Endorse(framing)) => {
+                let (attributes, data) = input
+                    .split_first_chunk::<TA_ATTRIBUTES_SIZE>()
+                    .ok_or(KeyError::InvalidArgument)?;
+                let attributes =
+                    TaAttributes::from_bytes(attributes).ok_or(KeyError::InvalidArgument)?;
+                system.endorse(framing, &uuid, &attributes, data, output)
+            }
+            _ => Err(KeyError::Unsupported),
+        }
+    }))
+}
+
 fn try_copy(bytes: &[u8]) -> Result<Vec<u8>> {
     let mut copy = Vec::new();
     copy.try_reserve_exact(bytes.len())
@@ -371,6 +588,8 @@ fn try_copy(bytes: &[u8]) -> Result<Vec<u8>> {
     copy.extend_from_slice(bytes);
     Ok(copy)
 }
+
+mod attestation;
 
 #[cfg(test)]
 mod tests;

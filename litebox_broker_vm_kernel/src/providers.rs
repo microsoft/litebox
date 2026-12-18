@@ -1,8 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! The broker core's providers: hardware randomness, timers, `/dev` (standard
-//! streams from the runner's [`StdioProvider`], `null`, `urandom`),
+//! The broker core's providers: hardware randomness, persistent keys, timers,
+//! `/dev` (standard streams from the runner's [`StdioProvider`], `null`, `urandom`),
 //! optionally, a root over a tar, host directories ([`Share`]s' binds),
 //! read-only or writable, over FUSE, sockets, and kernel shared memory for
 //! files and segments ([`KernelMemoryProvider`]).
@@ -35,6 +35,7 @@ use litebox_broker_core::{
 use litebox_broker_protocol::process::PidNamespaceOptions;
 use litebox_platform_vm_kernel::VmKernel;
 use litebox_platform_vm_kernel::mm::shared_memory::Reaper;
+use litebox_platform_vm_kernel::providers::PlatformRootKeys;
 
 /// The HAL's hardware CSPRNG as the broker's randomness.
 struct HardwareRandom(litebox_hal::rng::Hardware);
@@ -203,6 +204,8 @@ pub(crate) fn core(
         Some(Arc::clone(&shared_memory)),
     )
     .unwrap_or_else(|error| panic!("broker core: {error:?}"));
+    core.install_key_provider(Arc::new(PlatformRootKeys), None)
+        .unwrap_or_else(|error| panic!("key provider: {error:?}"));
     let pid_namespace = PidNamespace::with_options(&core, pid_namespace)
         .unwrap_or_else(|error| panic!("PID namespace: {error:?}"));
     let fs = file_service(&shared_memory, root, pod_archive, shares, stdio, random);

@@ -72,10 +72,6 @@ const AT_FDCWD: usize = (litebox_common_linux::AT_FDCWD as isize).cast_unsigned(
 /// This implements the main [`litebox::platform::Provider`] trait, i.e., implements all platform
 /// traits.
 pub struct LinuxUserland {
-    /// If [`Self::initialize_boot_specific_kdf_support`] has been run, this is set to a value that
-    /// is persistent across multiple process executions, however, it is ephemeral across true
-    /// reboots.
-    boot_id: std::sync::OnceLock<Vec<u8>>,
     /// Receives the host shared objects that the broker delivers, once the runner installs it.
     shared_objects: std::sync::OnceLock<shared_objects::SharedObjectChannel>,
     /// Reads the broker's clocks once the host clocks turn out to be unreadable, see
@@ -123,7 +119,6 @@ impl LinuxUserland {
         register_exception_handlers();
 
         let platform = Self {
-            boot_id: std::sync::OnceLock::new(),
             shared_objects: std::sync::OnceLock::new(),
             broker_clocks: std::sync::OnceLock::new(),
             vdso_clock_needs_syscall: AtomicBool::new(false),
@@ -148,7 +143,6 @@ impl LinuxUserland {
         }
 
         Box::leak(Box::new(Self {
-            boot_id: std::sync::OnceLock::new(),
             shared_objects: std::sync::OnceLock::new(),
             broker_clocks: std::sync::OnceLock::new(),
             vdso_clock_needs_syscall: AtomicBool::new(false),
@@ -231,32 +225,6 @@ impl LinuxUserland {
             GUEST_TLS_MODE_UNCONFIGURED => panic!("guest TLS mode is not configured"),
             _ => unreachable!("invalid guest TLS mode"),
         }
-    }
-
-    /// Initializes support for KDFs by using boot-specific uniqueness.
-    ///
-    /// NOTE: The boot-specific uniqueness is NOT secure against an adversary with code execution or
-    /// file read permissions on the host file system, since other processes on the same system can
-    /// also derive the exact same keys.
-    ///
-    /// # Panics
-    ///
-    /// Panics if some standard Linux kernel-provided files are not available/accessible.
-    ///
-    /// Panics if run more than once on the same platform instance.
-    pub fn initialize_boot_specific_kdf_support(&self) {
-        let parsed: Vec<u8> = std::fs::read("/proc/sys/kernel/random/boot_id")
-            .unwrap()
-            .trim_ascii()
-            .split(|&x| x == b'-')
-            .flat_map(|chunk| {
-                chunk
-                    .chunks(2)
-                    .map(|t| u8::from_str_radix(str::from_utf8(t).unwrap(), 16).unwrap())
-            })
-            .collect();
-        assert_eq!(parsed.len(), 16);
-        self.boot_id.set(parsed).unwrap();
     }
 
     #[allow(
@@ -2535,59 +2503,6 @@ unsafe fn interrupt_signal_handler(
     #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     let callback = interrupt_callback;
     set_signal_return(context, callback, 0, 0, 0, 0);
-}
-
-impl litebox::platform::DerivedKeyProvider for LinuxUserland {
-    fn derive_key<E>(
-        &self,
-        shim_kdf: Option<fn(&[u8], litebox::platform::KDFParams) -> Result<(), E>>,
-        params: litebox::platform::KDFParams,
-    ) -> Result<(), litebox::platform::DerivedKeyError<E>> {
-        let Some(boot_id) = self.boot_id.get() else {
-            return Err(litebox::platform::DerivedKeyError::UnsupportedRebootPersistentKey);
-        };
-        match shim_kdf {
-            None => {
-                // TODO: Ideally, we'd use something like argon2 or such here to support more shims,
-                // but for now, we just return an error.
-                Err(litebox::platform::DerivedKeyError::ShimKDFRequired)
-            }
-            Some(shim_kdf) => {
-                // We trust the shim in this platform, since it is in the same trust boundary as us.
-                // Thus (unlike some other platforms) we do not need to manually hide the "key", and
-                // can just run the KDF as-is.
-                //
-                // Our key is actually just the boot ID itself.
-                Ok(shim_kdf(boot_id, params)?)
-            }
-        }
-    }
-
-    fn compute_with_derived_key<E, const KEY_LEN: usize>(
-        &self,
-        root: litebox::platform::RootKey,
-        shim_kdf: fn(&[u8], litebox::platform::KDFParams) -> Result<(), E>,
-        key_context: &[u8],
-        op: fn(&[u8], litebox::platform::ComputeParams) -> Result<(), E>,
-        params: litebox::platform::ComputeParams,
-    ) -> Result<(), litebox::platform::DerivedKeyError<E>> {
-        // Only per-boot keys: the boot ID changes on every reboot.
-        if root != litebox::platform::RootKey::PerBoot {
-            return Err(litebox::platform::DerivedKeyError::UnsupportedRebootPersistentKey);
-        }
-        let Some(boot_id) = self.boot_id.get() else {
-            return Err(litebox::platform::DerivedKeyError::UnsupportedPerBootKey);
-        };
-        let mut key = [0u8; KEY_LEN];
-        shim_kdf(
-            boot_id,
-            litebox::platform::KDFParams {
-                context: key_context,
-                output: &mut key,
-            },
-        )?;
-        Ok(op(&key, params)?)
-    }
 }
 
 /// Dummy `VmapManager`.

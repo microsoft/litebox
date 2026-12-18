@@ -1,9 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! Thread-local storage and key derivation.
+//! Thread-local storage and the platform root key.
 
 use crate::{VmKernel, per_cpu::with_per_cpu_variables};
+use litebox_platform::key::{DerivedKeyError, DerivedKeyProvider, RootKey, software};
 
 pub const PRK_LEN: usize = 32;
 
@@ -46,37 +47,24 @@ pub fn set_platform_root_key(key: &[u8; PRK_LEN]) {
     assert!(installed, "the platform root key is already set");
 }
 
-impl litebox::platform::DerivedKeyProvider for VmKernel {
-    fn derive_key<E>(
-        &self,
-        kdf: Option<fn(&[u8], litebox::platform::KDFParams) -> Result<(), E>>,
-        params: litebox::platform::KDFParams,
-    ) -> Result<(), litebox::platform::DerivedKeyError<E>> {
-        let Some(prk) = PRK_ONCE.get() else {
-            return Err(litebox::platform::DerivedKeyError::UnsupportedRebootPersistentKey);
-        };
-        match kdf {
-            None => Err(litebox::platform::DerivedKeyError::ShimKDFRequired),
-            Some(kdf) => Ok(kdf(prk, params)?),
-        }
+/// The VM kernel has no per-boot root, so it cannot provide an attestation key.
+pub struct PlatformRootKeys;
+
+impl DerivedKeyProvider for PlatformRootKeys {
+    fn can_derive(&self, root: RootKey) -> bool {
+        root == RootKey::Persistent && PRK_ONCE.get().is_some()
     }
 
-    fn compute_with_derived_key<E, const KEY_LEN: usize>(
+    fn derive_hmac_sha256(
         &self,
-        root: litebox::platform::RootKey,
-        _shim_kdf: fn(&[u8], litebox::platform::KDFParams) -> Result<(), E>,
-        _key_context: &[u8],
-        _op: fn(&[u8], litebox::platform::ComputeParams) -> Result<(), E>,
-        _params: litebox::platform::ComputeParams,
-    ) -> Result<(), litebox::platform::DerivedKeyError<E>> {
-        // No per-boot root key, and reboot-persistent keys are only exposed via `derive_key`.
-        Err(match root {
-            litebox::platform::RootKey::Persistent => {
-                litebox::platform::DerivedKeyError::UnsupportedRebootPersistentKey
-            }
-            litebox::platform::RootKey::PerBoot => {
-                litebox::platform::DerivedKeyError::UnsupportedPerBootKey
-            }
-        })
+        root: RootKey,
+        context: &[u8],
+        output: &mut [u8],
+    ) -> Result<(), DerivedKeyError> {
+        if root != RootKey::Persistent {
+            return Err(DerivedKeyError::Unavailable);
+        }
+        let prk = PRK_ONCE.get().ok_or(DerivedKeyError::Unavailable)?;
+        software::derive_hmac_sha256(prk, context, output)
     }
 }

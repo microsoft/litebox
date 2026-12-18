@@ -4,11 +4,21 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+ecdsa = { version = "0.16.9", default-features = false, features = ["signing"], optional = true }
+hmac = { version = "0.12", default-features = false, optional = true }
+p384 = { version = "0.13.1", default-features = false, features = ["ecdsa", "pkcs8"], optional = true }
+sha2 = { version = "0.10", default-features = false, optional = true }
+zeroize = { version = "1.8", default-features = false, optional = true }
 arrayvec = { version = "0.7.6", default-features = false, optional = true }
 litebox_util_log = { version = "0.1.0", path = "../litebox_util_log", optional = true }
 spin = { version = "0.9.8", default-features = false, features = ["mutex", "once", "spin_mutex"], optional = true }
+thiserror = { version = "2.0.6", default-features = false }
+
+[target.'cfg(target_os = "none")'.dependencies]
+sha2 = { version = "0.10", default-features = false, optional = true, features = ["force-soft"] }
 
 [features]
+software-keys = ["dep:ecdsa", "dep:hmac", "dep:p384", "dep:sha2", "dep:zeroize"]
 lock_tracing = ["dep:arrayvec", "dep:litebox_util_log", "dep:spin"]
 
 [lints]

@@ -13,8 +13,8 @@ use crate::fs::{
     WriteFileResponse,
 };
 use crate::key::{
-    AddKeyRequest, JoinSessionKeyringRequest, KeyError, KeyId, KeyInfo, KeyScope, ReadKeyRequest,
-    SearchKeyRequest, UnlinkKeyRequest,
+    AddKeyRequest, ComputeKeyRequest, JoinSessionKeyringRequest, KeyError, KeyId, KeyInfo,
+    KeyScope, ReadKeyRequest, SearchKeyRequest, UnlinkKeyRequest,
 };
 use crate::process::{
     AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest,
@@ -117,6 +117,7 @@ impl BrokerOperation {
                 KeyRequest::Search(SearchKeyRequest { buffer, .. })
                 | KeyRequest::Add(AddKeyRequest { buffer, .. })
                 | KeyRequest::Read(ReadKeyRequest { buffer, .. })
+                | KeyRequest::Compute(ComputeKeyRequest { buffer, .. })
                 | KeyRequest::JoinSessionKeyring(JoinSessionKeyringRequest { name: Some(buffer) }),
             )
             | Self::File(
@@ -302,6 +303,7 @@ wire_enum! {
         /// `create` applies only to the implicit session keyring, never an explicit ID.
         KeyringId { scope: KeyScope, create: bool },
         JoinSessionKeyring(JoinSessionKeyringRequest),
+        Compute(ComputeKeyRequest),
     }
 }
 
@@ -527,6 +529,8 @@ wire_enum! {
         Cleared,
         KeyringId(KeyId),
         JoinedSessionKeyring(KeyId),
+        /// Length written at the start of the request's buffer.
+        Computed(u32),
         Failed(KeyError),
     }
 }
