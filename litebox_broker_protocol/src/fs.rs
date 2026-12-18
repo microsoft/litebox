@@ -881,8 +881,7 @@ impl DirectoryTransferError {
 
 /// Encodes directory entries for one fs shared-buffer transfer.
 ///
-/// Allocation failures are reported as [`DirectoryPayloadError::TooLarge`] for
-/// compatibility with the original codec API.
+/// Allocation failures are reported as [`DirectoryPayloadError::TooLarge`].
 pub fn encode_directory_entries(
     entries: &[FileDirectoryEntry],
 ) -> Result<Vec<u8>, DirectoryPayloadError> {
@@ -926,8 +925,7 @@ pub fn encode_directory_entries_chunk(
 
 /// Decodes directory entries from one fs shared-buffer transfer.
 ///
-/// Allocation failures are reported as [`DirectoryPayloadError::TooLarge`] for
-/// compatibility with the original codec API.
+/// Allocation failures are reported as [`DirectoryPayloadError::TooLarge`].
 pub fn decode_directory_entries(
     payload: &[u8],
 ) -> Result<Vec<FileDirectoryEntry>, DirectoryPayloadError> {

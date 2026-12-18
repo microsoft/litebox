@@ -741,16 +741,10 @@ pub struct ReservedRegions {
 ///   `max_vaddr - min_vaddr` span) is **not** required to be page-aligned.
 ///   The kernel rounds the original `mmap` allocation up to a whole number
 ///   of pages, so the actual mapped region extends to
-///   `(mapping_ptr + mapping_len).next_multiple_of(PAGE_SIZE)`. The tail
-///   slice is computed in page units: release everything from the first
-///   page strictly after `aligned_ptr + len` to that page-aligned end.
-///
-/// Prior to this helper, callers used `(aligned_ptr + len, mapping_end -
-/// (aligned_ptr + len))` directly as the tail `munmap` args. Whenever
-/// `len` ended mid-page (e.g. node.js's prebuilt linux-x64 binary has a
-/// PT_LOAD span of `0x6403D68`), the kernel rejected the `munmap` with
-/// `EINVAL`, surfacing as `execve` → `ENOEXEC` for any guest fork+exec
-/// of node.
+///   `(mapping_ptr + mapping_len).next_multiple_of(PAGE_SIZE)`. Round
+///   `aligned_ptr + len` up to a page boundary before unmapping the tail
+///   through the end of the mapping: `munmap` fails with `EINVAL` if its
+///   start address is not page-aligned.
 pub fn compute_reserved_regions(
     mapping_ptr: usize,
     mapping_len: usize,
@@ -879,12 +873,9 @@ mod reserve_regions_tests {
         }
     }
 
-    /// With `align == PAGE_SIZE` the over-allocation slack is zero so the
-    /// old formula's `if end != mapping_end` check happened to skip the
-    /// `munmap` entirely — even though `end` was non-page-aligned. The new
-    /// helper reaches the same "no tail trim" conclusion the right way:
-    /// `tail_start = end.next_multiple_of(PAGE_SIZE)` equals the
-    /// page-rounded mapping end.
+    /// With `align == PAGE_SIZE` there is no over-allocation slack, so the
+    /// requested end and the mapping end round up to the same page boundary
+    /// and no tail trim is needed.
     #[test]
     fn node_align_page_size_no_tail_trim_needed() {
         let mapping_ptr = 0x4000_0000;
@@ -898,46 +889,27 @@ mod reserve_regions_tests {
         assert_page_aligned(&r);
     }
 
-    /// Stronger version of the node case: non-page-aligned `len` with a
-    /// larger `align`, so the trailing slack actually does require a tail
-    /// `munmap`. Under the old formula, the tail munmap start was
-    /// `aligned_ptr + len` (non-page-aligned) and the kernel rejected it.
-    /// Under the helper, the tail start is rounded up to the next page.
+    /// When the requested range ends mid-page and the reservation has
+    /// trailing slack, the tail trim starts at the next page boundary.
     #[test]
     fn non_page_aligned_len_with_large_align_trims_page_aligned_tail() {
         let align = 0x20_0000_usize; // 2 MiB
         let len = NODE_LEN; // ends at 0xD68 within a page
         let mapping_len = len + (align - PAGE_SIZE);
-        let mapping_ptr = 0x4000_0000_usize; // page-aligned but not 2 MiB-aligned
-
-        // Old formula tail args.
-        let old_aligned_ptr = mapping_ptr.next_multiple_of(align);
-        let old_end = old_aligned_ptr + len;
-        let old_mapping_end = mapping_ptr + mapping_len;
-        let old_tail_size = old_mapping_end - old_end;
-        assert_ne!(
-            old_end % PAGE_SIZE,
-            0,
-            "old tail start would be non-page-aligned (the EINVAL trigger)",
-        );
-        assert_eq!(
-            old_tail_size % PAGE_SIZE,
-            0,
-            "old tail size happened to be page-aligned",
-        );
+        let mapping_ptr = 0x4000_0000_usize; // already 2 MiB-aligned
 
         let r = compute_reserved_regions(mapping_ptr, mapping_len, len, align);
-        assert_eq!(r.aligned_ptr, old_aligned_ptr);
+        assert_eq!(r.aligned_ptr, mapping_ptr);
         let (tail_start, tail_size) = r.tail_unmap.expect("tail trim expected with large align");
         // Tail covers everything from the page after the requested end to
         // the page-rounded end of the actual reservation.
         let page_end = (r.aligned_ptr + len).next_multiple_of(PAGE_SIZE);
-        let mapping_end_aligned = old_mapping_end.next_multiple_of(PAGE_SIZE);
+        let mapping_end_aligned = (mapping_ptr + mapping_len).next_multiple_of(PAGE_SIZE);
         assert_eq!(tail_start, page_end);
         assert_eq!(tail_size, mapping_end_aligned - tail_start);
         // The page that contains the last byte of the reserved range stays
         // mapped (the caller still owns up to byte `aligned_ptr + len`).
-        assert!(tail_start >= r.aligned_ptr + len);
+        assert!(tail_start > r.aligned_ptr + len);
         assert_page_aligned(&r);
     }
 
