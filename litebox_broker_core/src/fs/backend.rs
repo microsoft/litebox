@@ -223,16 +223,17 @@ pub trait Backend: Send + Sync + Any {
         handle: DirHandle,
     ) -> Result<Vec<DirEntry>, ReadDirError>;
 
-    /// Look up the single entry `name` at `dir`, as [`Self::list_dir_at`] would report it.
+    /// Look up one child without consuming `dir`, opening the child, or following symlinks.
+    /// Return `None` for a missing entry and propagate lookup failures.
     ///
-    /// The default implementation scans the full listing; backends that can find one entry more
-    /// cheaply should override it.
-    fn lookup_at(&self, dir: &DirHandle, name: &str) -> Result<Option<DirEntry>, ReadDirError> {
-        Ok(self
-            .list_dir_at(Caller::default(), dir.clone())?
-            .into_iter()
-            .find(|entry| entry.name == name))
-    }
+    /// For an open directory, use [`Self::walking_dir_at`] to borrow its current location.
+    /// This is a backend metadata query, not a substitute for authorized path resolution.
+    fn lookup_at(
+        &self,
+        caller: Caller<'_>,
+        dir: &ResolvedDir<'_>,
+        name: &str,
+    ) -> Result<Option<DirEntry>, WalkError>;
 
     /// Read at `offset` into the start of `buf` (see [`crate::transfer`]), returning the number of
     /// bytes read.
@@ -462,6 +463,32 @@ pub trait Backend: Send + Sync + Any {
         let _ = (dir, read_only);
         Err(OpenError::NotSupported)
     }
+}
+
+/// Single-name lookup for backends that can cheaply duplicate a walking directory.
+pub(super) fn lookup_by_resolution<'a>(
+    backend: &'a dyn Backend,
+    caller: Caller<'_>,
+    parent: ResolvedDir<'a>,
+    name: &str,
+) -> Result<Option<DirEntry>, WalkError> {
+    let Resolution::Found(target) = backend
+        .resolve(caller, parent, &[name], &|_| Ok(()))
+        .map_err(|e| e.error)?
+    else {
+        return Ok(None);
+    };
+    let status = backend
+        .resolved_status(caller, &target)
+        .map_err(|error| match error {
+            FileStatusError::PathError(error) => WalkError::PathError(error),
+            FileStatusError::ClosedFd | FileStatusError::Io => WalkError::Io,
+        })?;
+    Ok(Some(DirEntry {
+        name: name.into(),
+        file_type: status.file_type,
+        ino_info: Some(status.node_info),
+    }))
 }
 
 /// Concrete handle types used by a backend.

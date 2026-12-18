@@ -142,6 +142,15 @@ impl<B: Backend> Backend for ReadOnly<B> {
         self.inner.parent_dir(caller, dir)
     }
 
+    fn lookup_at(
+        &self,
+        caller: Caller<'_>,
+        dir: &ResolvedDir<'_>,
+        name: &str,
+    ) -> Result<Option<DirEntry>, WalkError> {
+        self.inner.lookup_at(caller, dir, name)
+    }
+
     fn check_search_permission(&self, dir: &ResolvedDir<'_>) -> Result<(), WalkError> {
         self.inner.check_search_permission(dir)
     }
@@ -165,10 +174,6 @@ impl<B: Backend> Backend for ReadOnly<B> {
         handle: DirHandle,
     ) -> Result<Vec<DirEntry>, ReadDirError> {
         self.inner.list_dir_at(caller, handle)
-    }
-
-    fn lookup_at(&self, dir: &DirHandle, name: &str) -> Result<Option<DirEntry>, ReadDirError> {
-        self.inner.lookup_at(dir, name)
     }
 
     fn read(

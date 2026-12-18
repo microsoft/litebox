@@ -21,12 +21,12 @@ use super::backend::{
     HandleRef, LinkTarget, PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile,
     ResolvedTarget, SeekBehavior,
 };
-use super::errors::open_to_walk_error;
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MapSharedError, MkdirError, OpenError, PathError,
     ReadDirError, ReadError, RenameError, ResolutionError, RmdirError, SymlinkError, SyncError,
     TruncateError, UnlinkError, WalkError, WriteError,
 };
+use super::errors::{open_to_walk_error, walk_error_or};
 use super::inode_allocator::{InodeAllocator, InodeAllocators};
 use super::procfs::ProcFs;
 use super::shared_storage::{SharedFile, SharedFileLimit, SharedFileMemoryProvider};
@@ -866,11 +866,11 @@ impl<Platform: RawSyncPrimitivesProvider> Composer<Platform> {
     }
 
     /// Returns child names from mount paths only; mounted backend contents are not inspected.
-    fn immediate_mount_children(&self, path: &[String]) -> Vec<String> {
+    fn immediate_mount_children(&self, path: &[String]) -> Vec<&str> {
         let mut children = vec![];
         for (_, mount) in self.initialized_mounts() {
             if path.len() < mount.path.len() && mount.path.starts_with(path) {
-                let child = mount.path[path.len()].clone();
+                let child = mount.path[path.len()].as_str();
                 if !children.contains(&child) {
                     children.push(child);
                 }
@@ -879,15 +879,19 @@ impl<Platform: RawSyncPrimitivesProvider> Composer<Platform> {
         children
     }
 
+    fn mount_entry(name: &str) -> DirEntry {
+        DirEntry {
+            name: name.to_string(),
+            file_type: FileType::Directory,
+            // TODO(jayb): set up proper inode info for these
+            ino_info: None,
+        }
+    }
+
     fn list_mount_children(&self, path: &[String]) -> Vec<DirEntry> {
         self.immediate_mount_children(path)
             .into_iter()
-            .map(|name| DirEntry {
-                name,
-                file_type: FileType::Directory,
-                // TODO(jayb): set up proper inode info for these
-                ino_info: None,
-            })
+            .map(Self::mount_entry)
             .collect()
     }
 
@@ -897,6 +901,30 @@ impl<Platform: RawSyncPrimitivesProvider> Composer<Platform> {
             entries.push(child);
         }
         entries
+    }
+
+    fn mounted_dir_status(
+        &self,
+        caller: Caller<'_>,
+        backend: &dyn Backend,
+        dir: &ResolvedDir<'_>,
+        path: &[String],
+        mut status: FileStatus,
+    ) -> Result<FileStatus, FileStatusError> {
+        if status.link_count > 1 {
+            for name in self.immediate_mount_children(path) {
+                let child = backend
+                    .lookup_at(caller, dir, name)
+                    .map_err(walk_error_or(FileStatusError::Io))?;
+                if !child.is_some_and(|entry| entry.file_type == FileType::Directory) {
+                    status.link_count = status
+                        .link_count
+                        .checked_add(1)
+                        .ok_or(FileStatusError::Io)?;
+                }
+            }
+        }
+        Ok(status)
     }
 
     fn exact_mount_root(
@@ -945,7 +973,7 @@ impl<Platform: RawSyncPrimitivesProvider> Composer<Platform> {
             owner: UserInfo::ROOT,
             node_info,
             times: None,
-            link_count: 1,
+            link_count: 2 + self.immediate_mount_children(path).len() as u64,
             blksize: super::DEFAULT_DIRECTORY_SIZE,
         }
     }
@@ -1407,6 +1435,32 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
             .map_err(open_to_walk_error)
     }
 
+    fn lookup_at(
+        &self,
+        caller: Caller<'_>,
+        dir: &ResolvedDir<'_>,
+        name: &str,
+    ) -> Result<Option<DirEntry>, WalkError> {
+        let (path, mounted) = match &dir.get_typed::<Self>().inner {
+            ComposerWalkingDirHandleInner::Virtual { path } => (path, None),
+            ComposerWalkingDirHandleInner::Mounted {
+                path,
+                mount_index,
+                target: ResolvedTarget::Dir(dir),
+            } => (path, Some((*mount_index, dir))),
+            ComposerWalkingDirHandleInner::Mounted { .. } => {
+                return Err(PathError::ComponentNotADirectory.into());
+            }
+        };
+        if self.immediate_mount_children(path).contains(&name) {
+            return Ok(Some(Self::mount_entry(name)));
+        }
+        match mounted {
+            Some((index, dir)) => self.backend(index).lookup_at(caller, dir, name),
+            None => Ok(None),
+        }
+    }
+
     fn check_search_permission(&self, dir: &ResolvedDir<'_>) -> Result<(), WalkError> {
         match &dir.get_typed::<Self>().inner {
             ComposerWalkingDirHandleInner::Mounted {
@@ -1590,10 +1644,27 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
                 ComposerDirHandleInner::Mounted {
                     mount_index,
                     handle,
-                    ..
-                } => self
-                    .backend(*mount_index)
-                    .status(caller, HandleRef::Dir(handle)),
+                    path,
+                } => {
+                    let mount = self.initialized_mount(*mount_index);
+                    let status = mount.backend().status(caller, HandleRef::Dir(handle))?;
+                    if status.link_count <= 1 || !self.has_nested_mount(mount) {
+                        return Ok(status);
+                    }
+                    let (dir, route) = mount
+                        .backend()
+                        .walking_dir_with_path(handle)
+                        .map_err(walk_error_or(FileStatusError::Io))?;
+                    let route = Self::route_from_backend_path(mount, route)
+                        .map_err(walk_error_or(FileStatusError::Io))?;
+                    self.mounted_dir_status(
+                        caller,
+                        mount.backend(),
+                        &dir,
+                        route.as_deref().unwrap_or(path),
+                        status,
+                    )
+                }
             },
         }
     }
@@ -1649,8 +1720,15 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
                 ComposerWalkingDirHandleInner::Mounted {
                     mount_index,
                     target,
-                    ..
-                } => self.backend(*mount_index).resolved_status(caller, target),
+                    path,
+                } => {
+                    let backend = self.backend(*mount_index);
+                    let status = backend.resolved_status(caller, target)?;
+                    let ResolvedTarget::Dir(dir) = target else {
+                        return Err(PathError::ComponentNotADirectory.into());
+                    };
+                    self.mounted_dir_status(caller, backend, dir, path, status)
+                }
             },
         }
     }
@@ -2056,6 +2134,81 @@ mod tests {
                 Err(MountError::InvalidMountPath),
             );
         }
+    }
+
+    #[test]
+    fn directory_links_count_only_children_added_by_mounts() {
+        let composer = Composer::<TestPlatform>::builder()
+            .mount("/", InMem::<TestPlatform>::new)
+            .build()
+            .unwrap();
+        let caller = Caller::default();
+        let root = composer
+            .open_dir(composer.root(caller).unwrap(), OFlags::PATH)
+            .unwrap();
+        let check_root = |expected| {
+            let held = composer.status(caller, HandleRef::Dir(&root)).unwrap();
+            let resolved = composer
+                .resolved_status(caller, &ResolvedTarget::Dir(composer.root(caller).unwrap()))
+                .unwrap();
+            assert_eq!(held.link_count, expected);
+            assert_eq!(resolved.link_count, expected);
+        };
+        check_root(2);
+        composer.mount("/dev", InMem::<TestPlatform>::new).unwrap();
+        check_root(3);
+        composer
+            .mount("/virtual/a", InMem::<TestPlatform>::new)
+            .unwrap();
+        composer
+            .mount("/virtual/b", InMem::<TestPlatform>::new)
+            .unwrap();
+        check_root(4);
+        let Resolution::Found(dir) = composer
+            .resolve(
+                caller,
+                composer.root(caller).unwrap(),
+                &["virtual"],
+                &|_| Ok(()),
+            )
+            .unwrap()
+        else {
+            panic!("expected virtual directory");
+        };
+        assert_eq!(
+            composer.resolved_status(caller, &dir).unwrap().link_count,
+            4
+        );
+    }
+
+    #[test]
+    fn mounts_over_existing_directories_do_not_add_links() {
+        use crate::fs::resolver::Resolver;
+        use crate::fs::tar_ro::TarRo;
+
+        let fs = Resolver::<TestPlatform, _>::new(
+            Composer::<TestPlatform>::builder()
+                .mount("/", |allocator| {
+                    TarRo::new(include_bytes!("test.tar").as_slice().into(), allocator)
+                })
+                .mount("/bar", InMem::<TestPlatform>::new)
+                .mount("/foo", InMem::<TestPlatform>::new)
+                .mount("/dev", InMem::<TestPlatform>::new)
+                .build()
+                .unwrap(),
+        );
+        let root = fs
+            .open(UserInfo::ROOT, None, "/", OFlags::PATH, Mode::empty())
+            .unwrap();
+        let status = fs.file_status(UserInfo::ROOT, None, "/", true).unwrap();
+        // The archive already counts bar/, but not the file foo or the missing dev.
+        assert_eq!(status.link_count, 5);
+        assert_eq!(
+            fs.handle_status(Caller::default(), &root)
+                .unwrap()
+                .link_count,
+            5
+        );
     }
 
     #[test]

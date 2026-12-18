@@ -165,7 +165,7 @@ mod file_type {
 impl TryFrom<&litebox_broker_protocol::fs::FileStatus> for Stat64 {
     type Error = errno::Errno;
 
-    /// LiteBox files have no link counts or flags: report one link and zero flags.
+    /// LiteBox files have no flags: report zero flags.
     fn try_from(status: &litebox_broker_protocol::fs::FileStatus) -> Result<Self, Self::Error> {
         use litebox_broker_protocol::fs::FileType;
         let kind = match status.file_type {
@@ -182,6 +182,7 @@ impl TryFrom<&litebox_broker_protocol::fs::FileStatus> for Stat64 {
             // dev_t and the 32-bit rdev are truncated like XNU's `stat`.
             dev: litebox::utils::TruncateExt::<u32>::trunc(status.node_info.dev).cast_signed(),
             mode: kind | (status.mode.bits() & 0o7777),
+            // TODO: Convert status.link_count to Darwin's link count with overflow checking.
             nlink: 1,
             ino: status.node_info.ino,
             uid: status.owner.user,

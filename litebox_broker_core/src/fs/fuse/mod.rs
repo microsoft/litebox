@@ -912,6 +912,25 @@ where
         Ok(parent.map(|node| DirHandle::from_typed::<Self>(FuseDirHandle { node, open: None })))
     }
 
+    fn lookup_at(
+        &self,
+        _caller: Caller<'_>,
+        dir: &ResolvedDir<'_>,
+        name: &str,
+    ) -> Result<Option<super::DirEntry>, WalkError> {
+        match self.lookup_attr(&dir.get_typed::<Self>().node, name) {
+            Ok(attr) => Ok(
+                mode_to_file_type(attr.mode).map(|file_type| super::DirEntry {
+                    name: name.into(),
+                    file_type,
+                    ino_info: Some(self.node_info(attr.ino)),
+                }),
+            ),
+            Err(Error::Remote(ENOENT)) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     fn check_search_permission(&self, dir: &ResolvedDir<'_>) -> Result<(), WalkError> {
         const X_OK: u32 = 1;
         Ok(self.client.access(dir.get_typed::<Self>().node.id, X_OK)?)

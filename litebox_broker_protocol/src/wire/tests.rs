@@ -1405,7 +1405,7 @@ fn response_codec_round_trips_all_variants() {
                 ino: u64::MAX,
                 rdev: Some(NonZeroU64::MAX)
             },
-            link_count: 1,
+            link_count: u64::MAX,
             blksize: u64::MAX,
             times: Some(FileTimestamps {
                 accessed: FileTimestamp {
@@ -1612,7 +1612,7 @@ fn response_codec_round_trips_all_variants() {
             Err(WireError::WrongMessagePhase)
         );
     }
-    assert_eq!(maximum_encoded_size, 108);
+    assert_eq!(maximum_encoded_size, 1 + BrokerResponse::MAX_SIZE);
 }
 
 #[test]

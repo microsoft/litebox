@@ -108,6 +108,18 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Read + transport::
         })
     }
 
+    fn dir_entry(&self, name: String, qid: fcall::Qid) -> super::DirEntry {
+        super::DirEntry {
+            name,
+            file_type: qid_type_to_file_type(qid.typ),
+            ino_info: Some(super::NodeInfo {
+                dev: self.device_id,
+                ino: qid.path,
+                rdev: None,
+            }),
+        }
+    }
+
     /// Tie a freshly obtained `fid` to this backend's client, so that it is clunked once the last
     /// handle referring to it goes away.
     fn own(&self, fid: client::Fid<Platform>) -> Arc<OwnedFid<Platform, T>> {
@@ -666,6 +678,25 @@ where
             }))
     }
 
+    fn lookup_at(
+        &self,
+        _caller: Caller<'_>,
+        dir: &ResolvedDir<'_>,
+        name: &str,
+    ) -> Result<Option<super::DirEntry>, WalkError> {
+        let walk = match self.client.walk(&dir.get_typed::<Self>().fid.fid, &[name]) {
+            Ok(walk) => walk,
+            Err(Error::Remote(ENOENT)) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        drop(walk.fid.map(|fid| self.own(fid)));
+        Ok(walk
+            .wqids
+            .into_iter()
+            .next()
+            .map(|qid| self.dir_entry(name.into(), qid)))
+    }
+
     fn check_search_permission(&self, dir: &ResolvedDir<'_>) -> Result<(), WalkError> {
         let fid = self
             .client
@@ -740,14 +771,8 @@ where
                 // have the resolver handle only cases where it is not handled by the backend?
                 !matches!(&*entry.name, b"." | b"..")
             })
-            .map(|entry| super::DirEntry {
-                name: String::from_utf8_lossy(&entry.name).into_owned(),
-                file_type: qid_type_to_file_type(entry.qid.typ),
-                ino_info: Some(super::NodeInfo {
-                    dev: self.device_id,
-                    ino: entry.qid.path,
-                    rdev: None,
-                }),
+            .map(|entry| {
+                self.dir_entry(String::from_utf8_lossy(&entry.name).into_owned(), entry.qid)
             })
             .collect())
     }

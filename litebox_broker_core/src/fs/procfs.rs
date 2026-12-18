@@ -517,6 +517,16 @@ impl Backend for ProcFs {
         }
     }
 
+    fn lookup_at(
+        &self,
+        caller: Caller<'_>,
+        dir: &ResolvedDir<'_>,
+        name: &str,
+    ) -> Result<Option<DirEntry>, WalkError> {
+        let parent = Self::resolved_dir(dir.get_typed::<Self>().clone());
+        super::backend::lookup_by_resolution(self, caller, parent, name)
+    }
+
     fn check_search_permission(&self, _dir: &ResolvedDir<'_>) -> Result<(), WalkError> {
         Ok(())
     }

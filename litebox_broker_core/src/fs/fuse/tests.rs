@@ -1183,6 +1183,44 @@ fn test_fuse_sync() {
 }
 
 #[test]
+fn overlay_can_look_up_children_without_reading_the_lower_directory() {
+    use crate::fs::in_mem::InMem;
+    use crate::fs::overlay::Overlay;
+
+    let server = Server::shared(Config {
+        failing_opendir: Some(("searchable", EACCES)),
+        failing_lookup: Some(("denied", EACCES)),
+        ..Config::default()
+    });
+    let dir = server.lock().unwrap().export_dir.path().join("searchable");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("file"), b"data").unwrap();
+    std::os::unix::fs::symlink("file", dir.join("link")).unwrap();
+    let allocators = InodeAllocators::new();
+    let fs = Resolver::<TestPlatform, _>::new(Overlay::<TestPlatform>::new(
+        InMem::<TestPlatform>::new(allocators.next()),
+        connect_with(&server, allocators.next()).unwrap(),
+        allocators.next(),
+    ));
+    let status = |path| fs.file_status(crate::fs::UserInfo::ROOT, None, path, false);
+    assert_eq!(status("/searchable/file").unwrap().size, 4);
+    assert_eq!(
+        status("/searchable/link").unwrap().file_type,
+        FileType::SymbolicLink
+    );
+    assert_err!(
+        status("/searchable/missing"),
+        FileStatusError::PathError(PathError::NoSuchFileOrDirectory)
+    );
+    assert_err!(
+        status("/searchable/denied"),
+        FileStatusError::PathError(PathError::NoSearchPerms)
+    );
+    drop(fs);
+    server.lock().unwrap().assert_clean();
+}
+
+#[test]
 fn overlay_held_directory_matches_lookup_after_failed_rmdir() {
     use crate::fs::UserInfo;
     use crate::fs::in_mem::{InMem, InitialNode};

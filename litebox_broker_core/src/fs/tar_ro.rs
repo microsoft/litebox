@@ -327,7 +327,12 @@ impl super::backend::Backend for TarRo {
             .collect())
     }
 
-    fn lookup_at(&self, dir: &DirHandle, name: &str) -> Result<Option<DirEntry>, ReadDirError> {
+    fn lookup_at(
+        &self,
+        _caller: Caller<'_>,
+        dir: &ResolvedDir<'_>,
+        name: &str,
+    ) -> Result<Option<DirEntry>, WalkError> {
         Ok(self.tar_index.dirs[dir.get_typed::<Self>().idx]
             .children
             .get_key_value(name)

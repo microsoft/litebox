@@ -721,6 +721,14 @@ impl LocalFs {
         })
     }
 
+    fn dir_entry(&self, name: &str, metadata: &fs::Metadata, path: &Path) -> Option<DirEntry> {
+        Some(DirEntry {
+            name: name.to_owned(),
+            file_type: host_file_type(metadata).ok()?,
+            ino_info: Some(self.node(metadata, path)),
+        })
+    }
+
     fn node(&self, metadata: &fs::Metadata, path: &Path) -> NodeInfo {
         let identity = identity(metadata, path);
         let mut identities = self
@@ -1068,6 +1076,24 @@ impl Backend for LocalFs {
         }))
     }
 
+    fn lookup_at(
+        &self,
+        _caller: Caller<'_>,
+        dir: &ResolvedDir<'_>,
+        name: &str,
+    ) -> Result<Option<DirEntry>, WalkError> {
+        guard_path_operations!(self, Err(WalkError::Io));
+        let dir = dir.get_typed::<Self>();
+        self.check_walked_dir(dir, WalkError::Io)?;
+        let location = match dir.location.pin_child(name) {
+            Ok(location) => location,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(walk_error(error)),
+        };
+        let metadata = location.metadata().map_err(walk_error)?;
+        Ok(self.dir_entry(name, &metadata, location.as_ref()))
+    }
+
     fn check_search_permission(&self, dir: &ResolvedDir<'_>) -> Result<(), WalkError> {
         guard_path_operations!(self, Err(WalkError::Io));
         let dir = dir.get_typed::<Self>();
@@ -1197,14 +1223,9 @@ impl Backend for LocalFs {
                 continue;
             };
             // `DirEntry::metadata` does not follow symlinks.
-            let Ok(file_type) = host_file_type(&metadata) else {
-                continue;
-            };
-            result.push(DirEntry {
-                name: text.to_owned(),
-                file_type,
-                ino_info: Some(self.node(&metadata, &entry.path())),
-            });
+            if let Some(entry) = self.dir_entry(text, &metadata, &entry.path()) {
+                result.push(entry);
+            }
         }
         // std's listing (glibc's readdir) reports a removed directory as empty instead of failing,
         // and only an empty directory can be removed.

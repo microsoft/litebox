@@ -4553,18 +4553,16 @@ mod overlay {
 
         fs.rmdir(super::ROOT, None, "/bar").unwrap();
         fs.mkdir(super::ROOT, None, "/bar", ALL_PERMS).unwrap();
-        assert_ne!(
-            fs.file_status(super::ROOT, None, "/bar", true)
-                .unwrap()
-                .node_info,
-            expected.node_info
-        );
+        let recreated = fs.file_status(super::ROOT, None, "/bar", true).unwrap();
+        assert_ne!(recreated.node_info, expected.node_info);
+        assert_eq!(recreated.link_count, 2);
         for dir in &held {
             assert!(matches!(
                 fs.handle_path(Caller::default(), dir, &fs),
                 Err(WalkError::PathError(PathError::NoSuchFileOrDirectory))
             ));
             let status = fs.handle_status(Caller::default(), dir).unwrap();
+            assert_eq!(status.link_count, 0);
             assert_eq!(status.mode, expected.mode);
             assert_eq!(status.node_info, expected.node_info);
             let status = fs.file_status(USER, Some(dir.anchor()), ".", true).unwrap();

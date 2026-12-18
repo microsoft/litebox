@@ -641,9 +641,10 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
 
     fn lookup_at(
         &self,
-        dir: &super::backend::DirHandle,
+        _caller: Caller<'_>,
+        dir: &ResolvedDir<'_>,
         name: &str,
-    ) -> Result<Option<DirEntry>, ReadDirError> {
+    ) -> Result<Option<DirEntry>, WalkError> {
         Ok(dir
             .get_typed::<Self>()
             .dir

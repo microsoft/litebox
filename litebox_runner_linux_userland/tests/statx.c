@@ -53,10 +53,6 @@ static void seed_test_file(void) {
     TEST_ASSERT(close(fd) == 0, "close test file");
 }
 
-static void cleanup_test_file(void) {
-    (void)unlink(test_file_path);
-}
-
 static void test_absolute_happy_path(void) {
     struct statx sx;
     expect_statx(AT_FDCWD, test_file_path, 0, STATX_BASIC_STATS, &sx,
@@ -71,14 +67,14 @@ static void test_at_empty_path_fd(void) {
     int fd = openat(AT_FDCWD, test_file_path, O_RDONLY);
     TEST_ASSERT(fd >= 0, "openat for AT_EMPTY_PATH");
     struct statx sx;
-    memset(&sx, 0, sizeof(sx));
-    int rc = raw_statx(fd, "", AT_EMPTY_PATH, STATX_BASIC_STATS, &sx);
-    int saved = errno;
-    TEST_ASSERT(close(fd) == 0, "close AT_EMPTY_PATH fd");
-    errno = saved;
-    TEST_ASSERT(rc == 0, "statx AT_EMPTY_PATH on fd");
+    expect_statx(fd, "", AT_EMPTY_PATH, STATX_BASIC_STATS, &sx, "statx AT_EMPTY_PATH on fd");
     TEST_ASSERT((sx.stx_mode & S_IFMT) == S_IFREG, "stx_mode regular via AT_EMPTY_PATH");
     TEST_ASSERT(sx.stx_size == TEST_CONTENT_LEN, "size via AT_EMPTY_PATH on fd");
+    TEST_ASSERT((sx.stx_mask & STATX_NLINK) && sx.stx_nlink == 1, "file has one link");
+    TEST_ASSERT(unlink(test_file_path) == 0, "unlink test file");
+    expect_statx(fd, "", AT_EMPTY_PATH, STATX_NLINK, &sx, "statx after unlink");
+    TEST_ASSERT((sx.stx_mask & STATX_NLINK) && sx.stx_nlink == 0, "file has no remaining links");
+    TEST_ASSERT(close(fd) == 0, "close AT_EMPTY_PATH fd");
 }
 
 static void test_at_empty_path_cwd(void) {
@@ -124,14 +120,13 @@ int main(void) {
     test_file_path = test_path("statx_test_file");
     seed_test_file();
     test_absolute_happy_path();
-    test_at_empty_path_fd();
     test_at_empty_path_cwd();
     test_enoent();
     test_enoent_empty_path_no_flag();
     test_ebadf();
     test_einval_reserved_mask();
     test_einval_bad_flag();
-    cleanup_test_file();
+    test_at_empty_path_fd();
     printf("All statx tests passed.\n");
     return 0;
 }
