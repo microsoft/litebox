@@ -705,6 +705,7 @@ impl Backend for Devices {
                     DeviceDirHandle::Pts => self.pts_inode,
                 },
                 link_count: match h.get_typed::<Self>() {
+                    // The root's only subdirectory, `pts`, adds a third link via `pts/..`.
                     DeviceDirHandle::Root => 3,
                     DeviceDirHandle::Pts => 2,
                 },

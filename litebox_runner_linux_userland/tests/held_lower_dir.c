@@ -26,6 +26,15 @@ int main(int argc, char **argv) {
     expect_errno(fstatat(fd, "entry", &st, 0), ENOENT, "unlinked entry is gone");
     expect_sync(dir, "sync held directory after unlink");
     expect_sync(file, "sync unlinked file");
+
+    int replacement = openat(fd, "entry", O_CREAT | O_EXCL | O_RDWR, 0600);
+    TEST_ASSERT(replacement >= 0, "recreate entry");
+    TEST_ASSERT(fstat(file, &st) == 0 && st.st_nlink == 0,
+                "reusing the name leaves the original file unlinked");
+    TEST_ASSERT(fstat(replacement, &st) == 0 && st.st_nlink == 1,
+                "replacement has one link");
+    TEST_ASSERT(close(replacement) == 0 && unlinkat(fd, "entry", 0) == 0, "remove replacement");
+
     TEST_ASSERT(rmdir(argv[1]) == 0, "remove directory");
     expect_sync(unsynced, "sync removed directory");
     expect_errno(fstatat(fd, "entry", &st, 0), ENOENT, "removed directory stays empty");

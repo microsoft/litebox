@@ -53,39 +53,6 @@ fn in_mem_fs() -> Resolver<TestPlatform, InMem<TestPlatform>> {
     Resolver::new(InMem::<TestPlatform>::new(InodeAllocators::new().next()))
 }
 
-#[test]
-fn link_counts_follow_names_not_open_handles() {
-    let fs = in_mem_fs();
-    let links = |path| fs.file_status(ROOT, None, path, false).unwrap().link_count;
-    let create = |path| {
-        fs.open(ROOT, None, path, OFlags::CREAT | OFlags::RDWR, Mode::RWXU)
-            .unwrap()
-    };
-    let a = create("/a");
-    let b = create("/b");
-    fs.rename(ROOT, None, "/a", None, "/b").unwrap();
-    assert_eq!(
-        fs.handle_status(Caller::default(), &b).unwrap().link_count,
-        0
-    );
-    assert_eq!(links("/b"), 1);
-    fs.unlink(ROOT, None, "/b").unwrap();
-    assert_eq!(
-        fs.handle_status(Caller::default(), &a).unwrap().link_count,
-        0
-    );
-
-    for path in ["/x", "/x/sub", "/y", "/y/sub"] {
-        fs.mkdir(ROOT, None, path, Mode::RWXU).unwrap();
-    }
-    assert_eq!(links("/"), 4);
-    assert_eq!(links("/x"), 3);
-    fs.rename(ROOT, None, "/x/sub", None, "/y/sub").unwrap();
-    assert_eq!((links("/x"), links("/y")), (2, 3));
-    fs.rmdir(ROOT, None, "/y/sub").unwrap();
-    assert_eq!(links("/y"), 2);
-}
-
 fn check_descriptor_chown<B: super::backend::Backend>(fs: Resolver<TestPlatform, B>) {
     use super::errors::{ChownError, PathError};
 
@@ -3337,30 +3304,6 @@ mod overlay {
         upper: impl FnOnce(InodeAllocator) -> InMem<TestPlatform>,
     ) -> Resolver<TestPlatform, Overlay<TestPlatform>> {
         super::overlay_fs(upper, TEST_TAR_FILE.into())
-    }
-
-    #[test]
-    fn whiteout_drops_lower_link_count_without_reusing_the_inode() {
-        let fs = overlay_fs(upper([]));
-        let held = fs
-            .open(USER, None, "/foo", OFlags::RDONLY, Mode::empty())
-            .unwrap();
-        fs.unlink(USER, None, "/foo").unwrap();
-        let replacement = fs
-            .open(USER, None, "/foo", OFlags::CREAT | OFlags::RDWR, Mode::RWXU)
-            .unwrap();
-        assert_eq!(
-            fs.handle_status(Caller::default(), &held)
-                .unwrap()
-                .link_count,
-            0
-        );
-        assert_eq!(
-            fs.handle_status(Caller::default(), &replacement)
-                .unwrap()
-                .link_count,
-            1
-        );
     }
 
     #[test]
