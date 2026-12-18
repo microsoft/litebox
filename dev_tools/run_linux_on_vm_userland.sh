@@ -70,7 +70,8 @@
 #   hosted_dedicated: the runs in hosted_dedicated.json, with the socket policy
 #     hosted_dedicated.policy.txt. Runs with `"host_servers": true` (their
 #     consecutive ports as arguments) get servers at the gateway from
-#     broker_test_servers, which must pass too: under Cloud Hypervisor only.
+#     broker_test_servers, which must pass too: under Cloud Hypervisor only,
+#     whose network device must have its MTU (see below).
 #   hosted_init: a boot each of hosted_init.json's programs, as litebox.init:
 #     an ordinary process 1 (debug kernels only) unless `as_init`, with
 #     `kernel_args`, if any; its console must contain
@@ -97,7 +98,9 @@
 # Under Cloud Hypervisor, the VMs run in a network namespace of the run's own,
 # made with (passwordless) sudo, where a TAP device has the guest's gateway
 # (10.0.2.1) and the echo server (10.0.2.100:7), and ICMP errors are not
-# rate-limited, as on loopback.
+# rate-limited, as on loopback. Its MTU, which the guest takes, is passt's, as
+# the containerd shim's Cloud Hypervisor VMs have; QEMU's user network keeps
+# 1,500 bytes.
 #
 # With VM_CPUS above 4, the preempt test is skipped: it checks preemption
 # with 8 CPU-bound programs. With fewer than 2, the smp test is skipped: it
@@ -150,6 +153,8 @@ TESTS_DIR="$KERNEL_DIR/tests/linux"
 HOSTED_TESTS_DIR="$REPO_DIR/litebox_runner_linux_userland/tests"
 HOSTED_DEDICATED="$KERNEL_DIR/tests/hosted_dedicated.json"
 HOSTED_DEDICATED_POLICY="$KERNEL_DIR/tests/hosted_dedicated.policy.txt"
+# passt's MTU (see the header).
+CLOUD_HYPERVISOR_MTU=65520
 HOSTED_INIT="$KERNEL_DIR/tests/hosted_init.json"
 HOSTED_SKIPPED="$KERNEL_DIR/tests/hosted_skipped.json"
 HOSTED_GATING="$KERNEL_DIR/tests/hosted_gating.txt"
@@ -182,6 +187,10 @@ done
 # The log level of the boots that check the processes' counts (see the header).
 counted_log=debug
 [[ ${LITEBOX_LOG:-} != trace ]] || counted_log=trace
+# And of hosted_dedicated's, which checks the network device's MTU (see
+# run_clients).
+reported_log=info
+case ${LITEBOX_LOG:-} in debug | trace) reported_log=$LITEBOX_LOG ;; esac
 
 # $VIRTIOFSD as a path, or nothing if there is none.
 virtiofsd_wanted=${VIRTIOFSD:-virtiofsd or /usr/libexec/virtiofsd}
@@ -415,7 +424,8 @@ if [[ $VMM == cloud-hypervisor ]]; then
     sudo -n ip -n "$ns" tuntap add dev tap0 mode tap user "$(id -u)"
     sudo -n ip -n "$ns" addr add 10.0.2.1/24 dev tap0
     sudo -n ip -n "$ns" addr add 10.0.2.100/32 dev tap0
-    sudo -n ip -n "$ns" link set tap0 up
+    # Cloud Hypervisor gives the guest the device's MTU.
+    sudo -n ip -n "$ns" link set tap0 mtu "$CLOUD_HYPERVISOR_MTU" up
     sudo -n ip netns exec "$ns" sysctl -qw net.ipv4.ip_unprivileged_port_start=0
     sudo -n ip netns exec "$ns" sysctl -qw net.ipv4.icmp_ratelimit=0
     # shellcheck disable=SC2034 # run_vm runs Cloud Hypervisor through it
@@ -784,6 +794,13 @@ run_clients() {
     local host='' servers='' servers_in
     wait_vsock_started "$1" || return 1
     if [[ $1 == hosted_dedicated && -s "$WORK/hosted_dedicated.servers" ]]; then
+        # Their datagrams of up to 65,492 bytes cross whole at the MTU the kernel
+        # takes, which its logging at INFO reports.
+        grep -qF "mtu $CLOUD_HYPERVISOR_MTU)" "$WORK/$1.log" || {
+            echo "the network device's MTU is not $CLOUD_HYPERVISOR_MTU:"
+            grep -F 'network device=' "$WORK/$1.log"
+            return 1
+        }
         start_host_servers "$1" || return 1
     fi
     if [[ -f "$TESTS_DIR/$test.host.py" ]]; then
@@ -1096,7 +1113,11 @@ for test in "${tests[@]}"; do
     # Report every failed program.
     ! is_hosted "$test" || client_args+=(--keep-going)
     fails_before=$fail
-    boot_client "$test"
+    if [[ $test == hosted_dedicated ]]; then
+        LITEBOX_LOG=$reported_log boot_client "$test"
+    else
+        boot_client "$test"
+    fi
     [[ $test != image ]] || run_local_fs "$test.local_fs"
     if is_hosted "$test" && [[ $fail -ne $fails_before ]]; then
         echo "      If this change makes a gated program fail on purpose, remove it from"

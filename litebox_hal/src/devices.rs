@@ -130,9 +130,6 @@ impl fmt::Display for ConsoleDevice {
 pub struct NetworkDevice(Box<VirtioNet>);
 
 impl NetworkDevice {
-    /// The longest frame (without FCS) sent or received.
-    pub const MAX_FRAME_SIZE: usize = crate::virtio::net::MAX_FRAME_SIZE;
-
     /// The VM's network device, interrupting `interrupt` if it can (see
     /// [`Self::interrupts`]); `None` if there is none.
     ///
@@ -157,13 +154,18 @@ impl NetworkDevice {
         self.0.mac()
     }
 
+    /// The largest IP packet a frame carries.
+    pub fn mtu(&self) -> usize {
+        self.0.mtu()
+    }
+
     /// Whether [`Self::transmit`] would take a frame now.
     pub fn can_transmit(&mut self) -> bool {
         self.0.can_transmit()
     }
 
-    /// Queues `frame`, at most [`Self::MAX_FRAME_SIZE`] bytes; false if the
-    /// device has no room for it now.
+    /// Queues `frame`, of an Ethernet header and at most [`Self::mtu`] bytes;
+    /// false if the device has no room for it now.
     pub fn transmit(&mut self, frame: &[u8]) -> bool {
         self.0.transmit(frame)
     }
@@ -180,7 +182,7 @@ impl fmt::Display for NetworkDevice {
         let mac = self.mac();
         write!(
             f,
-            "virtio (pci {}, interrupts {}, mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x})",
+            "virtio (pci {}, interrupts {}, mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, mtu {})",
             self.0.transport().function(),
             self.interrupts(),
             mac[0],
@@ -189,6 +191,7 @@ impl fmt::Display for NetworkDevice {
             mac[3],
             mac[4],
             mac[5],
+            self.mtu(),
         )
     }
 }

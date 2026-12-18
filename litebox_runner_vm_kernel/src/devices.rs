@@ -545,6 +545,10 @@ impl Network for Devices {
         self.network_device().mac()
     }
 
+    fn mtu(&self) -> usize {
+        self.network_device().mtu()
+    }
+
     fn receive(&self, frame: &mut [u8]) -> Option<usize> {
         self.network_device().receive(frame)
     }

@@ -152,6 +152,13 @@ pub fn udp_broker(binding: &mut Binding) -> Servers {
         assert!(maximum.iter().all(|byte| *byte == 0x5a));
         assert_eq!(source, client);
         server.send_to(b"maximum-reply", client).unwrap();
+        // The largest that a link of passt's MTU carries unfragmented, and a reply as large.
+        let (received, source) = server.recv_from(&mut maximum).unwrap();
+        assert_eq!(received, 65_492);
+        assert!(maximum[..received].iter().all(|byte| *byte == 0xa5));
+        assert_eq!(source, client);
+        maximum[..received].fill(0x5a);
+        server.send_to(&maximum[..received], client).unwrap();
 
         let (received, source) = server.recv_from(&mut packet).unwrap();
         assert_eq!(&packet[..received], b"preserved");

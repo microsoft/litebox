@@ -16,12 +16,8 @@ use smoltcp::wire::{
 use super::Network;
 use super::reassembly::{Added, Reassembler, is_fragment};
 
-/// The largest IP packet a frame carries.
-const IP_MTU: usize = super::ETHERNET_MTU - ETHERNET_HEADER_LEN;
-
-/// The largest TCP segment a frame carries.
-#[expect(clippy::cast_possible_truncation, reason = "a frame's MTU fits")]
-const TCP_MSS: u16 = (IP_MTU - 40) as u16;
+/// A received frame may carry a VLAN tag beyond its MTU.
+const VLAN_TAG_LEN: usize = 4;
 
 /// How long a held packet may make no progress before it is dropped.
 const HELD_TIMEOUT: Duration = Duration::from_secs(3);
@@ -43,7 +39,11 @@ const MAX_SENT_FRAME: usize = ETHERNET_HEADER_LEN + u16::MAX as usize;
 /// covers every frame taken off the device.
 ///
 /// smoltcp sees an MTU of any IPv4 packet, so it never fragments; the device
-/// fragments and reassembles instead, and clamps TCP's MSS option to a frame's.
+/// fragments beyond the [`Network`] device's MTU and reassembles instead, and
+/// clamps TCP's MSS option to a frame's. Without path MTU discovery, a packet
+/// goes without smoltcp's Don't Fragment, for a router onto a smaller link to
+/// fragment it (as Linux's `ip_no_pmtu_disc`), and so with an identification
+/// of its own (RFC 6864).
 /// What of a packet the [`Network`] device has no room for is held until
 /// there is; meanwhile smoltcp's packets wait in smoltcp, and replies that
 /// need fragmenting are dropped.
@@ -63,6 +63,8 @@ pub(super) struct Ethernet {
 /// The device's sending side.
 struct Output {
     network: &'static dyn Network,
+    /// The [`Network`] device's.
+    mtu: usize,
     /// smoltcp's frame.
     frame: Vec<u8>,
     /// A fragment being made.
@@ -75,9 +77,9 @@ struct Output {
     held_next: Option<usize>,
     /// When the held packet last made progress.
     held_progress: Instant,
-    /// Gives fragmented packets their identifications (smoltcp gives 0).
+    /// Gives packets their identifications (smoltcp gives 0).
     random: fn() -> u64,
-    /// The last fragmented packet's identification.
+    /// The last packet's identification.
     last_ident: u16,
     /// The time smoltcp last gave.
     now: Instant,
@@ -85,19 +87,21 @@ struct Output {
 }
 
 impl Ethernet {
-    /// `random` gives fragmented packets their identifications.
+    /// `random` gives packets their identifications.
     pub(super) fn new(network: &'static dyn Network, random: fn() -> u64) -> Self {
+        let mtu = network.mtu();
         Self {
             network,
-            receive: vec![0; super::MAX_FRAME_SIZE],
+            receive: vec![0; ETHERNET_HEADER_LEN + VLAN_TAG_LEN + mtu],
             reassembler: Reassembler::default(),
             reassembled: Vec::new(),
             heard: Vec::new(),
             datagram: false,
             output: Output {
                 network,
+                mtu,
                 frame: vec![0; MAX_SENT_FRAME],
-                fragment: vec![0; super::ETHERNET_MTU],
+                fragment: vec![0; ETHERNET_HEADER_LEN + mtu],
                 held: vec![0; MAX_SENT_FRAME],
                 held_len: 0,
                 held_ident: 0,
@@ -181,7 +185,7 @@ impl phy::Device for Ethernet {
         if let Ok(mut ethernet) = EthernetFrame::new_checked(&mut *frame)
             && ethernet.ethertype() == EthernetProtocol::Ipv4
         {
-            clamp_mss(ethernet.payload_mut(), true);
+            clamp_mss(ethernet.payload_mut(), true, self.output.mtu);
             if let Some(connection) = tcp_connection(ethernet.payload_mut()) {
                 self.heard.push(connection);
             }
@@ -234,10 +238,15 @@ impl Output {
         if let Ok(mut ethernet) = EthernetFrame::new_checked(&mut frame[..len])
             && ethernet.ethertype() == EthernetProtocol::Ipv4
         {
-            clamp_mss(ethernet.payload_mut(), false);
-            fragmented = len - ETHERNET_HEADER_LEN > IP_MTU;
+            clamp_mss(ethernet.payload_mut(), false, self.mtu);
+            fragmented = len - ETHERNET_HEADER_LEN > self.mtu;
             if let Some(port) = udp_source_port(ethernet.payload_mut()) {
                 self.sent_udp.push(port);
+            }
+            if !fragmented && let Ok(mut ip) = Ipv4Packet::new_checked(ethernet.payload_mut()) {
+                ip.set_ident(self.next_ident());
+                ip.set_dont_frag(false);
+                ip.fill_checksum();
             }
         }
         if !fragmented {
@@ -249,14 +258,7 @@ impl Output {
             // A reply.
             log::debug!("network device dropped a {len}-byte packet");
         } else {
-            // Random, but never the last packet's, which its receiver may
-            // still be reassembling.
-            let [low, high, ..] = (self.random)().to_le_bytes();
-            let mut ident = u16::from_le_bytes([low, high]);
-            if ident == self.last_ident {
-                ident = ident.wrapping_add(1);
-            }
-            self.last_ident = ident;
+            let ident = self.next_ident();
             if let Some(next) = self.send_fragments(&frame[..len], ident, 0) {
                 self.held_len = len;
                 self.held_ident = ident;
@@ -266,6 +268,18 @@ impl Output {
             }
         }
         self.frame = frame;
+    }
+
+    /// A packet's identification: random, but never the last packet's, which
+    /// its receiver may still be reassembling.
+    fn next_ident(&mut self) -> u16 {
+        let [low, high, ..] = (self.random)().to_le_bytes();
+        let mut ident = u16::from_le_bytes([low, high]);
+        if ident == self.last_ident {
+            ident = ident.wrapping_add(1);
+        }
+        self.last_ident = ident;
+        ident
     }
 
     /// Sends the IPv4 packet in `frame` as fragments from payload offset
@@ -278,7 +292,7 @@ impl Output {
         };
         let header_len = usize::from(ip.header_len());
         let payload = ip.payload();
-        let chunk = (IP_MTU - header_len) & !7;
+        let chunk = (self.mtu - header_len) & !7;
         let mut fragment = core::mem::take(&mut self.fragment);
         let mut offset = start;
         let mut next = None;
@@ -307,12 +321,14 @@ impl Output {
     }
 }
 
-/// Clamps the MSS option of a TCP SYN in IPv4 `packet` to [`TCP_MSS`]. A
-/// `received` one with a bad checksum is left for smoltcp to drop.
-pub(super) fn clamp_mss(packet: &mut [u8], received: bool) {
+/// Clamps the MSS option of a TCP SYN in IPv4 `packet` to what a frame of
+/// `mtu` carries. A `received` one with a bad checksum is left for smoltcp to
+/// drop.
+pub(super) fn clamp_mss(packet: &mut [u8], received: bool, mtu: usize) {
     const END: u8 = 0;
     const NOP: u8 = 1;
     const MSS: u8 = 2;
+    let max_mss = u16::try_from(mtu - 40).unwrap_or(u16::MAX);
     let Ok(mut ip) = Ipv4Packet::new_checked(packet) else {
         return;
     };
@@ -346,8 +362,8 @@ pub(super) fn clamp_mss(packet: &mut [u8], received: bool) {
                 }
                 if kind == MSS && len == 4 {
                     let mss = u16::from_be_bytes([options[at + 2], options[at + 3]]);
-                    if mss > TCP_MSS {
-                        options[at + 2..at + 4].copy_from_slice(&TCP_MSS.to_be_bytes());
+                    if mss > max_mss {
+                        options[at + 2..at + 4].copy_from_slice(&max_mss.to_be_bytes());
                         clamped = true;
                     }
                 }
