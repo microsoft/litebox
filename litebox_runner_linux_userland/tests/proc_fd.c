@@ -73,7 +73,35 @@ static int open_path_only(int dir, int fd) {
     return held;
 }
 
+static void check_dev_fd(void) {
+    char path[64];
+    struct stat st;
+    TEST_ASSERT(lstat("/dev/fd", &st) == 0 && S_ISLNK(st.st_mode) &&
+                    readlink("/dev/fd", path, sizeof(path)) == sizeof(FD_DIR) - 1 &&
+                    memcmp(path, FD_DIR, sizeof(FD_DIR) - 1) == 0 &&
+                    stat("/dev/fd", &st) == 0 && S_ISDIR(st.st_mode),
+                "/dev/fd links to the caller's descriptor directory");
+
+    int ends[2];
+    TEST_ASSERT(pipe(ends) == 0, "create pipe to reopen");
+    snprintf(path, sizeof(path), "/dev/fd/%d", ends[0]);
+    int reader = open(path, O_RDONLY | O_NONBLOCK);
+    TEST_ASSERT(reader >= 0 && !(fcntl(ends[0], F_GETFL) & O_NONBLOCK),
+                "reopened reader has independent flags");
+    char byte;
+    expect_errno(read(reader, &byte, 1), EAGAIN, "reopened reader is nonblocking");
+    snprintf(path, sizeof(path), "/dev/fd/%d", ends[1]);
+    int writer = open(path, O_WRONLY);
+    TEST_ASSERT(writer >= 0 && close(ends[0]) == 0 && close(ends[1]) == 0,
+                "close the original descriptions");
+    expect_errno(read(reader, &byte, 1), EAGAIN, "reopened writer prevents EOF");
+    TEST_ASSERT(write(writer, "x", 1) == 1 && read(reader, &byte, 1) == 1 && byte == 'x' &&
+                    close(writer) == 0 && read(reader, &byte, 1) == 0 && close(reader) == 0,
+                "reopened ends transfer data until the last writer closes");
+}
+
 int main(void) {
+    check_dev_fd();
     int dir = open(FD_DIR, O_RDONLY | O_DIRECTORY);
     TEST_ASSERT(dir >= 0 && dir < FD_LIMIT, "open own fd directory");
     uint64_t before[FD_LIMIT], after[FD_LIMIT], during[FD_LIMIT];
@@ -212,7 +240,8 @@ int main(void) {
 
     child = vfork();
     if (child == 0)
-        _exit(open("//proc/./self/fd/", O_RDONLY | O_DIRECTORY) == -1 && errno == ENOENT ? 0 : 1);
+        _exit(open("//proc/./self/fd/", O_RDONLY | O_DIRECTORY) == -1 && errno == ENOENT &&
+                      open("/dev/./fd/", O_RDONLY | O_DIRECTORY) == -1 && errno == ENOENT ? 0 : 1);
     TEST_ASSERT(child > 0 && waitpid(child, &child_status, 0) == child && child_status == 0,
                 "vfork child cannot open the parent's fd directory via self");
 
