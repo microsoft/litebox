@@ -5,7 +5,7 @@
 
 use alloc::sync::Arc;
 
-use litebox_broker_protocol::ThreadId;
+use litebox_broker_protocol::{ThreadId, error::ErrorCode, process::CloneIo};
 
 use crate::{
     LiteBox,
@@ -25,6 +25,9 @@ pub enum CreateError {
     /// Another thread cannot be created.
     #[error("thread capacity is exhausted")]
     ResourceExhausted,
+    /// The requested arguments are invalid.
+    #[error("invalid thread creation arguments")]
+    InvalidArgument,
 }
 
 /// Error returned while exiting a thread.
@@ -72,15 +75,20 @@ impl Thread {
 }
 
 impl<Platform: RawSyncPrimitivesProvider> LiteBox<Platform> {
+    /// Creates a thread sharing the initial thread's I/O state.
+    pub fn create_thread(&self) -> Result<Thread, CreateError> {
+        self.create_thread_with_io(CloneIo::SHARE)
+    }
+
     /// Creates a thread belonging to this LiteBox process.
     ///
     /// # Panics
     ///
     /// Panics if the thread service returns an error that is invalid for thread
     /// creation.
-    pub fn create_thread(&self) -> Result<Thread, CreateError> {
+    pub fn create_thread_with_io(&self, io: CloneIo) -> Result<Thread, CreateError> {
         let broker = self.broker_control().ok_or(CreateError::Unavailable)?;
-        let id = broker.create_thread().map_err(CreateError::from)?;
+        let id = broker.create_thread(io).map_err(CreateError::from)?;
         Ok(Thread { id, broker })
     }
 }
@@ -88,11 +96,14 @@ impl<Platform: RawSyncPrimitivesProvider> LiteBox<Platform> {
 impl From<BrokerControlError> for CreateError {
     fn from(error: BrokerControlError) -> Self {
         match error {
-            BrokerControlError::AssociationFailed => Self::ServiceFailed,
-            BrokerControlError::Broker(
-                litebox_broker_protocol::error::ErrorCode::ResourceExhausted
-                | litebox_broker_protocol::error::ErrorCode::OutOfMemory,
-            ) => Self::ResourceExhausted,
+            BrokerControlError::Broker(ErrorCode::ResourceExhausted | ErrorCode::OutOfMemory) => {
+                Self::ResourceExhausted
+            }
+            BrokerControlError::Broker(ErrorCode::InvalidArgument) => Self::InvalidArgument,
+            BrokerControlError::AssociationFailed
+            | BrokerControlError::Broker(ErrorCode::UnknownObject | ErrorCode::PeerClosed) => {
+                Self::ServiceFailed
+            }
             BrokerControlError::Broker(error) => {
                 panic!("thread service returned unexpected create-thread error: {error}")
             }
@@ -105,9 +116,7 @@ impl From<BrokerControlError> for ExitError {
     fn from(error: BrokerControlError) -> Self {
         match error {
             BrokerControlError::AssociationFailed => Self::ServiceFailed,
-            BrokerControlError::Broker(
-                litebox_broker_protocol::error::ErrorCode::UnknownObject,
-            ) => Self::UnknownThread,
+            BrokerControlError::Broker(ErrorCode::UnknownObject) => Self::UnknownThread,
             BrokerControlError::Broker(error) => {
                 panic!("thread service returned unexpected exit-thread error: {error}")
             }

@@ -577,7 +577,12 @@ impl<Platform: ShimPlatform> LinuxShim<Platform> {
             }
             self.0
                 .litebox
-                .chdir(&context, None, None, &path)
+                .chdir(
+                    &context,
+                    litebox_broker_protocol::fd::IoTarget::Caller,
+                    None,
+                    &path,
+                )
                 .map_err(|error| loader::elf::ElfLoaderError::OpenError(error.into()))?;
         }
         let fs_state = syscalls::file::FsState::new(context);
@@ -1950,12 +1955,6 @@ struct VforkState<Platform: ShimPlatform> {
     parent_signals: syscalls::signal::VforkParentSignals<Platform>,
 }
 
-impl<Platform: ShimPlatform> GlobalState<Platform> {
-    fn create_thread(&self) -> Result<litebox::thread::Thread, litebox::thread::CreateError> {
-        self.litebox.create_thread()
-    }
-}
-
 impl<Platform: ShimPlatform> Drop for Task<Platform> {
     fn drop(&mut self) {
         // Cancel the pending child and let the broker release its table.
@@ -2021,7 +2020,7 @@ mod test_utils {
     impl<Platform: ShimPlatform> Task<Platform> {
         /// Returns a clone of this task with a new TID for testing.
         pub(crate) fn clone_for_test(&self) -> Option<Self> {
-            let litebox_thread = self.global.create_thread().ok()?;
+            let litebox_thread = self.global.litebox.create_thread().ok()?;
             let tid = i32::try_from(litebox_thread.id())
                 .expect("the assigned thread ID must fit Linux pid_t");
             let signals = self.signals.clone_for_new_task();

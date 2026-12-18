@@ -378,9 +378,7 @@ mod tests {
         process.create_namespaces(litebox_broker_protocol::process::CreateNamespacesRequest {
             process_id: process.id(),
             children_pid_namespace: Some(options),
-            new_segment_namespace: false,
-            copy_host_names: false,
-            copy_mount_view: false,
+            ..Default::default()
         })
     }
 
@@ -1173,6 +1171,8 @@ mod tests {
     fn open_pidfd(process: &BrokerProcess, process_id: ProcessId) -> GuestFd {
         let sink: Arc<dyn ReadinessSink> = Arc::new(TestReadinessSink::default());
         let FdResponse::Installed { first, .. } = process
+            .initial_task()
+            .unwrap()
             .create_pidfd(
                 process,
                 OpenProcessHandleRequest {
@@ -1193,7 +1193,7 @@ mod tests {
     /// children, returning whether it is nested in `process`'s own.
     fn join(process: &BrokerProcess, source: GuestFd) -> crate::Result<bool> {
         process
-            .join_pidfd_namespaces(process, source, true, false)
+            .join_pidfd_namespaces(&process.initial_task()?, source, true, false)
             .map(|joined| joined.children_pid_namespace_nested)
     }
 
@@ -1243,7 +1243,8 @@ mod tests {
             .allocate_child_process(AllocateChildRequest::default())
             .unwrap();
         let fd = open_pidfd(&root, identity.process_id);
-        let join_mount_view = || root.join_pidfd_namespaces(&root, fd, false, true);
+        let join_mount_view =
+            || root.join_pidfd_namespaces(&root.initial_task().unwrap(), fd, false, true);
         assert_eq!(join_mount_view(), Err(BrokerError::PeerClosed));
         let child = root.take_child_process(identity.process_id).unwrap();
         assert!(join_mount_view().is_ok());

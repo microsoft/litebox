@@ -29,7 +29,7 @@ fn active_requests_operate_timers() {
         handle_test_request_with_buffers(
             &process,
             BrokerOperation::Fd(FdRequest {
-                pending_child: None,
+                io: litebox_broker_protocol::fd::IoTarget::Caller,
                 operation,
             }),
             &buffers,

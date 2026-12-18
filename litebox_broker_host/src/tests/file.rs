@@ -3,7 +3,7 @@
 
 use litebox_broker_core::CallerCredential;
 use litebox_broker_protocol::error::ErrorCode;
-use litebox_broker_protocol::fd::{FdCreate, FdOperation, FdRequest, FdResponse};
+use litebox_broker_protocol::fd::{FdCreate, FdOperation, FdRequest, FdResponse, IoTarget};
 use litebox_broker_protocol::fs::{
     FileAccessMode, FileError, FileMode, FileOpenFlags, FilePathResponse, FileSeekWhence,
     FileStatusFlags, FileTimeUpdate, FileTimestamp, FileTimestamps, FileType,
@@ -21,6 +21,100 @@ use crate::tests::{
     test_broker, test_readiness_sink, test_shared_buffers,
 };
 use crate::{RequestFailure, handle_request};
+
+#[test]
+fn invalid_exec_selector_preserves_executable_and_cloexec() {
+    use litebox_broker_core::fs;
+    use litebox_broker_protocol::ThreadId;
+    use litebox_broker_protocol::process::AllocateChildRequest;
+
+    let (broker, _) = test_broker();
+    let process = broker
+        .create_process(CallerCredential::Unauthenticated)
+        .unwrap();
+    process.complete_start().unwrap();
+    let sink = test_readiness_sink();
+    let open = |path| {
+        fs::open(
+            &process,
+            None,
+            path,
+            ROOT,
+            FileAccessMode::ReadWrite,
+            FileOpenFlags::CREATE,
+            FileMode::RUSR,
+            &sink,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let set_executable = |handle, io, close_on_exec| {
+        handle_test_request(
+            &process,
+            BrokerOperation::File(FileRequest::SetProcessExecutable {
+                handle,
+                io,
+                close_on_exec,
+            }),
+        )
+    };
+    let original = open("/original");
+    let replacement = open("/replacement");
+    assert_eq!(
+        set_executable(original, IoTarget::Caller, false),
+        BrokerResult::File(FileResponse::SetProcessExecutable)
+    );
+
+    let BrokerResult::Fd(FdResponse::Installed { first: fd, .. }) = handle_test_request(
+        &process,
+        BrokerOperation::Fd(FdRequest {
+            io: IoTarget::Caller,
+            operation: FdOperation::Create {
+                object: FdCreate::Event {
+                    initial_count: 0,
+                    flags: FileOpenFlags::NONE,
+                    semaphore: false,
+                },
+                cloexec: true,
+            },
+        }),
+    ) else {
+        panic!("expected a CLOEXEC descriptor")
+    };
+    let child = process
+        .allocate_child_process(AllocateChildRequest::default())
+        .unwrap();
+    for (io, error) in [
+        (
+            IoTarget::Thread(ThreadId(u32::MAX)),
+            ErrorCode::UnknownObject,
+        ),
+        (
+            IoTarget::PendingChild(child.process_id),
+            ErrorCode::InvalidArgument,
+        ),
+    ] {
+        for close_on_exec in [false, true] {
+            assert_eq!(
+                set_executable(replacement, io, close_on_exec),
+                BrokerResult::Error(error)
+            );
+            assert_eq!(
+                fs::read_link(&process, None, "/proc/self/exe", ROOT),
+                Ok(Ok("/original".into()))
+            );
+            assert_eq!(
+                process.initial_task().unwrap().fd_cloexec(fd, None),
+                Ok(true)
+            );
+            assert_eq!(
+                process.with_fd_target(IoTarget::PendingChild(child.process_id), |task| task
+                    .fd_cloexec(fd, None)),
+                Ok(true)
+            );
+        }
+    }
+}
 
 #[test]
 fn association_shared_buffer_sequences_stage_file_data() {
@@ -318,7 +412,7 @@ fn active_request_queries_file_terminal() {
         let opened = handle_test_request_with_buffers(
             &process,
             BrokerOperation::Fd(FdRequest {
-                pending_child: None,
+                io: IoTarget::Caller,
                 operation: FdOperation::Create {
                     object: FdCreate::Open(OpenFileRequest {
                         dir: litebox_broker_protocol::fs::PathAnchor::None,
@@ -339,7 +433,7 @@ fn active_request_queries_file_terminal() {
         let response = handle_test_request_with_buffers(
             &process,
             BrokerOperation::Fd(FdRequest {
-                pending_child: None,
+                io: IoTarget::Caller,
                 operation: FdOperation::Terminal {
                     file: first.into(),
                     operation: TerminalOperation::GetSettings,
@@ -347,7 +441,7 @@ fn active_request_queries_file_terminal() {
             }),
             &shared_buffers,
         );
-        process.close_fd(first).unwrap();
+        process.initial_task().unwrap().close_fd(first).unwrap();
         response
     };
 

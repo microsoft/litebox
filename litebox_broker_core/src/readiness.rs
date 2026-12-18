@@ -27,6 +27,34 @@ pub trait ReadinessSink: Send + Sync {
     fn retire(&self, handle: ObjectHandle);
 }
 
+/// A shared descriptor must not keep an association's notification channel alive.
+pub(crate) fn weak_sink(sink: &Weak<dyn ReadinessSink>) -> Arc<dyn ReadinessSink> {
+    struct WeakSink(Weak<dyn ReadinessSink>);
+    impl ReadinessSink for WeakSink {
+        fn max_tracked_objects(&self) -> usize {
+            self.0
+                .upgrade()
+                .map_or(0, |sink| sink.max_tracked_objects())
+        }
+        fn publish(&self, handle: ObjectHandle, flags: ReadinessFlags) -> Result<()> {
+            self.0
+                .upgrade()
+                .map_or(Ok(()), |sink| sink.publish(handle, flags))
+        }
+        fn republish(&self, handle: ObjectHandle, flags: ReadinessFlags) -> Result<()> {
+            self.0
+                .upgrade()
+                .map_or(Ok(()), |sink| sink.republish(handle, flags))
+        }
+        fn retire(&self, handle: ObjectHandle) {
+            if let Some(sink) = self.0.upgrade() {
+                sink.retire(handle);
+            }
+        }
+    }
+    Arc::new(WeakSink(sink.clone()))
+}
+
 /// Capability for publishing readiness for one broker-assigned object handle.
 #[derive(Clone)]
 pub struct ReadinessRegistration {
@@ -106,6 +134,10 @@ impl ReadinessRegistration {
 
     pub(crate) fn retire(&self) {
         self.inner.retire();
+    }
+
+    pub(crate) fn is_for(&self, sink: &Arc<dyn ReadinessSink>) -> bool {
+        Arc::ptr_eq(&self.inner.sink, sink)
     }
 }
 

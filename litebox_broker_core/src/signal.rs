@@ -103,7 +103,7 @@ pub fn send(process: &BrokerProcess, target: SignalTarget, signal: u32) -> Resul
 
 /// Signals the process selected by `fd`, or probes it for signal zero.
 /// A process outside the caller's PID namespace is treated as gone.
-pub fn send_pidfd(process: &BrokerProcess, fd: GuestFd, signal: u32) -> Result<()> {
+pub fn send_pidfd(process: &crate::BrokerTask<'_>, fd: GuestFd, signal: u32) -> Result<()> {
     let (object, rights) = process.fd_object(fd)?;
     if !rights.contains(ObjectRights::WAIT) {
         return Err(BrokerError::InvalidRights);

@@ -7,7 +7,7 @@ use litebox_broker_protocol::fs::{FileAccessMode, FileMode as Mode, FileOpenFlag
 
 use crate::syscalls::file::fd_errno;
 use crate::{GlobalState, ShimPlatform};
-use litebox_broker_protocol::fd::FdResponse;
+use litebox_broker_protocol::fd::{FdResponse, IoTarget};
 use litebox_common_linux::errno::Errno;
 
 impl<Platform: ShimPlatform> GlobalState<Platform> {
@@ -23,7 +23,7 @@ impl<Platform: ShimPlatform> GlobalState<Platform> {
             let response = self
                 .litebox
                 .open_fd(
-                    None,
+                    IoTarget::Caller,
                     context,
                     litebox::fs::DirectoryAnchor::None,
                     path,

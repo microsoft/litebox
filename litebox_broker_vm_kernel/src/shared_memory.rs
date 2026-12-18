@@ -56,14 +56,14 @@ pub(crate) fn handle(
     };
     match *operation {
         BrokerOperation::Fd(FdRequest {
-            pending_child,
+            io,
             operation:
                 FdOperation::File {
                     fd,
                     operation: FdFileOperation::MapShared { end, write },
                 },
-        }) => Some(process.with_fd_target(pending_child, |target| {
-            let response = match litebox_broker_core::fs::fd_map_shared(target, fd, end, write)? {
+        }) => Some(process.with_fd_target(io, |target| {
+            let response = match litebox_broker_core::fs::fd_map_shared(&target, fd, end, write)? {
                 Err(error) => FdResponse::FileFailed(error),
                 Ok(mapping) => match deliver(&*mapping.object, mapping.writable) {
                     Ok(token) => FdResponse::Mapping(MapFileResponse {

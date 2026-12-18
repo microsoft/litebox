@@ -2,7 +2,7 @@
 // Licensed under the MIT license.
 
 use alloc::vec::Vec;
-use litebox_broker_core::BrokerError;
+use litebox_broker_core::{BrokerError, BrokerTask};
 use litebox_broker_protocol::ObjectHandle;
 use litebox_broker_protocol::fd::{
     FD_POLL_BITMAP_SIZE, FD_POLL_BUFFER_SIZE, FdCreate, FdFileOperation, FdKind, FdOperation,
@@ -27,25 +27,26 @@ pub(super) fn handle<Memory: SharedMemory>(
     buffers: &SharedBufferPool<Memory>,
     readiness: &Arc<dyn ReadinessSink>,
 ) -> RequestResult<FdResponse> {
-    if let FdOperation::File {
-        fd,
-        operation: FdFileOperation::Chdir(user),
-    } = request.operation
-    {
-        return Ok(
-            litebox_broker_core::fs::fchdir(process, request.pending_child, fd, user)?
-                .map_or_else(FdResponse::FileFailed, |()| FdResponse::Done),
-        );
-    }
-    process.with_fd_target(request.pending_child, |target| {
+    process.with_fd_target(request.io, |target| {
+        let target = target.with_readiness(readiness);
         Ok(match request.operation {
+            FdOperation::File {
+                fd,
+                operation: FdFileOperation::Chdir(user),
+            } => litebox_broker_core::fs::fchdir(
+                &target,
+                request.io.pending_child().is_some(),
+                fd,
+                user,
+            )?
+            .map_or_else(FdResponse::FileFailed, |()| FdResponse::Done),
             FdOperation::Create { object, cloexec } => {
-                create(process, target, object, cloexec, buffers, readiness)?
+                create(process, &target, object, cloexec, buffers, readiness)?
             }
             FdOperation::ResumeOpen {
                 object,
                 final_attempt,
-            } => process.resume_open(target, object, final_attempt, readiness)?,
+            } => process.resume_open(&target, object, final_attempt, readiness)?,
             FdOperation::Socket { socket, operation } => {
                 let limit = match operation {
                     FdSocketOperation::Receive { receive, .. } if receive.options.peek => {
@@ -78,8 +79,9 @@ pub(super) fn handle<Memory: SharedMemory>(
                 first,
                 last,
                 cloexec,
+                unshare,
             } => {
-                target.sweep_fds(first, last, cloexec, false)?;
+                target.close_range(first, last, cloexec, unshare)?;
                 FdResponse::Done
             }
             FdOperation::Duplicate {
@@ -100,7 +102,7 @@ pub(super) fn handle<Memory: SharedMemory>(
                 FdResponse::Cloexec(target.fd_cloexec(fd, Some(cloexec))?)
             }
             FdOperation::Exec => {
-                target.close_on_exec()?;
+                target.exec()?;
                 FdResponse::Done
             }
             FdOperation::Io {
@@ -119,7 +121,7 @@ pub(super) fn handle<Memory: SharedMemory>(
             FdOperation::Stat {
                 target: file,
                 expected,
-            } => litebox_broker_core::fs::stat(target, file, expected)?,
+            } => litebox_broker_core::fs::stat(&target, file, expected)?,
             FdOperation::GetStatus(fd) => target.fd_status(fd, None)?,
             FdOperation::SetStatus { fd, mask, flags } => {
                 target.fd_status(fd, Some((mask, flags)))?
@@ -198,26 +200,31 @@ pub(super) fn handle<Memory: SharedMemory>(
                 fd,
                 operation: FdFileOperation::MapShared { end, write },
             } => FdResponse::FileFailed(
-                litebox_broker_core::fs::fd_map_shared(target, fd, end, write)?
+                litebox_broker_core::fs::fd_map_shared(&target, fd, end, write)?
                     .err()
                     .unwrap_or(FileError::NoSuchDevice),
             ),
             FdOperation::File { fd, operation } => {
                 if let FdFileOperation::Directory { buffer, .. } = operation {
                     let mut output = super::shared_buffer(buffers, buffer, MAX_FILE_TRANSFER_SIZE)?;
-                    litebox_broker_core::fs::fd_operation(target, fd, operation, Some(&mut output))?
+                    litebox_broker_core::fs::fd_operation(
+                        &target,
+                        fd,
+                        operation,
+                        Some(&mut output),
+                    )?
                 } else {
-                    litebox_broker_core::fs::fd_operation(target, fd, operation, None)?
+                    litebox_broker_core::fs::fd_operation(&target, fd, operation, None)?
                 }
             }
             FdOperation::FileAttribute {
                 target: file,
                 operation,
-            } => litebox_broker_core::fs::file_attribute_operation(target, file, operation)?,
+            } => litebox_broker_core::fs::file_attribute_operation(&target, file, operation)?,
             FdOperation::Terminal { file, operation } => target.fd_terminal(file, operation)?,
             FdOperation::SetIoctlCloexec { fd, cloexec } => target.fd_ioctl_cloexec(fd, cloexec)?,
             FdOperation::PidfdSignal { fd, signal } => {
-                match litebox_broker_core::signal::send_pidfd(target, fd, signal) {
+                match litebox_broker_core::signal::send_pidfd(&target, fd, signal) {
                     Ok(()) => FdResponse::Done,
                     Err(BrokerError::PeerClosed) => FdResponse::PidfdMissing { thread: false },
                     Err(error) => return Err(error.into()),
@@ -232,7 +239,7 @@ pub(super) fn handle<Memory: SharedMemory>(
                 children_pid_namespace,
                 mount_view,
             } => {
-                match process.join_pidfd_namespaces(target, fd, children_pid_namespace, mount_view)
+                match process.join_pidfd_namespaces(&target, fd, children_pid_namespace, mount_view)
                 {
                     Ok(joined) => FdResponse::JoinedNamespaces(joined),
                     Err(BrokerError::PeerClosed) => FdResponse::PidfdMissing { thread: false },
@@ -246,7 +253,7 @@ pub(super) fn handle<Memory: SharedMemory>(
 /// Reserves one descriptor, then creates its object with `create` and installs it.
 fn install_one(
     process: &BrokerProcess,
-    target: &BrokerProcess,
+    target: &BrokerTask<'_>,
     cloexec: bool,
     kind: FdKind,
     readiness: &Arc<dyn ReadinessSink>,
@@ -265,7 +272,7 @@ fn install_one(
 
 fn create<Memory: SharedMemory>(
     process: &BrokerProcess,
-    target: &BrokerProcess,
+    target: &BrokerTask<'_>,
     object: FdCreate,
     cloexec: bool,
     buffers: &SharedBufferPool<Memory>,

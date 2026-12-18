@@ -70,6 +70,7 @@ const DUPLICATING_C_TESTS: &[&str] = &[
     "rlimit_parent.c",
     "scm_rights_parent.c",
     "shared_file_mapping.c",
+    "shared_io_state.c",
     "shared_memory_segment.c",
     "signalfd_parent.c",
     "sigtimedwait_fork_parent.c",

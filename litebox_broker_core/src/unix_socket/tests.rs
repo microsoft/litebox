@@ -20,6 +20,8 @@ fn install<const N: usize>(
     sink: &Arc<dyn ReadinessSink>,
 ) -> [GuestFd; N] {
     process
+        .initial_task()
+        .unwrap()
         .reserve_fds::<N>(false)
         .unwrap()
         .install(process, process, objects, sink)
@@ -57,7 +59,7 @@ fn create_pair(
 }
 
 fn open_file(process: &BrokerProcess, fd: GuestFd) -> Result<OpenFile> {
-    process.io_target(fd.into())
+    process.initial_task()?.io_target(fd.into())
 }
 
 fn listen(process: &BrokerProcess, fd: GuestFd, backlog: u32) -> Result<UnixSocketResult<()>> {
@@ -76,7 +78,7 @@ fn connect(
 ) -> Result<UnixSocketResult<()>> {
     let file = open_file(process, fd)?;
     super::connect(
-        process,
+        &process.initial_task()?,
         &Lease::new(&file, ObjectRights::WRITE)?,
         address,
         user,
@@ -95,11 +97,12 @@ fn send(
     }
     let file = open_file(process, fd)?;
     let lease = Lease::new(&file, ObjectRights::WRITE)?;
-    let mut carrying = match Carrying::new(process, fds)? {
+    let process = process.initial_task()?;
+    let mut carrying = match Carrying::new(&process, fds)? {
         Ok(carrying) => carrying,
         Err(error) => return Ok(Err(error)),
     };
-    super::send(process, &lease, address, &mut carrying, &data, USER, false)
+    super::send(&process, &lease, address, &mut carrying, &data, USER, false)
 }
 
 fn shutdown(
@@ -138,8 +141,12 @@ fn receive_objects(
     let file = open_file(process, fd).unwrap();
     let lease = Lease::new(&file, ObjectRights::WAIT).unwrap();
     let (received, delivery) = super::receive(&lease, data, options).unwrap().unwrap();
-    let (objects, objects_truncated) =
-        delivery.install(process, options, ObjectRights::all(), sink);
+    let (objects, objects_truncated) = delivery.install(
+        &process.initial_task().unwrap(),
+        options,
+        ObjectRights::all(),
+        sink,
+    );
     data.truncate(received.received);
     ReceivedObjects {
         objects: objects.into_iter().map(|fd| fd.fd).collect(),
@@ -252,7 +259,7 @@ impl Fixture {
     fn bind(&self, fd: GuestFd, address: &UnixSocketName) -> UnixSocketResult<()> {
         let file = open_file(&self.process, fd).unwrap();
         super::bind(
-            &self.process,
+            &self.process.initial_task().unwrap(),
             &Lease::new(&file, ObjectRights::WRITE).unwrap().socket,
             address.clone(),
             USER,
@@ -282,7 +289,7 @@ impl Fixture {
     }
 
     fn accept(&self, listener: GuestFd) -> Result<UnixSocketResult<GuestFd>> {
-        let process = &self.process;
+        let process = self.process.initial_task()?;
         match process.accept_unix_fd(
             process
                 .io_target(litebox_broker_protocol::fd::SocketTarget::Number(listener).into())?,
@@ -384,6 +391,8 @@ impl Fixture {
     fn take_republished(&self) -> Vec<GuestFd> {
         let events = core::mem::take(&mut *self.sink.republished.lock().unwrap());
         self.process
+            .initial_task()
+            .unwrap()
             .open_fds()
             .into_iter()
             .filter_map(|(fd, _)| {
@@ -396,7 +405,7 @@ impl Fixture {
     }
 
     fn close(&self, fd: GuestFd) {
-        self.process.close_fd(fd).unwrap();
+        self.process.initial_task().unwrap().close_fd(fd).unwrap();
     }
 
     /// Returns the broker-wide and process charges for queued bytes.
@@ -408,7 +417,7 @@ impl Fixture {
     }
 
     fn socket(&self, fd: GuestFd) -> Weak<Socket> {
-        let (object, _) = self.process.fd_object(fd).unwrap();
+        let (object, _) = self.process.initial_task().unwrap().fd_object(fd).unwrap();
         Arc::downgrade(&object.read().as_unix_socket().unwrap().socket)
     }
 
@@ -1272,7 +1281,7 @@ fn duplicated_references_share_one_socket() {
             .data,
         b"child"
     );
-    child.close_fd(duplicated).unwrap();
+    child.initial_task().unwrap().close_fd(duplicated).unwrap();
     assert_eq!(fixture.receive_data(second, 8), b"");
 }
 
@@ -1602,6 +1611,8 @@ fn sends_carry_only_objects_the_sender_owns() {
     let [write] = install(other, [(write, FdKind::PipeWrite)], &fixture.readiness_sink);
     let foreign = GuestFd(42);
     other
+        .initial_task()
+        .unwrap()
         .duplicate_fd(
             write,
             litebox_broker_protocol::fd::DupTarget::Exact {
@@ -1708,7 +1719,11 @@ fn passed_references_keep_the_senders_rights() {
         Ok(1)
     );
     let (_, received) = fixture.receive_objects(other, reader, 8, 1, false);
-    let (_, rights) = other.fd_object(received.objects[0]).unwrap();
+    let (_, rights) = other
+        .initial_task()
+        .unwrap()
+        .fd_object(received.objects[0])
+        .unwrap();
     assert_eq!(rights, ObjectRights::WAIT);
 }
 

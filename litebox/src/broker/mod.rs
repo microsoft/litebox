@@ -11,7 +11,7 @@ use hashbrown::HashMap;
 use litebox_broker_local::BrokerLocal;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
-    FdIoMode, FdIoTarget, FdOperation, FdPollEvent, FdRequest, FdResponse, GuestFd,
+    FdIoMode, FdIoTarget, FdOperation, FdPollEvent, FdRequest, FdResponse, GuestFd, IoTarget,
 };
 use litebox_broker_protocol::fs::{
     DirectoryRecordBudget, FileAccessMode, FileDirectoryEntry, FileError, FileMode, FileOpenFlags,
@@ -22,8 +22,8 @@ use litebox_broker_protocol::key::{
     KeyError, KeyFormat, KeyId, KeyInfo, KeyOperation, KeyScope, KeyType,
 };
 use litebox_broker_protocol::process::{
-    AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest, HostName,
-    HostNameKind, HostNames, MAX_CHILD_MEMORY_WRITE_SIZE, MAX_CHILD_OBJECT_DUPLICATES,
+    AllocateChildRequest, ChildExit, ChildSelector, CloneIo, CpuTime, CreateNamespacesRequest,
+    HostName, HostNameKind, HostNames, MAX_CHILD_MEMORY_WRITE_SIZE, MAX_CHILD_OBJECT_DUPLICATES,
     MAX_HOST_NAME_SIZE, MAX_PROCESS_BOOTSTRAP_SIZE, ProcessExitStatus, ProcessIdentity,
     ProcessInfo, ResourceKind, ResourceLimit, ThreadInfo,
 };
@@ -38,7 +38,7 @@ use litebox_broker_protocol::segment::{
 use litebox_broker_protocol::shared_buffer::{SHARED_BUFFER_SLOT_SIZE, SharedBufferSequence};
 use litebox_broker_protocol::shared_futex::{SharedFutexKey, SharedMemoryId};
 use litebox_broker_protocol::signal::{SignalEvent, SignalTarget};
-use litebox_broker_protocol::{ObjectHandle, ProcessId, ThreadId};
+use litebox_broker_protocol::{ObjectHandle, ThreadId};
 use litebox_broker_transport::channel::LocalCallChannel;
 use litebox_platform::time::TimeProvider;
 
@@ -277,7 +277,7 @@ pub(crate) trait BrokerControl: SegmentControl + KeyControl {
 
     fn get_foreground_group(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         fd: GuestFd,
     ) -> core::result::Result<
         core::result::Result<ProcessGroupMembership, ProcessGroupError>,
@@ -286,18 +286,18 @@ pub(crate) trait BrokerControl: SegmentControl + KeyControl {
 
     fn set_foreground_group(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         fd: GuestFd,
         process_group: litebox_broker_protocol::ProcessGroupId,
     ) -> core::result::Result<core::result::Result<(), ProcessGroupError>, BrokerControlError>;
 
     fn set_controlling_terminal(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         fd: GuestFd,
     ) -> core::result::Result<core::result::Result<(), ProcessGroupError>, BrokerControlError>;
 
-    fn create_thread(&self) -> core::result::Result<ThreadId, BrokerControlError>;
+    fn create_thread(&self, io: CloneIo) -> core::result::Result<ThreadId, BrokerControlError>;
 
     fn exit_thread(&self, thread_id: ThreadId) -> core::result::Result<(), BrokerControlError>;
 
@@ -410,21 +410,19 @@ pub(crate) trait BrokerControl: SegmentControl + KeyControl {
 
     fn chdir(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         dir: PathAnchor,
         path: &str,
         user: FileUser,
     ) -> Result<Result<(), FileError>, BrokerControlError>;
 
-    fn getcwd(
-        &self,
-        pending_child: Option<ProcessId>,
-    ) -> Result<Result<String, FileError>, BrokerControlError>;
+    fn getcwd(&self, io: IoTarget) -> Result<Result<String, FileError>, BrokerControlError>;
 
     fn set_process_executable(
         &self,
         handle: ObjectHandle,
         close_on_exec: bool,
+        io: IoTarget,
     ) -> Result<Result<(), FileError>, BrokerControlError>;
 
     fn chmod_file(
@@ -519,7 +517,7 @@ pub(crate) trait BrokerControl: SegmentControl + KeyControl {
 
     fn poll_fds(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         nfds: u32,
         bitmap: &[u8],
         distinct: usize,
@@ -528,7 +526,7 @@ pub(crate) trait BrokerControl: SegmentControl + KeyControl {
 
     fn fd_epoll_take(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         queue: GuestFd,
         expected: Option<ObjectHandle>,
         events: &mut [ReadyEvent],
@@ -536,7 +534,7 @@ pub(crate) trait BrokerControl: SegmentControl + KeyControl {
 
     fn fd_directory(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         fd: GuestFd,
         budget: DirectoryRecordBudget,
     ) -> Result<
@@ -546,7 +544,7 @@ pub(crate) trait BrokerControl: SegmentControl + KeyControl {
 
     fn fd_io(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         file: FdIoTarget,
         transfer: FdIoMode,
         more: bool,
@@ -555,7 +553,7 @@ pub(crate) trait BrokerControl: SegmentControl + KeyControl {
 
     fn fd_socket_io(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         operation: &dyn Fn(SharedBufferSequence) -> FdOperation,
         bytes: &mut [u8],
     ) -> Result<FdResponse, BrokerControlError>;
@@ -563,7 +561,7 @@ pub(crate) trait BrokerControl: SegmentControl + KeyControl {
     #[allow(clippy::too_many_arguments)]
     fn open_fd(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         dir: PathAnchor,
         path: &str,
         user: FileUser,
@@ -1214,34 +1212,34 @@ where
 
     fn get_foreground_group(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         fd: GuestFd,
     ) -> core::result::Result<
         core::result::Result<ProcessGroupMembership, ProcessGroupError>,
         BrokerControlError,
     > {
-        self.request(|local| local.get_foreground_group(pending_child, fd))
+        self.request(|local| local.get_foreground_group(io, fd))
     }
 
     fn set_foreground_group(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         fd: GuestFd,
         process_group: litebox_broker_protocol::ProcessGroupId,
     ) -> core::result::Result<core::result::Result<(), ProcessGroupError>, BrokerControlError> {
-        self.request(|local| local.set_foreground_group(pending_child, fd, process_group))
+        self.request(|local| local.set_foreground_group(io, fd, process_group))
     }
 
     fn set_controlling_terminal(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         fd: GuestFd,
     ) -> core::result::Result<core::result::Result<(), ProcessGroupError>, BrokerControlError> {
-        self.request(|local| local.set_controlling_terminal(pending_child, fd))
+        self.request(|local| local.set_controlling_terminal(io, fd))
     }
 
-    fn create_thread(&self) -> core::result::Result<ThreadId, BrokerControlError> {
-        self.request(BrokerLocal::create_thread)
+    fn create_thread(&self, io: CloneIo) -> core::result::Result<ThreadId, BrokerControlError> {
+        self.request(|local| local.create_thread(io))
     }
 
     fn exit_thread(&self, thread_id: ThreadId) -> core::result::Result<(), BrokerControlError> {
@@ -1412,29 +1410,27 @@ where
 
     fn chdir(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         dir: PathAnchor,
         path: &str,
         user: FileUser,
     ) -> Result<Result<(), FileError>, BrokerControlError> {
         let lease = self.acquire_file_path_buffer(path)?;
-        self.request(|local| local.chdir(lease.sequence(), pending_child, dir, path, user))
+        self.request(|local| local.chdir(lease.sequence(), io, dir, path, user))
     }
 
-    fn getcwd(
-        &self,
-        pending_child: Option<ProcessId>,
-    ) -> Result<Result<String, FileError>, BrokerControlError> {
+    fn getcwd(&self, io: IoTarget) -> Result<Result<String, FileError>, BrokerControlError> {
         let lease = self.acquire_shared_buffer(SHARED_BUFFER_SLOT_SIZE as usize)?;
-        self.request(|local| local.getcwd(pending_child, lease.sequence()))
+        self.request(|local| local.getcwd(io, lease.sequence()))
     }
 
     fn set_process_executable(
         &self,
         handle: ObjectHandle,
         close_on_exec: bool,
+        io: IoTarget,
     ) -> Result<Result<(), FileError>, BrokerControlError> {
-        self.request(|local| local.set_process_executable(handle, close_on_exec))
+        self.request(|local| local.set_process_executable(handle, close_on_exec, io))
     }
 
     fn chmod_file(
@@ -1592,7 +1588,7 @@ where
 
     fn poll_fds(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         nfds: u32,
         bitmap: &[u8],
         distinct: usize,
@@ -1600,25 +1596,23 @@ where
     ) -> Result<(), BrokerControlError> {
         let lease =
             self.acquire_shared_buffer(bitmap.len().max(FdPollEvent::capacity(distinct)))?;
-        self.request(|local| local.poll_fds(pending_child, nfds, lease.sequence(), bitmap, events))
+        self.request(|local| local.poll_fds(io, nfds, lease.sequence(), bitmap, events))
     }
 
     fn fd_epoll_take(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         queue: GuestFd,
         expected: Option<ObjectHandle>,
         events: &mut [ReadyEvent],
     ) -> Result<(ObjectHandle, usize), BrokerControlError> {
         let lease = self.acquire_shared_buffer(events.len() * READY_EVENT_SIZE as usize)?;
-        self.request(|local| {
-            local.fd_epoll_take(pending_child, queue, expected, lease.sequence(), events)
-        })
+        self.request(|local| local.fd_epoll_take(io, queue, expected, lease.sequence(), events))
     }
 
     fn fd_directory(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         fd: GuestFd,
         budget: DirectoryRecordBudget,
     ) -> Result<
@@ -1630,36 +1624,34 @@ where
             .saturating_add(size_of::<u32>())
             .min(MAX_FILE_TRANSFER_SIZE as usize);
         let lease = self.acquire_shared_buffer(length)?;
-        self.request(|local| local.fd_directory(pending_child, fd, lease.sequence(), budget))
+        self.request(|local| local.fd_directory(io, fd, lease.sequence(), budget))
     }
 
     fn fd_io(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         file: FdIoTarget,
         transfer: FdIoMode,
         more: bool,
         bytes: &mut [u8],
     ) -> Result<FdResponse, BrokerControlError> {
         let lease = self.acquire_shared_buffer(bytes.len())?;
-        self.request(|local| {
-            local.fd_io(pending_child, file, lease.sequence(), transfer, more, bytes)
-        })
+        self.request(|local| local.fd_io(io, file, lease.sequence(), transfer, more, bytes))
     }
 
     fn fd_socket_io(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         operation: &dyn Fn(SharedBufferSequence) -> FdOperation,
         bytes: &mut [u8],
     ) -> Result<FdResponse, BrokerControlError> {
         let lease = self.acquire_shared_buffer(bytes.len())?;
-        self.request(|local| local.fd_socket_io(pending_child, operation(lease.sequence()), bytes))
+        self.request(|local| local.fd_socket_io(io, operation(lease.sequence()), bytes))
     }
 
     fn open_fd(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         dir: PathAnchor,
         path: &str,
         user: FileUser,
@@ -1677,7 +1669,7 @@ where
             flags,
             mode,
         };
-        self.request(|local| local.open_fd(pending_child, request, path, cloexec))
+        self.request(|local| local.open_fd(io, request, path, cloexec))
     }
 
     fn close_object(&self, handle: ObjectHandle) -> core::result::Result<(), BrokerControlError> {
@@ -1785,7 +1777,7 @@ mod tests {
         // Observe notifications delivered during the request, without waiting for any later wake.
         let read = |fd| {
             litebox.fd_read(
-                None,
+                IoTarget::Caller,
                 fd,
                 &wait.context().with_timeout(Duration::ZERO),
                 &mut [0u8][..],
@@ -1848,7 +1840,7 @@ mod tests {
         let wait = WaitState::new(platform);
         let mut output = alloc::vec![0xff; MAX_SOCKET_PEEK_SIZE as usize + 1];
         let result = litebox.fd_socket_receive(
-            None,
+            IoTarget::Caller,
             GuestFd(1),
             &wait.context(),
             output.as_mut_slice(),
@@ -1928,7 +1920,13 @@ mod tests {
                 fd: GuestFd(1),
                 offset: None,
             };
-            first_control.fd_io(None, file, FdIoMode::Write { valid: 5 }, false, &mut bytes)
+            first_control.fd_io(
+                IoTarget::Caller,
+                file,
+                FdIoMode::Write { valid: 5 },
+                false,
+                &mut bytes,
+            )
         });
         let second_control = Arc::clone(&control);
         let second = std::thread::spawn(move || {
@@ -1937,7 +1935,13 @@ mod tests {
                 fd: GuestFd(2),
                 offset: None,
             };
-            second_control.fd_io(None, file, FdIoMode::Write { valid: 6 }, false, &mut bytes)
+            second_control.fd_io(
+                IoTarget::Caller,
+                file,
+                FdIoMode::Write { valid: 6 },
+                false,
+                &mut bytes,
+            )
         });
 
         let first_observed = observed_receiver
@@ -1985,7 +1989,7 @@ mod tests {
             };
             assert_eq!(
                 control
-                    .fd_io(None, file, FdIoMode::Read, false, &mut data)
+                    .fd_io(IoTarget::Caller, file, FdIoMode::Read, false, &mut data)
                     .unwrap(),
                 FdResponse::Io(3)
             );

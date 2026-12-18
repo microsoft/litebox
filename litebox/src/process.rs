@@ -8,7 +8,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use litebox_broker_protocol::error::ErrorCode;
-use litebox_broker_protocol::fd::GuestFd;
+use litebox_broker_protocol::fd::{GuestFd, IoTarget};
 use litebox_broker_protocol::process::{
     AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest, HostName,
     HostNameKind, HostNames, MAX_CHILD_MEMORY_WRITE_SIZE, ProcessExitStatus, ProcessIdentity,
@@ -50,6 +50,9 @@ pub enum ProcessError {
     /// Memory capacity is exhausted.
     #[error("process memory is exhausted")]
     OutOfMemory,
+    /// The requested arguments are invalid.
+    #[error("invalid process operation arguments")]
+    InvalidArgument,
     /// The child process is invalid or no longer available.
     #[error("invalid child process")]
     InvalidChild,
@@ -319,12 +322,12 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform> {
     /// session's controlling terminal.
     pub fn get_foreground_group(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         fd: GuestFd,
     ) -> Result<ProcessGroupMembership, ProcessError> {
         let broker = self.broker_control().ok_or(ProcessError::Unavailable)?;
         Ok(broker
-            .get_foreground_group(pending_child, fd)
+            .get_foreground_group(io, fd)
             .map_err(terminal_fd_error)??)
     }
 
@@ -339,13 +342,13 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform> {
     /// session.
     pub fn set_foreground_group(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         fd: GuestFd,
         process_group: ProcessGroupId,
     ) -> Result<(), ProcessError> {
         let broker = self.broker_control().ok_or(ProcessError::Unavailable)?;
         Ok(broker
-            .set_foreground_group(pending_child, fd, process_group)
+            .set_foreground_group(io, fd, process_group)
             .map_err(terminal_fd_error)??)
     }
 
@@ -361,14 +364,10 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform> {
     /// [`ProcessError::NotControllingTerminal`] if `terminal` is not a
     /// terminal, and [`ProcessError::NoSuchProcess`] if `process_id` names
     /// neither this process nor its pending child.
-    pub fn set_controlling_terminal(
-        &self,
-        pending_child: Option<ProcessId>,
-        fd: GuestFd,
-    ) -> Result<(), ProcessError> {
+    pub fn set_controlling_terminal(&self, io: IoTarget, fd: GuestFd) -> Result<(), ProcessError> {
         let broker = self.broker_control().ok_or(ProcessError::Unavailable)?;
         Ok(broker
-            .set_controlling_terminal(pending_child, fd)
+            .set_controlling_terminal(io, fd)
             .map_err(terminal_fd_error)??)
     }
 
@@ -588,6 +587,7 @@ impl From<BrokerControlError> for ProcessError {
             BrokerControlError::Broker(ErrorCode::WouldBlock) => Self::Busy,
             BrokerControlError::Broker(ErrorCode::ResourceExhausted) => Self::ResourceExhausted,
             BrokerControlError::Broker(ErrorCode::OutOfMemory) => Self::OutOfMemory,
+            BrokerControlError::Broker(ErrorCode::InvalidArgument) => Self::InvalidArgument,
             BrokerControlError::Broker(
                 ErrorCode::UnknownObject | ErrorCode::PeerClosed | ErrorCode::ProtocolState,
             ) => Self::InvalidChild,

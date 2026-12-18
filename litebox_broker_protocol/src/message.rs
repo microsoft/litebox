@@ -2,7 +2,7 @@
 // Licensed under the MIT license.
 
 use crate::error::ErrorCode;
-use crate::fd::{FdCreate, FdFileOperation, FdOperation, FdRequest, FdResponse, GuestFd};
+use crate::fd::{FdCreate, FdFileOperation, FdOperation, FdRequest, FdResponse, GuestFd, IoTarget};
 use crate::fs::{
     ChmodFileRequest, ChownFileRequest, FileError, FilePathResponse, FileStatus, FileStatusFlags,
     FileUser, HandleFilePathRequest, HandleFileStatusRequest, MountFileRequest, OpenFileRequest,
@@ -17,7 +17,7 @@ use crate::key::{
     KeyScope, ReadKeyRequest, SearchKeyRequest, UnlinkKeyRequest,
 };
 use crate::process::{
-    AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest,
+    AllocateChildRequest, ChildExit, ChildSelector, CloneIo, CpuTime, CreateNamespacesRequest,
     DuplicateObjectsToChildRequest, ExitChildProcessRequest, GetHostNamesRequest,
     GetResourceLimitRequest, HostNameSizes, ProcessExitStatus, ProcessIdentity, ProcessInfo,
     ProcessStartupDescriptor, ResourceLimit, SetHostNameRequest, SetParentExitSignalRequest,
@@ -312,7 +312,7 @@ wire_enum! {
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum ThreadRequest {
         /// Create another thread in the caller.
-        Create,
+        Create(CloneIo),
         /// Record a thread's exit after its local teardown completes.
         Exit(ThreadId),
     }
@@ -442,7 +442,7 @@ wire_enum! {
         ///
         /// Fails with [`ProcessGroupError::NotControllingTerminal`] if the handle
         /// refers to no such terminal.
-        GetForegroundGroup { pending_child: Option<ProcessId>, fd: GuestFd },
+        GetForegroundGroup { io: IoTarget, fd: GuestFd },
         /// Make a process group the foreground group of the caller's controlling
         /// terminal.
         ///
@@ -726,8 +726,8 @@ wire_enum! {
         Mount(MountFileRequest),
         /// Resolve and change a process's working directory.
         Chdir {
-            /// Selects the pending child instead of the caller.
-            pending_child: Option<ProcessId>,
+            /// Selects the task whose working directory changes.
+            io: IoTarget,
             /// Explicit path anchor.
             dir: PathAnchor,
             /// Shared-buffer region containing a UTF-8 path.
@@ -737,14 +737,14 @@ wire_enum! {
         },
         /// Return the current name of the working directory.
         GetCwd {
-            /// Selects the pending child instead of the caller.
-            pending_child: Option<ProcessId>,
+            /// Selects the task whose working directory is queried.
+            io: IoTarget,
             /// Shared-buffer region in which to return the path.
             buffer: SharedBufferSequence,
         },
         /// Record the regular file a caller-owned handle opens as the file of the program image
         /// the caller runs.
-        SetProcessExecutable { handle: ObjectHandle, close_on_exec: bool },
+        SetProcessExecutable { handle: ObjectHandle, close_on_exec: bool, io: IoTarget },
         /// Change access and modification times by path.
         SetPathTimes {
             dir: PathAnchor,

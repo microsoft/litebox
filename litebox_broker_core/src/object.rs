@@ -3,7 +3,7 @@
 
 //! Broker-owned objects shared by every object kind.
 
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 
 use litebox_broker_protocol::ObjectHandle;
 use litebox_broker_protocol::fd::FdKind;
@@ -47,6 +47,8 @@ pub(crate) struct ObjectReference {
     pub(crate) rights: ObjectRights,
     /// Whether this reference is released by descriptor-table operations, not CloseObject.
     pub(crate) fd_owned: bool,
+    /// Additional associations using a shared descriptor, watched only once per sink.
+    pub(crate) fd_readiness: alloc::vec::Vec<(Weak<dyn ReadinessSink>, ReadinessRegistration)>,
     /// Temporary access through the association in which a vfork child runs.
     pub(crate) pending_fd_access: Option<(ProcessKey, Arc<core::sync::atomic::AtomicBool>)>,
     /// Position of this reference's handle in the owner's handle list.
@@ -163,15 +165,16 @@ impl ObjectEntry {
     pub(crate) fn watch(
         &self,
         handle: ObjectHandle,
-        readiness_sink: &Arc<dyn ReadinessSink>,
+        readiness_sink: impl Fn() -> Arc<dyn ReadinessSink>,
     ) -> Result<Option<ReadinessRegistration>> {
+        let register = || ReadinessRegistration::new(handle, readiness_sink());
         let watch = |watch: &dyn Fn(&ReadinessRegistration) -> Result<()>| {
-            let registration = ReadinessRegistration::new(handle, Arc::clone(readiness_sink));
+            let registration = register();
             watch(&registration)?;
             Ok(Some(registration))
         };
         match self {
-            Self::File(file) => file.watch(handle, readiness_sink),
+            Self::File(file) => file.watch(register),
             Self::Event(event) => watch(&|registration| event.watch(registration)),
             Self::UnixSocket(socket) => watch(&|registration| socket.watch(registration)),
             Self::Pipe(pipe) => watch(&|registration| pipe.watch(registration)),

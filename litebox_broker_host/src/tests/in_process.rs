@@ -82,7 +82,9 @@ fn creates_thread(channel: &InProcessBrokerChannel<TestSharedMemory>) -> bool {
         channel
             .call(BrokerRequest {
                 request_id: RequestId(0),
-                operation: BrokerOperation::Thread(ThreadRequest::Create),
+                operation: BrokerOperation::Thread(ThreadRequest::Create(
+                    litebox_broker_protocol::process::CloneIo::SHARE
+                )),
             })
             .unwrap()
             .result,

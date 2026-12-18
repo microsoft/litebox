@@ -147,7 +147,7 @@ fn association_shared_buffer_sequences_stage_vsock_data() {
         complete_request(handle_request(
             &process,
             BrokerOperation::Fd(FdRequest {
-                pending_child: None,
+                io: litebox_broker_protocol::fd::IoTarget::Caller,
                 operation,
             }),
             &shared_buffers,

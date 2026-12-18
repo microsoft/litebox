@@ -639,7 +639,9 @@ fn handle_thread_request(
     request: ThreadRequest,
 ) -> RequestResult<ThreadResponse> {
     let response = match request {
-        ThreadRequest::Create => process.create_thread().map(ThreadResponse::Create),
+        ThreadRequest::Create(io) => process
+            .create_thread_with_io(io)
+            .map(ThreadResponse::Create),
         ThreadRequest::Exit(thread_id) => process
             .exit_thread(thread_id)
             .map(|()| ThreadResponse::Exit),
@@ -658,9 +660,10 @@ fn handle_process_request<Memory: SharedMemory>(
             let identity = process.allocate_child_process(request)?;
             if request.vfork {
                 let child = identity.process_id;
-                if let Err(error) = process.with_fd_target(Some(child), |target| {
-                    target.register_readiness(readiness_sink)
-                }) {
+                if let Err(error) = process.with_fd_target(
+                    litebox_broker_protocol::fd::IoTarget::PendingChild(child),
+                    |target| target.register_readiness(readiness_sink),
+                ) {
                     let _ = process.cancel_child_process(child);
                     return Err(error.into());
                 }
@@ -954,25 +957,22 @@ fn handle_file_request<Memory: SharedMemory>(
             )
         }
         FileRequest::Chdir {
-            pending_child,
+            io,
             dir,
             path,
             user,
         } => {
             let path = read_file_path(shared_buffers, path)?;
             Ok(
-                match litebox_broker_core::fs::chdir(process, pending_child, dir, &path, user)? {
+                match litebox_broker_core::fs::chdir(process, io, dir, &path, user)? {
                     Ok(()) => FileResponse::Chdir,
                     Err(error) => FileResponse::Failed(error),
                 },
             )
         }
-        FileRequest::GetCwd {
-            pending_child,
-            buffer,
-        } => {
+        FileRequest::GetCwd { io, buffer } => {
             validate_shared_buffer(buffer, SHARED_BUFFER_SLOT_SIZE)?;
-            let path = litebox_broker_core::fs::getcwd(process, pending_child)?;
+            let path = litebox_broker_core::fs::getcwd(process, io)?;
             Ok(
                 match write_file_path_response(shared_buffers, buffer, path)? {
                     Ok(response) => FileResponse::GetCwd(response),
@@ -983,17 +983,25 @@ fn handle_file_request<Memory: SharedMemory>(
         FileRequest::SetProcessExecutable {
             handle,
             close_on_exec,
-        } => Ok(
-            match litebox_broker_core::fs::set_process_executable(process, handle)? {
-                Ok(()) => {
-                    if close_on_exec {
-                        process.close_on_exec()?;
-                    }
-                    FileResponse::SetProcessExecutable
-                }
-                Err(error) => FileResponse::Failed(error),
-            },
-        ),
+            io,
+        } => {
+            if io.pending_child().is_some() {
+                return Err(BrokerError::InvalidArgument.into());
+            }
+            process.with_fd_target(io, |task| {
+                Ok(
+                    match litebox_broker_core::fs::set_process_executable(process, handle)? {
+                        Ok(()) => {
+                            if close_on_exec {
+                                task.exec()?;
+                            }
+                            FileResponse::SetProcessExecutable
+                        }
+                        Err(error) => FileResponse::Failed(error),
+                    },
+                )
+            })
+        }
         FileRequest::HandlePath(HandleFilePathRequest { handle, buffer }) => {
             validate_shared_buffer(buffer, SHARED_BUFFER_SLOT_SIZE)?;
             let path = litebox_broker_core::fs::handle_path(process, handle)
@@ -1633,9 +1641,9 @@ fn handle_process_group_request(
             litebox_broker_core::process_group::create_session(process, process_id)
                 .map(|()| ProcessGroupResponse::CreateSession)
         }
-        ProcessGroupRequest::GetForegroundGroup { pending_child, fd } => process
-            .with_fd_target(pending_child, |target| {
-                litebox_broker_core::process_group::fd_get_foreground_group(target, fd)
+        ProcessGroupRequest::GetForegroundGroup { io, fd } => process
+            .with_fd_target(io, |target| {
+                litebox_broker_core::process_group::fd_get_foreground_group(&target, fd)
             })
             .map(|result| {
                 result.map_or_else(
@@ -1644,9 +1652,9 @@ fn handle_process_group_request(
                 )
             }),
         ProcessGroupRequest::SetForegroundGroup(request) => process
-            .with_fd_target(request.pending_child, |target| {
+            .with_fd_target(request.io, |target| {
                 litebox_broker_core::process_group::fd_set_foreground_group(
-                    target,
+                    &target,
                     request.fd,
                     request.process_group,
                 )
@@ -1657,8 +1665,8 @@ fn handle_process_group_request(
                 })
             }),
         ProcessGroupRequest::SetControllingTerminal(request) => process
-            .with_fd_target(request.pending_child, |target| {
-                litebox_broker_core::process_group::fd_set_controlling_terminal(target, request.fd)
+            .with_fd_target(request.io, |target| {
+                litebox_broker_core::process_group::fd_set_controlling_terminal(&target, request.fd)
             })
             .map(|result| {
                 result.map_or_else(ProcessGroupResponse::Failed, |()| {

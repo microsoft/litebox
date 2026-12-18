@@ -265,7 +265,11 @@ mod tests {
         let sink: Arc<dyn ReadinessSink> =
             Arc::new(ChannelReadinessSink(std::sync::Mutex::new(sender)));
         let create = || {
-            let pending = process.reserve_fds::<1>(false).unwrap();
+            let pending = process
+                .initial_task()
+                .unwrap()
+                .reserve_fds::<1>(false)
+                .unwrap();
             let handle = timer::create(
                 &process,
                 &sink,
@@ -281,6 +285,7 @@ mod tests {
         let later = create();
         let cancelled = create();
         let sooner = create();
+        let process = process.initial_task().unwrap();
         let arm = |fd, delay: Duration| {
             let spec = TimerSpec {
                 value_ns: u64::try_from(delay.as_nanos()).unwrap(),

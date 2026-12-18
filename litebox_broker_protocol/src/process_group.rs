@@ -15,7 +15,7 @@
 
 use thiserror::Error;
 
-use crate::fd::GuestFd;
+use crate::fd::{GuestFd, IoTarget};
 use crate::{ProcessGroupId, ProcessId, SessionId};
 
 wire_struct! {
@@ -58,8 +58,8 @@ wire_struct! {
     /// to a terminal.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct SetControllingTerminalRequest {
-        /// Selects the pending child instead of the caller.
-        pub pending_child: Option<ProcessId>,
+        /// Selects the task using the terminal descriptor.
+        pub io: IoTarget,
         /// Descriptor of the terminal or its pseudo-terminal manager.
         pub fd: GuestFd,
     }
@@ -70,8 +70,8 @@ wire_struct! {
     /// controlling terminal.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct SetForegroundGroupRequest {
-        /// Selects the pending child instead of the caller.
-        pub pending_child: Option<ProcessId>,
+        /// Selects the task using the terminal descriptor.
+        pub io: IoTarget,
         /// Descriptor of the controlling terminal or its pseudo-terminal manager.
         pub fd: GuestFd,
         /// Group to move to the foreground, which must be in the caller's session.

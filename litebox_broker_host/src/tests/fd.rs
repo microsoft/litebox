@@ -6,7 +6,7 @@ use litebox_broker_core::{BrokerError, CallerCredential};
 use litebox_broker_protocol::RequestId;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
-    FdCreate, FdIoMode, FdIoTarget, FdOperation, FdRequest, FdResponse, GuestFd,
+    FdCreate, FdIoMode, FdIoTarget, FdOperation, FdRequest, FdResponse, GuestFd, IoTarget,
     SignalMaskOperation,
 };
 use litebox_broker_protocol::fs::FileOpenFlags;
@@ -37,10 +37,10 @@ fn descriptor_tables_copy_and_commit_exec() {
     parent.complete_start().unwrap();
     let buffers = test_shared_buffers();
     let readiness = test_readiness_sink();
-    let request = |pending_child, operation| match handle_request(
+    let request = |pending_child: Option<_>, operation| match handle_request(
         &parent,
         BrokerOperation::Fd(FdRequest {
-            pending_child,
+            io: pending_child.map_or(IoTarget::Caller, IoTarget::PendingChild),
             operation,
         }),
         &buffers,
@@ -120,7 +120,7 @@ fn descriptor_tables_copy_and_commit_exec() {
     };
     let child = identity.process_id;
     let child_write = parent
-        .with_fd_target(Some(child), |target| {
+        .with_fd_target(IoTarget::PendingChild(child), |target| {
             let handle = target.fd_handle(write)?;
             assert_eq!(Ok(handle), target.fd_handle(GuestFd(1000)));
             Ok::<_, BrokerError>(handle)
@@ -138,7 +138,8 @@ fn descriptor_tables_copy_and_commit_exec() {
             FdOperation::CloseRange {
                 first: GuestFd(1),
                 last: GuestFd(1),
-                cloexec: true
+                cloexec: true,
+                unshare: false,
             }
         ),
         Ok(FdResponse::Done)
@@ -220,7 +221,7 @@ fn signal_mask_read_keeps_the_open_file_until_canceled() {
     let buffers = test_shared_buffers();
     let readiness = test_readiness_sink();
     let create = BrokerOperation::Fd(FdRequest {
-        pending_child: None,
+        io: IoTarget::Caller,
         operation: FdOperation::Create {
             object: FdCreate::SignalFile {
                 mask: 7,
@@ -243,6 +244,7 @@ fn signal_mask_read_keeps_the_open_file_until_canceled() {
     else {
         panic!("expected a retained signal mask");
     };
+    let process = process.initial_task().unwrap();
     process.close_fd(first).unwrap();
     let retry = FdIoTarget::Retry(id);
     let refresh = || process.fd_signal_mask(retry, SignalMaskOperation::Query);
@@ -271,7 +273,7 @@ fn active_requests_retry_partial_eventfd_writes() {
     let fd = io_target(first);
     let io = |file, length, mode| {
         request(BrokerOperation::Fd(FdRequest {
-            pending_child: None,
+            io: IoTarget::Caller,
             operation: FdOperation::Io {
                 file,
                 buffer: single_slot_sequence(0, length),
@@ -368,7 +370,7 @@ fn association_shared_buffer_sequences_stage_pipe_data() {
     };
     assert!(matches!(
         request(BrokerOperation::Fd(FdRequest {
-            pending_child: None,
+            io: IoTarget::Caller,
             operation: FdOperation::Close(writer),
         })),
         BrokerResult::Fd(FdResponse::Done)
@@ -450,7 +452,7 @@ fn fd_io_operation(
     more: bool,
 ) -> BrokerOperation {
     BrokerOperation::Fd(FdRequest {
-        pending_child: None,
+        io: IoTarget::Caller,
         operation: FdOperation::Io {
             file,
             buffer: single_slot_sequence(slot_index, len),
@@ -466,7 +468,7 @@ fn fd_io_operation(
 
 pub(super) fn create_pipe_operation() -> BrokerOperation {
     BrokerOperation::Fd(FdRequest {
-        pending_child: None,
+        io: IoTarget::Caller,
         operation: FdOperation::Create {
             object: FdCreate::Pipe {
                 capacity: 64,
@@ -480,7 +482,7 @@ pub(super) fn create_pipe_operation() -> BrokerOperation {
 
 pub(super) fn create_eventfd_operation(initial_count: u64) -> BrokerOperation {
     BrokerOperation::Fd(FdRequest {
-        pending_child: None,
+        io: IoTarget::Caller,
         operation: FdOperation::Create {
             object: FdCreate::Event {
                 initial_count,

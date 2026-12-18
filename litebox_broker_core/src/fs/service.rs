@@ -7,6 +7,8 @@ use alloc::{string::String, sync::Arc};
 use core::any::Any;
 use core::sync::atomic::AtomicUsize;
 
+use litebox_broker_protocol::ObjectHandle;
+use litebox_broker_protocol::fd::IoTarget;
 use litebox_broker_protocol::fd::{
     FdFileOperation, FdIoTarget, FdResponse, FileAttributeOperation, FileTarget, GuestFd,
 };
@@ -18,7 +20,6 @@ use litebox_broker_protocol::fs::{
 };
 use litebox_broker_protocol::readiness::ReadinessFlags;
 use litebox_broker_protocol::terminal::{TerminalOperation, TerminalResponse};
-use litebox_broker_protocol::{ObjectHandle, ProcessId};
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 use litebox_platform::sync::{RawSyncPrimitivesProvider, RwLock};
 
@@ -34,7 +35,7 @@ use super::shared_storage::{SharedFileMapping, SharedMapping};
 use crate::object::{ObjectEntry, ObjectRights};
 use crate::readiness::{ReadinessRegistration, ReadinessSink, ReadinessSource};
 use crate::terminal::TerminalEndpoint;
-use crate::{BrokerError, BrokerProcess, Result};
+use crate::{BrokerError, BrokerProcess, BrokerTask, Result};
 
 /// Guest-visible result of a broker file operation.
 pub type FileResult<T> = core::result::Result<T, FileError>;
@@ -136,13 +137,12 @@ impl File {
     /// progress.
     pub(crate) fn watch(
         &self,
-        handle: ObjectHandle,
-        readiness_sink: &Arc<dyn ReadinessSink>,
+        register: impl FnOnce() -> ReadinessRegistration,
     ) -> Result<Option<ReadinessRegistration>> {
         let Some(source) = &self.readiness else {
             return Ok(None);
         };
-        let registration = ReadinessRegistration::new(handle, Arc::clone(readiness_sink));
+        let registration = register();
         source.watch(&registration)?;
         Ok(Some(registration))
     }
@@ -1522,7 +1522,8 @@ pub fn open(
             Ok(file) => file,
             Err(error) => return Ok(Err(error)),
         };
-        let readiness = file.watch(reference.handle(), readiness_sink)?;
+        let readiness =
+            file.watch(|| ReadinessRegistration::new(reference.handle(), readiness_sink.clone()))?;
         let terminal = file.terminal.clone().filter(|_| {
             !flags.contains(FileOpenFlags::NO_CONTROLLING_TERMINAL) && readable(access)
         });
@@ -1639,7 +1640,7 @@ pub fn seek(
 
 /// Performs an operation on the filesystem object installed at `fd`.
 pub fn fd_operation(
-    process: &BrokerProcess,
+    process: &BrokerTask<'_>,
     fd: GuestFd,
     operation: FdFileOperation,
     output: Option<&mut dyn ReadBuffer>,
@@ -1709,7 +1710,7 @@ pub fn fd_operation(
 
 /// Changes the attributes of the filesystem object `target` names in `process`.
 pub fn file_attribute_operation(
-    process: &BrokerProcess,
+    process: &BrokerTask<'_>,
     target: FileTarget,
     operation: FileAttributeOperation,
 ) -> Result<FdResponse> {
@@ -1781,7 +1782,7 @@ fn non_file_chown(user: Option<u32>, group: Option<u32>) -> FileResult<()> {
 
 /// Checks whether the descriptor can be mapped shared and returns its host object if available.
 pub fn fd_map_shared(
-    process: &BrokerProcess,
+    process: &BrokerTask<'_>,
     fd: GuestFd,
     end: u64,
     write: bool,
@@ -1861,28 +1862,15 @@ pub fn handle_status(
     file.state.handle_status(Caller::new(process))
 }
 
-fn with_cwd_process<T>(
-    caller: &BrokerProcess,
-    pending_child: Option<ProcessId>,
-    operation: impl FnOnce(&BrokerProcess) -> T,
-) -> Result<T> {
-    if let Some(pid) = pending_child {
-        let child = caller.with_pending_child(pid, Arc::clone)?;
-        Ok(operation(&child))
-    } else {
-        Ok(operation(caller))
-    }
-}
-
 /// Resolves `path` and installs the directory without allocating an object reference.
 pub fn chdir(
     process: &BrokerProcess,
-    pending_child: Option<ProcessId>,
+    io: IoTarget,
     anchor: PathAnchor,
     path: &str,
     user: FileUser,
 ) -> ServiceResult<()> {
-    with_cwd_process(process, pending_child, |target| {
+    process.with_fd_target(io, |target| {
         let (dir, status) = match open_held_without_reference(
             process,
             anchor,
@@ -1895,34 +1883,32 @@ pub fn chdir(
             Ok(dir) => dir,
             Err(error) => return Ok(Err(error)),
         };
-        enter_directory(target, pending_child.is_some(), dir, status, user)
-    })?
+        enter_directory(&target, io.pending_child().is_some(), dir, status, user)
+    })
 }
 
 /// Installs a directory from a reference owned by the caller.
 pub fn fchdir(
-    process: &BrokerProcess,
-    pending_child: Option<ProcessId>,
+    target: &BrokerTask<'_>,
+    pending: bool,
     fd: GuestFd,
     user: FileUser,
 ) -> ServiceResult<()> {
-    process.with_fd_target(pending_child, |target| {
-        let (file, rights, _) = target.fd_file_with_rights(fd, None)?;
-        let Some(file) = file else {
-            return Ok(Err(FileError::ComponentNotDirectory));
-        };
-        target.file_service()?.object_anchor(&file)?;
-        let status = match file.status(target)? {
-            Ok(status) => status,
-            Err(error) => return Ok(Err(error)),
-        };
-        let dir = HeldFile { file, rights };
-        enter_directory(target, pending_child.is_some(), dir, status, user)
-    })
+    let (file, rights, _) = target.fd_file_with_rights(fd, None)?;
+    let Some(file) = file else {
+        return Ok(Err(FileError::ComponentNotDirectory));
+    };
+    target.file_service()?.object_anchor(&file)?;
+    let status = match file.status(target)? {
+        Ok(status) => status,
+        Err(error) => return Ok(Err(error)),
+    };
+    let dir = HeldFile { file, rights };
+    enter_directory(target, pending, dir, status, user)
 }
 
 fn enter_directory(
-    target: &BrokerProcess,
+    target: &BrokerTask<'_>,
     pending: bool,
     dir: HeldFile,
     status: FileStatus,
@@ -1946,11 +1932,9 @@ fn enter_directory(
 }
 
 /// Returns the current name of the caller's or its pending child's working directory.
-pub fn getcwd(process: &BrokerProcess, pending_child: Option<ProcessId>) -> ServiceResult<String> {
+pub fn getcwd(process: &BrokerProcess, io: IoTarget) -> ServiceResult<String> {
     process.require_object_rights(ObjectRights::WAIT)?;
-    with_cwd_process(process, pending_child, |target| {
-        cwd_path(target, Caller::new(process))
-    })?
+    process.with_fd_target(io, |target| cwd_path(&target, Caller::new(process)))
 }
 
 /// Records the regular file a reference owned by the caller opens as the caller's executable.
@@ -1976,7 +1960,7 @@ pub(super) fn executable_path(
     held_file_path(&process.executable, caller).unwrap_or(Ok(Err(FileError::NoSuchFileOrDirectory)))
 }
 
-pub(super) fn cwd_path(process: &BrokerProcess, caller: Caller<'_>) -> ServiceResult<String> {
+pub(super) fn cwd_path(process: &BrokerTask<'_>, caller: Caller<'_>) -> ServiceResult<String> {
     held_file_path(&process.fs_state.cwd, caller).unwrap_or_else(|| Ok(Ok(String::from("/"))))
 }
 
@@ -1991,7 +1975,7 @@ fn held_file_path(
 /// Reads the status of the object `target` names in `process`, including a removed working
 /// directory.
 pub fn stat(
-    process: &BrokerProcess,
+    process: &BrokerTask<'_>,
     target: FileTarget,
     expected: Option<ObjectHandle>,
 ) -> Result<FdResponse> {
@@ -2019,7 +2003,7 @@ pub fn stat(
 }
 
 /// Returns `process`'s working directory, or `/` if it has not set one.
-fn cwd_or_root(process: &BrokerProcess) -> ServiceResult<HeldFile> {
+fn cwd_or_root(process: &BrokerTask<'_>) -> ServiceResult<HeldFile> {
     if let Some(held) = process.fs_state.cwd.lock().clone() {
         return Ok(Ok(held));
     }
@@ -2127,7 +2111,9 @@ pub fn read_link(
     process.require_object_rights(ObjectRights::WAIT)?;
     let directory = directory.into();
     with_path_anchor(process, directory, path, |dir| {
-        if let Some(result) = with_proc_fd(process, directory, dir, path, BrokerProcess::fd_path) {
+        if let Some(result) = with_proc_fd(process, directory, dir, path, |target, fd| {
+            target.fd_path(fd)
+        }) {
             return result;
         }
         process
@@ -2145,13 +2131,12 @@ fn with_proc_fd<T>(
     anchor: PathAnchor,
     dir: Option<&File>,
     path: &str,
-    operation: impl FnOnce(&BrokerProcess, GuestFd) -> ServiceResult<T>,
+    operation: impl FnOnce(BrokerTask<'_>, GuestFd) -> ServiceResult<T>,
 ) -> Option<ServiceResult<T>> {
-    let pending_child = match anchor {
-        PathAnchor::Cwd { pending_child } => pending_child,
-        PathAnchor::PendingFd { child, .. } | PathAnchor::PendingRoot(child) => Some(child),
-        _ => None,
-    }?;
+    let (PathAnchor::Cwd(io) | PathAnchor::Fd { io, .. } | PathAnchor::Root(io)) = anchor else {
+        return None;
+    };
+    io.pending_child()?;
     let relative;
     let name = if path.starts_with('/') {
         path.strip_prefix("/proc/self/fd/")?
@@ -2171,7 +2156,7 @@ fn with_proc_fd<T>(
         return Some(Ok(Err(FileError::NoSuchFileOrDirectory)));
     };
     Some(
-        match process.with_fd_target(Some(pending_child), |target| operation(target, fd)) {
+        match process.with_fd_target(io, |target| operation(target, fd)) {
             Err(BrokerError::UnknownObject) => Ok(Err(FileError::NoSuchFileOrDirectory)),
             result => result,
         },
@@ -2453,8 +2438,7 @@ fn open_required_rights(access: FileAccessMode, flags: FileOpenFlags) -> Result<
 
 fn validate_path(directory: PathAnchor, path: &str) -> FileResult<()> {
     if !path.is_empty()
-        && path.starts_with('/')
-            == matches!(directory, PathAnchor::None | PathAnchor::PendingRoot(_))
+        && path.starts_with('/') == matches!(directory, PathAnchor::None | PathAnchor::Root(_))
         && !path.as_bytes().contains(&0)
     {
         Ok(())
@@ -2475,26 +2459,24 @@ fn with_path_anchor<T>(
         return Ok(Err(error));
     }
     let file = match directory {
-        PathAnchor::None | PathAnchor::PendingRoot(_) => None,
+        PathAnchor::None | PathAnchor::Root(_) => None,
         PathAnchor::Object(handle) => Some(file_with_any_rights(
             process,
             handle,
             ObjectRights::WAIT | ObjectRights::WRITE,
         )?),
-        PathAnchor::Cwd { pending_child } => with_cwd_process(process, pending_child, |target| {
-            target
-                .fs_state
-                .cwd
-                .lock()
-                .as_ref()
-                .map(|held| held.file.clone())
+        PathAnchor::Cwd(io) => process.with_fd_target(io, |target| {
+            Ok::<_, BrokerError>(
+                target
+                    .fs_state
+                    .cwd
+                    .lock()
+                    .as_ref()
+                    .map(|held| held.file.clone()),
+            )
         })?,
-        PathAnchor::Fd(fd) | PathAnchor::PendingFd { fd, .. } => {
-            let pending_child = match directory {
-                PathAnchor::PendingFd { child, .. } => Some(child),
-                _ => None,
-            };
-            match process.with_fd_target(pending_child, |target| target.fd_file(fd)) {
+        PathAnchor::Fd { io, fd } => {
+            match process.with_fd_target(io, |target| target.fd_file(fd)) {
                 Ok(Some(file)) => Some(file),
                 Ok(None) => return Ok(Err(FileError::ComponentNotDirectory)),
                 Err(BrokerError::UnknownObject) => return Ok(Err(FileError::BadDescriptor)),
@@ -2817,6 +2799,8 @@ mod tests {
         sink: &Arc<dyn ReadinessSink>,
     ) -> GuestFd {
         let ([info], _) = process
+            .initial_task()
+            .unwrap()
             .reserve_fds::<1>(false)
             .unwrap()
             .install(process, process, [(handle, FdKind::File)], sink)
@@ -2899,7 +2883,7 @@ mod tests {
         .unwrap();
         let fd = install_file(&process, handle, &sink);
         let chmod = file_attribute_operation(
-            &process,
+            &process.initial_task().unwrap(),
             FileTarget::Fd(fd),
             FileAttributeOperation::Chmod {
                 user: FileUser::ROOT,
@@ -2940,6 +2924,7 @@ mod tests {
             .unwrap()
         };
         let handle = create("/file");
+        let process = process.initial_task().unwrap();
         let fd = install_file(&process, handle, &sink);
         let alias = process.duplicate_fd(fd, DupTarget::Lowest, false).unwrap();
         let first = FdIoTarget::Number {
@@ -2996,6 +2981,7 @@ mod tests {
             InMem::<TestPlatform>::new(InodeAllocators::new().next()),
         ));
         let (_broker, process, _sink) = broker_with_rights(resolver, ObjectRights::WAIT);
+        let process = process.initial_task().unwrap();
         assert_eq!(
             file_attribute_operation(
                 &process,
@@ -3062,7 +3048,7 @@ mod tests {
         owner.close_object_reference(dir).unwrap();
         let cwd = install_file(&owner, restricted, &sink);
         assert_eq!(
-            fchdir(&other, None, cwd, user),
+            fchdir(&other.initial_task().unwrap(), false, cwd, user),
             Err(BrokerError::UnknownObject)
         );
         let regular = open(
@@ -3078,16 +3064,19 @@ mod tests {
         .unwrap()
         .unwrap();
         let regular = install_file(&owner, regular, &sink);
-        assert_eq!(
-            fchdir(&owner, None, regular, user),
-            Ok(Err(FileError::ComponentNotDirectory))
-        );
-        fchdir(&owner, None, cwd, user).unwrap().unwrap();
-        owner.close_fd(cwd).unwrap();
-        assert_eq!(
-            fchdir(&owner, None, cwd, user),
-            Err(BrokerError::UnknownObject)
-        );
+        {
+            let task = owner.initial_task().unwrap();
+            assert_eq!(
+                fchdir(&task, false, regular, user),
+                Ok(Err(FileError::ComponentNotDirectory))
+            );
+            fchdir(&task, false, cwd, user).unwrap().unwrap();
+            task.close_fd(cwd).unwrap();
+            assert_eq!(
+                fchdir(&task, false, cwd, user),
+                Err(BrokerError::UnknownObject)
+            );
+        }
 
         let read_cwd = |path| read_link(&owner, None, path, user);
         let self_cwd = "/proc/self/cwd";
@@ -3110,15 +3099,7 @@ mod tests {
             Ok(Err(FileError::InvalidPathname))
         );
         assert_eq!(
-            path_status(
-                &owner,
-                PathAnchor::Cwd {
-                    pending_child: None
-                },
-                ".",
-                user,
-                true
-            ),
+            path_status(&owner, PathAnchor::Cwd(IoTarget::Caller), ".", user, true),
             path_status(&owner, PathAnchor::None, "/old", user, true),
         );
         path_status(&owner, Some(root), "old", user, true)
@@ -3156,10 +3137,10 @@ mod tests {
         );
 
         assert_eq!(
-            getcwd(&owner, None),
+            getcwd(&owner, IoTarget::Caller),
             Ok(Err(FileError::NoSuchFileOrDirectory))
         );
-        chdir(&owner, None, PathAnchor::None, "/", user)
+        chdir(&owner, IoTarget::Caller, PathAnchor::None, "/", user)
             .unwrap()
             .unwrap();
         assert_eq!(read_cwd(self_cwd), Ok(Ok("/".into())));
@@ -3167,7 +3148,10 @@ mod tests {
         owner
             .complete_exit(ProcessExitStatus::Exited { code: 0 }, CpuTime::default())
             .unwrap();
-        assert!(owner.fs_state.cwd.lock().is_none());
+        assert!(matches!(
+            owner.initial_task(),
+            Err(BrokerError::UnknownObject)
+        ));
     }
 
     #[test]
@@ -3355,6 +3339,8 @@ mod tests {
             ObjectRights::all()
         );
         let ([fd], _) = process
+            .initial_task()
+            .unwrap()
             .reserve_fds::<1>(false)
             .unwrap()
             .install(&process, &process, [(handle, FdKind::File)], &sink)
@@ -3420,6 +3406,8 @@ mod tests {
             .duplicate_object_reference_to(handle, &owner, ObjectRights::WAIT)
             .unwrap();
         let ([fd], _) = owner
+            .initial_task()
+            .unwrap()
             .reserve_fds::<1>(false)
             .unwrap()
             .install(&owner, &owner, [(imported, FdKind::File)], &sink)
@@ -3640,7 +3628,7 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(
-            chdir(&mover, None, PathAnchor::None, "/c/inner", user),
+            chdir(&mover, IoTarget::Caller, PathAnchor::None, "/c/inner", user),
             Ok(Ok(()))
         );
         let other = FileUser {
@@ -3668,7 +3656,7 @@ mod tests {
             Ok(Ok(()))
         );
 
-        assert_eq!(getcwd(&mover, None), Ok(Ok("/".into())));
+        assert_eq!(getcwd(&mover, IoTarget::Caller), Ok(Ok("/".into())));
         let status = |path| path_status(&mover, None, path, user, true).map(|r| r.map(|_| ()));
         assert_eq!(status("/inner"), Ok(Ok(())));
         assert_eq!(status("/c"), Ok(Err(FileError::NoSuchFileOrDirectory)));
@@ -3722,7 +3710,8 @@ mod tests {
         let source = alone();
         assert_eq!(move_mount(&source, "/c", "/", user), Ok(Ok(())));
         let join = |process: &BrokerProcess| {
-            let FdResponse::Installed { first, .. } = process
+            let task = process.initial_task().unwrap();
+            let FdResponse::Installed { first, .. } = task
                 .create_pidfd(
                     process,
                     OpenProcessHandleRequest {
@@ -3736,16 +3725,22 @@ mod tests {
             else {
                 panic!("expected a pidfd")
             };
-            process.join_pidfd_namespaces(process, first, false, true)
+            process.join_pidfd_namespaces(&task, first, false, true)
         };
 
         let joiner = alone();
         assert_eq!(
-            chdir(&joiner, None, PathAnchor::None, "/c/inner", user),
+            chdir(
+                &joiner,
+                IoTarget::Caller,
+                PathAnchor::None,
+                "/c/inner",
+                user
+            ),
             Ok(Ok(()))
         );
         join(&joiner).unwrap();
-        assert_eq!(getcwd(&joiner, None), Ok(Ok("/".into())));
+        assert_eq!(getcwd(&joiner, IoTarget::Caller), Ok(Ok("/".into())));
         let status = |path| path_status(&joiner, None, path, user, true).map(|r| r.map(|_| ()));
         assert_eq!(status("/inner"), Ok(Ok(())));
         assert_eq!(status("/c"), Ok(Err(FileError::NoSuchFileOrDirectory)));

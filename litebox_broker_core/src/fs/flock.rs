@@ -123,6 +123,8 @@ mod tests {
     fn install(process: &BrokerProcess, handle: ObjectHandle) -> GuestFd {
         let sink: Arc<dyn ReadinessSink> = Arc::new(TestReadinessSink::default());
         let ([info], _) = process
+            .initial_task()
+            .unwrap()
             .reserve_fds::<1>(false)
             .unwrap()
             .install(process, process, [(handle, FdKind::File)], &sink)
@@ -137,7 +139,7 @@ mod tests {
     ) -> crate::Result<fs::FileResult<()>> {
         let handle = process.fd_handle(fd)?;
         match fs::fd_operation(
-            process,
+            &process.initial_task()?,
             fd,
             FdFileOperation::Lock {
                 expected: Some(handle),
@@ -212,7 +214,7 @@ mod tests {
             Err(BrokerError::NonBlockingWouldBlock)
         );
         assert_eq!(
-            second.fd_status(
+            second.initial_task().unwrap().fd_status(
                 writer,
                 Some((FileOpenFlags::NONBLOCKING, FileOpenFlags::NONBLOCKING))
             ),
@@ -248,6 +250,8 @@ mod tests {
             FileOpenFlags::NONE,
         );
         assert_eq!(lock(&first, file, Exclusive), Ok(Ok(())));
+        let first = first.initial_task().unwrap();
+        let second = second.initial_task().unwrap();
         let duplicate = first
             .duplicate_fd(file, litebox_broker_protocol::fd::DupTarget::Lowest, false)
             .unwrap();

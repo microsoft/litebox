@@ -13,6 +13,7 @@ use litebox::fd::{FdEnabledSubsystem, FdEnabledSubsystemEntry};
 use litebox::platform::{RawConstPointer as _, RawMutPointer as _};
 use litebox::sync::Mutex;
 use litebox::utils::TruncateExt as _;
+use litebox_broker_protocol::{ThreadId, fd::IoTarget, process::CloneIo};
 use litebox_common_windows::nt_status::NtStatus;
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
@@ -430,6 +431,19 @@ struct ThreadSchedulerSharedDataSlotInformation {
 }
 
 impl<Platform: ShimPlatform> Task<Platform> {
+    pub(crate) fn create_broker_thread(
+        &self,
+    ) -> Result<litebox::thread::Thread, litebox::thread::CreateError> {
+        let source = ThreadId(
+            u32::try_from(self.thread_object.thread_id())
+                .expect("Windows thread IDs originate from the broker"),
+        );
+        self.global.litebox.create_thread_with_io(CloneIo {
+            source: IoTarget::Thread(source),
+            ..CloneIo::SHARE
+        })
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "NtCreateThreadEx has eleven ABI parameters whose ordering must remain explicit"
@@ -487,7 +501,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let Some(ntdll) = self.process.ntdll else {
             return NtStatus::NOT_SUPPORTED;
         };
-        let mut litebox_thread = match self.global.litebox.create_thread() {
+        let mut litebox_thread = match self.create_broker_thread() {
             Ok(thread) => Some(thread),
             Err(error) => {
                 litebox_util_log::error!(

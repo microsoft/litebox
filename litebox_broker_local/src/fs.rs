@@ -4,8 +4,11 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use litebox_broker_protocol::ObjectHandle;
 use litebox_broker_protocol::error::ErrorCode;
-use litebox_broker_protocol::fd::{FdFileOperation, FdOperation, FdRequest, FdResponse, GuestFd};
+use litebox_broker_protocol::fd::{
+    FdFileOperation, FdOperation, FdRequest, FdResponse, GuestFd, IoTarget,
+};
 use litebox_broker_protocol::fs::{
     ChmodFileRequest, ChownFileRequest, DirectoryPayloadError, DirectoryRecordBudget,
     DirectoryTransferError, FileAccessMode, FileDirectoryEntry, FileError, FileMode, FileOpenFlags,
@@ -18,7 +21,6 @@ use litebox_broker_protocol::fs::{
 };
 use litebox_broker_protocol::message::{BrokerOperation, BrokerResult, FileRequest, FileResponse};
 use litebox_broker_protocol::shared_buffer::{SHARED_BUFFER_SLOT_SIZE, SharedBufferSequence};
-use litebox_broker_protocol::{ObjectHandle, ProcessId};
 use litebox_broker_transport::channel::LocalCallChannel;
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 
@@ -179,13 +181,13 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
     /// Reads a page from the directory cursor of a guest descriptor.
     pub fn fd_directory(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         fd: GuestFd,
         buffer: SharedBufferSequence,
         budget: DirectoryRecordBudget,
     ) -> Result<DirectoryReadResult, Channel::Error> {
         match self.fd_request(FdRequest {
-            pending_child,
+            io,
             operation: FdOperation::File {
                 fd,
                 operation: FdFileOperation::Directory { buffer, budget },
@@ -652,14 +654,14 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
     pub fn chdir(
         &self,
         buffer: SharedBufferSequence,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         dir: PathAnchor,
         path: &str,
         user: FileUser,
     ) -> Result<FileOperationResult<()>, Channel::Error> {
         self.write_file_buffer(buffer, path.as_bytes(), SHARED_BUFFER_SLOT_SIZE)?;
         self.change_cwd(FileRequest::Chdir {
-            pending_child,
+            io,
             dir,
             path: buffer,
             user,
@@ -680,13 +682,10 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
     /// Panics if the broker returns an invalid path or an unrelated response.
     pub fn getcwd(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         buffer: SharedBufferSequence,
     ) -> Result<FileOperationResult<String>, Channel::Error> {
-        match self.request_file(FileRequest::GetCwd {
-            pending_child,
-            buffer,
-        })? {
+        match self.request_file(FileRequest::GetCwd { io, buffer })? {
             FileResponse::GetCwd(response) => {
                 Ok(Ok(self.read_path_response_buffer(buffer, response)?))
             }
@@ -703,10 +702,12 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         &self,
         handle: ObjectHandle,
         close_on_exec: bool,
+        io: IoTarget,
     ) -> Result<FileOperationResult<()>, Channel::Error> {
         match self.request_file(FileRequest::SetProcessExecutable {
             handle,
             close_on_exec,
+            io,
         })? {
             FileResponse::SetProcessExecutable => Ok(Ok(())),
             FileResponse::Failed(error) => Ok(Err(error)),
@@ -966,9 +967,7 @@ mod tests {
         let local = test_broker_local(channel, memory.clone());
         let paths = sequence([0], 7);
         let old_dir = PathAnchor::Object(ObjectHandle(5));
-        let new_dir = PathAnchor::Cwd {
-            pending_child: None,
-        };
+        let new_dir = PathAnchor::Cwd(IoTarget::Caller);
 
         assert_eq!(
             local

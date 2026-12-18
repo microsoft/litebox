@@ -112,7 +112,12 @@ fn active_request_allocates_and_releases_thread_id() {
     let process = broker
         .create_process(CallerCredential::Unauthenticated)
         .unwrap();
-    let response = handle_test_request(&process, BrokerOperation::Thread(ThreadRequest::Create));
+    let response = handle_test_request(
+        &process,
+        BrokerOperation::Thread(ThreadRequest::Create(
+            litebox_broker_protocol::process::CloneIo::SHARE,
+        )),
+    );
     let BrokerResult::Thread(ThreadResponse::Create(thread_id)) = response else {
         panic!("unexpected thread-ID allocation response: {response:?}");
     };

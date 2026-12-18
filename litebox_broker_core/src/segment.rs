@@ -927,10 +927,8 @@ mod tests {
     fn new_namespace(p: &BrokerProcess, target: ProcessId) -> crate::Result<()> {
         p.create_namespaces(CreateNamespacesRequest {
             process_id: target,
-            children_pid_namespace: None,
             new_segment_namespace: true,
-            copy_host_names: false,
-            copy_mount_view: false,
+            ..Default::default()
         })
     }
 

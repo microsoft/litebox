@@ -31,11 +31,11 @@ use litebox::platform::{ForkError, ForkResult, ProcessHandle, ProcessProvider};
 use litebox::process::{PendingChild, ProcessError};
 use litebox::sync::{Mutex, RwLock};
 use litebox::utils::TruncateExt as _;
-use litebox_broker_protocol::fd::{FdOperation, FdResponse, GuestFd, PidfdWaitTarget};
+use litebox_broker_protocol::fd::{FdOperation, FdResponse, GuestFd, IoTarget, PidfdWaitTarget};
 use litebox_broker_protocol::process::MAX_CHILD_MEMORY_WRITE_SIZE;
 use litebox_broker_protocol::process::{
-    AllocateChildRequest, ChildExit, ChildSelector, CreateNamespacesRequest, PidNamespaceOptions,
-    ProcessExitStatus, ResourceKind, ResourceLimit, ThreadInfo,
+    AllocateChildRequest, ChildExit, ChildSelector, CloneIo, CreateNamespacesRequest,
+    PidNamespaceOptions, ProcessExitStatus, ResourceKind, ResourceLimit, ThreadInfo,
 };
 use litebox_broker_protocol::process_group::ProcessGroupMembership;
 use litebox_broker_protocol::signal::{SignalEvent, SignalTarget};
@@ -322,6 +322,7 @@ struct ChildRelation {
     sibling: bool,
     /// Which of its creator's UTS, IPC, and mount namespaces the child does not share.
     new_namespaces: CloneFlags,
+    share_io: CloneFlags,
 }
 
 impl ChildRelation {
@@ -331,6 +332,7 @@ impl ChildRelation {
         new_pid_namespace: false,
         sibling: false,
         new_namespaces: CloneFlags::empty(),
+        share_io: CloneFlags::empty(),
     };
 }
 
@@ -1059,6 +1061,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 sibling: relation.sibling,
                 inherit_segment_attachments,
                 vfork,
+                io: CloneIo {
+                    source: self.io_target(),
+                    share_files: relation.share_io.contains(CloneFlags::FILES),
+                    share_fs: relation.share_io.contains(CloneFlags::FS),
+                },
             })
             .map_err(|error| match error {
                 // The child's namespace ended with its first process, as Linux's `alloc_pid`
@@ -1080,6 +1087,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     new_segment_namespace: relation.new_namespaces.contains(CloneFlags::NEWIPC),
                     copy_host_names: relation.new_namespaces.contains(CloneFlags::NEWUTS),
                     copy_mount_view: relation.new_namespaces.contains(CloneFlags::NEWNS),
+                    ..CreateNamespacesRequest::default()
                 })?;
         }
         Ok(child)
@@ -1128,8 +1136,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         Ok(true)
     }
 
-    /// Handles syscall `unshare`. Only `CLONE_NEWNS`, `CLONE_NEWPID`, `CLONE_NEWUTS`, and
-    /// `CLONE_NEWIPC` are supported, plus `CLONE_FS` with `CLONE_NEWNS`, which implies it.
+    /// Handles syscall `unshare` for descriptor tables, cwd and namespaces.
     ///
     /// Unlike Linux, `CLONE_NEWNS` and `CLONE_NEWPID` fail in a `vfork` child, whose requests are
     /// made as its parent's, and in a process with more than one thread, since LiteBox keeps a
@@ -1140,17 +1147,15 @@ impl<Platform: ShimPlatform> Task<Platform> {
         if flags.is_empty() {
             return Ok(0);
         }
-        let mut supported = CloneFlags::NEWNS | CloneFlags::NEWPID | UTS_AND_IPC_NAMESPACE_FLAGS;
-        // Like Linux, `CLONE_NEWNS` implies `CLONE_FS`, which is a no-op here: the caller must be
-        // its process's only thread, and processes never share file system information.
-        if flags.contains(CloneFlags::NEWNS) {
-            supported |= CloneFlags::FS;
-        }
+        let namespaces = CloneFlags::NEWNS | CloneFlags::NEWPID | UTS_AND_IPC_NAMESPACE_FLAGS;
+        let supported = namespaces | CloneFlags::FILES | CloneFlags::FS;
         if flags.intersects(!supported) {
             log_unsupported!("unshare with flags: {:?}", flags);
             return Err(Errno::EINVAL);
         }
-        self.check_admin()?;
+        if flags.intersects(namespaces) {
+            self.check_admin()?;
+        }
         let new_pid = flags.contains(CloneFlags::NEWPID);
         let copy_mount_view = flags.contains(CloneFlags::NEWNS);
         if new_pid || copy_mount_view {
@@ -1170,7 +1175,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 return Err(Errno::EINVAL);
             }
         }
-        // One request, so that a failure leaves every namespace unchanged.
+        // NEWNS implies FS. Snapshot the shim's umask without holding a lock across the call.
+        let unshare_fs = copy_mount_view || flags.contains(CloneFlags::FS);
+        let fs =
+            unshare_fs.then(|| Arc::new(crate::syscalls::file::FsState::clone(&self.fs.borrow())));
+        // One request, so that a failure leaves all state unchanged.
         match self
             .global
             .litebox
@@ -1180,11 +1189,17 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 new_segment_namespace: flags.contains(CloneFlags::NEWIPC),
                 copy_host_names: flags.contains(CloneFlags::NEWUTS),
                 copy_mount_view,
+                io: self.io_target(),
+                unshare_files: flags.contains(CloneFlags::FILES),
+                unshare_fs,
             }) {
             Ok(()) => {}
             // The namespace limits, like Linux's nesting and count limits.
             Err(ProcessError::ResourceExhausted) => return Err(Errno::ENOSPC),
             Err(error) => return Err(error.into()),
+        }
+        if let Some(fs) = fs {
+            self.fs.replace(fs);
         }
         if new_pid {
             self.thread
@@ -1209,6 +1224,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// XXX: A process whose thread-group leader exited while other threads run still has
     /// namespaces to join, where Linux fails with `ESRCH`. The broker doesn't learn of the
     /// leader's exit, since the shim keeps its initial broker thread until the process ends.
+    /// XXX: Release the leader's I/O state on local exit, even while keeping its broker ID for
+    /// exec and signals. A private-table worker can close its pipe writer and still leave a reader
+    /// waiting for EOF because the leader's retained table holds another writer.
     pub(crate) fn sys_setns(&self, fd: i32, nstype: CloneFlags) -> Result<usize, Errno> {
         let fd = GuestFd::try_from(fd).map_err(|_| Errno::EBADF)?;
         // XXX: Linux checks the fd (EBADF) and its type before the flags; here an invalid fd with
@@ -1935,14 +1953,15 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// The child stores its thread ID at `set_child_tid` and clears `clear_child_tid` when it
     /// exits, unless they are zero, and continues on `child_stack`, if given, rather than on the
     /// parent's stack. It relates to this process as `relation` describes. If `pidfd` is given
-    /// (`CLONE_PIDFD`), the parent gets a close-on-exec pidfd for the child, which the child does
-    /// not inherit, and stores its number at `pidfd` before the child starts. Unlike Linux, which
+    /// (`CLONE_PIDFD`), the parent gets a close-on-exec pidfd for the child, which the child sees
+    /// only with `CLONE_FILES`, and stores its number at `pidfd` before the child starts. Unlike Linux, which
     /// stores it after copying the parent's memory, the child finds the number there too.
     ///
     /// The child gets a copy of the parent's memory, program break, registers, and thread
-    /// pointer, of its credentials, command name, working directory, and umask, of its
-    /// descriptors, sharing their open file descriptions, and of its signal dispositions, blocked
-    /// mask, and alternate stack, but none of its pending signals, timers, or robust futex list.
+    /// pointer, credentials, command name, umask, signal dispositions, blocked mask, and
+    /// alternate stack, but none of its pending signals, timers, or robust futex list. It copies
+    /// the descriptors (sharing their open file descriptions) and cwd, unless `CLONE_FILES`
+    /// or `CLONE_FS` requests that the corresponding state be shared.
     /// Copy-based fork copies file-backed regions as anonymous memory; native fork preserves
     /// host-shared file backing. `MADV_DONTFORK` regions are copied too. Like Linux, the child
     /// has a single thread, a copy of the calling one; the parent's other threads pause while the
@@ -1985,9 +2004,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 .name_shared_memory(|| self.issue_shared_memory_id())
                 .map_err(|_| Errno::EAGAIN)?;
         }
-        let fs = self.fs.borrow();
-        let umask = u32::from(fs.umask().bits());
-        drop(fs);
+        // XXX: Move umask into cross-runner fs state for sys_umask and mode calculation. Copy
+        // it when CLONE_FS is absent or on unshare.
+        let umask = u32::from(self.fs.borrow().umask().bits());
         let (blocked_signals, signal_actions, alternate_signal_stack) = self.signals.fork_state();
         let startup = LinuxForkStartup {
             uid: self.credentials.uid,
@@ -2033,17 +2052,16 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let child = self.allocate_child_process(relation, inherit_segments, false)?;
         let child_pid = i32::try_from(child.identity().process_id.0)
             .expect("broker process IDs must fit Linux pid_t");
-        // Like Linux, the pidfd is installed after the child's descriptors are copied. The other
-        // threads stay paused until the child starts or the pidfd is removed, so that, as on
-        // Linux, none sees a pidfd for a child that fails to start.
+        // Install the pidfd after selecting the child's descriptor table. Other local threads are
+        // paused, but another process sharing the table can replace the slot during startup.
         let pidfd = pidfd
             .map(|dest| self.install_child_pidfd(&child, dest))
             .transpose()?;
         let started = self.start_forked_child(&child, startup, native_only);
         if started.is_err()
-            && let Some(pidfd) = pidfd
+            && let Some((pidfd, installed)) = pidfd
         {
-            let _ = self.do_close(pidfd);
+            self.rollback_fds(pidfd, None, installed);
         }
         drop(pause);
         started.map(|()| child_pid.cast_unsigned() as usize)
@@ -2384,7 +2402,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 | CloneFlags::PIDFD
                 | CloneFlags::NEWPID
                 | CloneFlags::NEWNS
+                | CloneFlags::FILES
+                | CloneFlags::FS
                 | UTS_AND_IPC_NAMESPACE_FLAGS;
+            if flags.contains(CloneFlags::NEWNS | CloneFlags::FS) {
+                return Err(Errno::EINVAL);
+            }
             if flags.intersects(!supported_fork_flags) {
                 log_unsupported!("fork clone with flags: {:?}", flags);
                 return Err(Errno::EINVAL);
@@ -2413,6 +2436,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 new_pid_namespace: self.clone_creates_pid_namespace(flags)?,
                 sibling,
                 new_namespaces: flags & (UTS_AND_IPC_NAMESPACE_FLAGS | CloneFlags::NEWNS),
+                share_io: flags & (CloneFlags::FILES | CloneFlags::FS),
             };
             let child_tid: usize = child_tid.trunc();
             let tid_if = |flag| if flags.contains(flag) { child_tid } else { 0 };
@@ -2456,6 +2480,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 new_pid_namespace: self.clone_creates_pid_namespace(flags)?,
                 sibling: false,
                 new_namespaces: flags & UTS_AND_IPC_NAMESPACE_FLAGS,
+                share_io: CloneFlags::empty(),
             };
             return self.begin_vfork(
                 ctx,
@@ -2477,12 +2502,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             return Err(Errno::EINVAL);
         }
 
-        // XXX: Support a separate broker filesystem state for threads without CLONE_FS.
-        let required_clone_flags = CloneFlags::VM
-            | CloneFlags::THREAD
-            | CloneFlags::SIGHAND
-            | CloneFlags::FILES
-            | CloneFlags::FS;
+        let required_clone_flags = CloneFlags::VM | CloneFlags::THREAD | CloneFlags::SIGHAND;
 
         let supported_clone_flags = CloneFlags::VM
             | CloneFlags::FS
@@ -2514,6 +2534,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
         // Like Linux, a namespace's first process can't use `CLONE_PARENT`, even for a thread.
         if flags.contains(CloneFlags::PARENT) && self.is_first_process() {
             return Err(Errno::EINVAL);
+        }
+
+        if self.vfork.borrow().is_some() {
+            return Err(Errno::EAGAIN);
         }
 
         let explicit_tls = if flags.contains(CloneFlags::SETTLS) {
@@ -2564,9 +2588,21 @@ impl<Platform: ShimPlatform> Task<Platform> {
             None
         };
 
-        let fs = self.fs.borrow().clone();
-
-        let litebox_thread = self.global.create_thread().map_err(|_| Errno::EAGAIN)?;
+        let share_fs = flags.contains(CloneFlags::FS);
+        let fs = if share_fs {
+            self.fs.borrow().clone()
+        } else {
+            Arc::new(crate::syscalls::file::FsState::clone(&self.fs.borrow()))
+        };
+        let litebox_thread = self
+            .global
+            .litebox
+            .create_thread_with_io(CloneIo {
+                source: self.io_target(),
+                share_files: flags.contains(CloneFlags::FILES),
+                share_fs,
+            })
+            .map_err(|_| Errno::EAGAIN)?;
         let child_tid = i32::try_from(litebox_thread.id())
             .expect("the assigned thread ID must fit Linux pid_t");
 
@@ -4247,7 +4283,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         // Record the new executable and close CLOEXEC descriptors in one broker request.
         if loader
             .executable_file()
-            .set_process_executable(true)
+            .set_process_executable(true, self.io_target())
             .is_err()
         {
             self.sys_exit_group(127);
@@ -4315,7 +4351,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         if record_executable {
             loader
                 .executable_file()
-                .set_process_executable(false)
+                .set_process_executable(false, IoTarget::Caller)
                 .map_err(Errno::from)?;
         }
         self.set_task_comm(loader.comm());
@@ -5398,7 +5434,7 @@ mod tests {
         assert_ne!(old_tid, process_id);
         assert_eq!(task.sys_getpgid(old_tid), task.sys_getpgid(0));
         assert!(matches!(
-            task.global.create_thread(),
+            task.global.litebox.create_thread(),
             Err(CreateError::ResourceExhausted)
         ));
 
@@ -5428,6 +5464,7 @@ mod tests {
 
         let replacement = task
             .global
+            .litebox
             .create_thread()
             .expect("exec must release the old broker thread slot");
         replacement
@@ -5616,6 +5653,49 @@ mod tests {
             ),
             Err(Errno::EINVAL)
         );
+    }
+
+    #[test]
+    fn vfork_rejects_invalid_io_sharing_and_thread_sources() {
+        use crate::syscalls::tests::{TestPlatform, init_platform};
+        use litebox::platform::ThreadProvider;
+        use litebox::process::ProcessError;
+        use litebox::thread::CreateError;
+        use litebox_broker_protocol::process::{AllocateChildRequest, CloneIo};
+        use litebox_common_linux::{CloneArgs, CloneFlags, PtRegs, errno::Errno};
+        use zerocopy::FromZeros as _;
+
+        let task = init_platform();
+        let litebox = &task.global.litebox;
+        for (share_files, share_fs) in [(true, false), (false, true)] {
+            assert!(matches!(
+                litebox.allocate_child_process(AllocateChildRequest {
+                    vfork: true,
+                    io: CloneIo {
+                        share_files,
+                        share_fs,
+                        ..CloneIo::default()
+                    },
+                    ..AllocateChildRequest::default()
+                }),
+                Err(ProcessError::InvalidArgument)
+            ));
+        }
+
+        TestPlatform::run_test_thread(|| {
+            let mut ctx = PtRegs::default();
+            assert_eq!(task.sys_vfork(&mut ctx), Ok(0));
+            assert!(matches!(
+                litebox.create_thread_with_io(CloneIo {
+                    source: task.io_target(),
+                    ..CloneIo::SHARE
+                }),
+                Err(CreateError::InvalidArgument)
+            ));
+            let mut args = CloneArgs::new_zeroed();
+            args.flags = CloneFlags::VM | CloneFlags::SIGHAND | CloneFlags::THREAD;
+            assert_eq!(task.sys_clone(&mut ctx, &args), Err(Errno::EAGAIN));
+        });
     }
 
     #[test]

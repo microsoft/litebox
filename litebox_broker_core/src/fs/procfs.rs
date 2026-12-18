@@ -156,7 +156,12 @@ impl Directory {
     ) -> Result<HeldObject, PathError> {
         let target = Self::own_process(process, caller)?;
         let (object, rights) = parse_fd(name)
-            .and_then(|number| target.fd_object(number).ok())
+            .and_then(|number| {
+                target
+                    .initial_task()
+                    .and_then(|task| task.fd_object(number))
+                    .ok()
+            })
             .ok_or(PathError::NoSuchFileOrDirectory)?;
         Ok(HeldObject::from_object(object, rights))
     }
@@ -281,7 +286,8 @@ impl ProcFs {
             Symlink::Fd(process, number) => {
                 let process = Directory::own_process(process, caller)?;
                 let id = process
-                    .fd_slot_id(*number)
+                    .initial_task()
+                    .and_then(|task| task.fd_slot_id(*number))
                     .map_err(|_| PathError::NoSuchFileOrDirectory)?;
                 let fd_dir = self.process_inodes(&process).fd_dir;
                 (fd_inode(fd_dir, id), 0, Mode::RWXU)
@@ -359,7 +365,12 @@ impl Backend for ProcFs {
                     let process = Directory::own_process(target, caller)
                         .map_err(|error| fail(error.into()))?;
                     parse_fd(name)
-                        .filter(|&number| process.fd_handle(number).is_ok())
+                        .filter(|&number| {
+                            process
+                                .initial_task()
+                                .and_then(|task| task.fd_handle(number))
+                                .is_ok()
+                        })
                         .map(|number| Symlink::Fd(target.clone(), number))
                 }
             };
@@ -405,7 +416,9 @@ impl Backend for ProcFs {
                 let target = Directory::own_process(target, caller)?;
                 // XXX: Linux shows "<path> (deleted)" for a removed cwd or executable.
                 match link {
-                    ProcessLink::Cwd => super::service::cwd_path(&target, caller),
+                    ProcessLink::Cwd => target
+                        .initial_task()
+                        .and_then(|task| super::service::cwd_path(&task, caller)),
                     ProcessLink::Exe => super::service::executable_path(&target, caller),
                     // XXX: Report the process's own root once the broker supports chroot.
                     ProcessLink::Root => Ok(Ok(String::from("/"))),
@@ -438,10 +451,17 @@ impl Backend for ProcFs {
             (Directory::Process(target), Some(link)) => {
                 let target = Directory::own_process(target, caller)?;
                 Ok(match link {
-                    ProcessLink::Cwd => target.fs_state.cwd.lock().clone().map_or_else(
-                        || LinkTarget::Path(String::from("/")),
-                        |file| LinkTarget::Object(HeldObject::from_file(file)),
-                    ),
+                    ProcessLink::Cwd => target
+                        .initial_task()
+                        .map_err(|_| PathError::NoSuchFileOrDirectory)?
+                        .fs_state
+                        .cwd
+                        .lock()
+                        .clone()
+                        .map_or_else(
+                            || LinkTarget::Path(String::from("/")),
+                            |file| LinkTarget::Object(HeldObject::from_file(file)),
+                        ),
                     ProcessLink::Exe => LinkTarget::Object(HeldObject::from_file(
                         target
                             .executable
@@ -561,6 +581,8 @@ impl Backend for ProcFs {
                 let process = Directory::live_process(p).map_err(|_| ReadDirError::Removed)?;
                 let inodes = self.process_inodes(&process);
                 return Ok(process
+                    .initial_task()
+                    .map_err(|_| ReadDirError::Removed)?
                     .open_fds()
                     .into_iter()
                     .map(|(number, id)| DirEntry {

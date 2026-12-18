@@ -8,7 +8,7 @@ use crate::error::ErrorCode;
 use crate::fd::{
     DupTarget, EpollControl, FdCreate, FdFileOperation, FdIoMode, FdIoTarget, FdOperation,
     FdRequest, FdResponse, FdSocketAddress, FdSocketOperation, FdSocketQuery, FdSocketSetting,
-    FileAttributeOperation, FileTarget, GuestFd, PidfdWaitTarget, SignalMaskOperation,
+    FileAttributeOperation, FileTarget, GuestFd, IoTarget, PidfdWaitTarget, SignalMaskOperation,
     SocketBuffer, SocketDestination, SocketReceive, SocketSend, SocketTarget,
 };
 use crate::fs::{
@@ -34,7 +34,7 @@ use crate::message::{
     SharedFutexResponse, SignalRequest, SignalResponse, ThreadRequest, ThreadResponse,
 };
 use crate::process::{
-    AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest,
+    AllocateChildRequest, ChildExit, ChildSelector, CloneIo, CpuTime, CreateNamespacesRequest,
     DuplicateObjectsToChildRequest, ExitChildProcessRequest, GetHostNamesRequest,
     GetResourceLimitRequest, HostNameKind, HostNameSizes, JoinedNamespaces, MAX_HOST_NAME_SIZE,
     PidNamespaceOptions, ProcessExitStatus, ProcessIdentity, ProcessInfo, ProcessStartupDescriptor,
@@ -121,7 +121,7 @@ fn request_codec_round_trips_all_variants() {
     .unwrap();
     let fd = |operation| {
         BrokerOperation::Fd(FdRequest {
-            pending_child: None,
+            io: IoTarget::Caller,
             operation,
         })
     };
@@ -245,7 +245,7 @@ fn request_codec_round_trips_all_variants() {
             more: true,
         }),
         BrokerOperation::Fd(FdRequest {
-            pending_child: Some(process_id(5)),
+            io: IoTarget::PendingChild(process_id(5)),
             operation: FdOperation::Io {
                 file: FdIoTarget::Number {
                     fd: GuestFd(3),
@@ -373,19 +373,19 @@ fn request_codec_round_trips_all_variants() {
         })),
         BrokerOperation::ProcessGroup(ProcessGroupRequest::CreateSession(process_id(5))),
         BrokerOperation::ProcessGroup(ProcessGroupRequest::GetForegroundGroup {
-            pending_child: None,
+            io: IoTarget::Caller,
             fd: GuestFd(7)
         }),
         BrokerOperation::ProcessGroup(ProcessGroupRequest::SetForegroundGroup(
             SetForegroundGroupRequest {
-                pending_child: None,
+                io: IoTarget::Caller,
                 fd: GuestFd(7),
                 process_group: ProcessGroupId(u32::MAX),
             },
         )),
         BrokerOperation::ProcessGroup(ProcessGroupRequest::SetControllingTerminal(
             SetControllingTerminalRequest {
-                pending_child: Some(process_id(7)),
+                io: IoTarget::PendingChild(process_id(7)),
                 fd: GuestFd(7),
             },
         )),
@@ -472,17 +472,13 @@ fn request_codec_round_trips_all_variants() {
             }
         }),
         BrokerOperation::File(FileRequest::PathStatus(PathFileStatusRequest {
-            dir: PathAnchor::Cwd {
-                pending_child: Some(ProcessId(77))
-            },
+            dir: PathAnchor::Cwd(IoTarget::PendingChild(ProcessId(77))),
             path: sequence(5, 9),
             user: FileUser { user: 2, group: 3 },
             follow_symlinks: true,
         })),
         BrokerOperation::File(FileRequest::PathStatus(PathFileStatusRequest {
-            dir: PathAnchor::Cwd {
-                pending_child: None
-            },
+            dir: PathAnchor::Cwd(IoTarget::Thread(ThreadId(32))),
             path: sequence(5, 9),
             user: FileUser { user: 2, group: 3 },
             follow_symlinks: false,
@@ -522,7 +518,10 @@ fn request_codec_round_trips_all_variants() {
             }
         }),
         BrokerOperation::File(FileRequest::Chown(ChownFileRequest {
-            dir: PathAnchor::Fd(GuestFd(7)),
+            dir: PathAnchor::Fd {
+                io: IoTarget::Caller,
+                fd: GuestFd(7)
+            },
             path: sequence(7, 9),
             acting_user: FileUser { user: 0, group: 0 },
             follow_symlinks: true,
@@ -561,8 +560,14 @@ fn request_codec_round_trips_all_variants() {
             user: FileUser { user: 2, group: 3 },
         })),
         BrokerOperation::File(FileRequest::Rename(RenameFileRequest {
-            old_dir: PathAnchor::Object(ObjectHandle(0)),
-            new_dir: PathAnchor::Object(handle),
+            old_dir: PathAnchor::Fd {
+                io: IoTarget::Thread(ThreadId(32)),
+                fd: GuestFd(7)
+            },
+            new_dir: PathAnchor::Fd {
+                io: IoTarget::PendingChild(ProcessId(77)),
+                fd: GuestFd(8)
+            },
             paths: largest_sequence,
             old_path_length: 3,
             user: FileUser { user: 2, group: 3 },
@@ -609,26 +614,24 @@ fn request_codec_round_trips_all_variants() {
             user: FileUser::ROOT,
         })),
         BrokerOperation::File(FileRequest::Chdir {
-            pending_child: Some(ProcessId(77)),
-            dir: PathAnchor::Cwd {
-                pending_child: Some(ProcessId(77))
-            },
+            io: IoTarget::PendingChild(ProcessId(77)),
+            dir: PathAnchor::Cwd(IoTarget::PendingChild(ProcessId(77))),
             path: sequence(14, 9),
             user: FileUser::ROOT,
         }),
         BrokerOperation::Fd(FdRequest {
-            pending_child: None,
+            io: IoTarget::Caller,
             operation: FdOperation::File {
                 fd: GuestFd(7),
                 operation: crate::fd::FdFileOperation::Chdir(FileUser::ROOT)
             },
         }),
         BrokerOperation::File(FileRequest::GetCwd {
-            pending_child: None,
+            io: IoTarget::Caller,
             buffer: sequence(14, 256)
         }),
         BrokerOperation::Fd(FdRequest {
-            pending_child: Some(ProcessId(77)),
+            io: IoTarget::PendingChild(ProcessId(77)),
             operation: FdOperation::Stat {
                 target: FileTarget::Cwd,
                 expected: None
@@ -645,8 +648,8 @@ fn request_codec_round_trips_all_variants() {
             },
         }),
         BrokerOperation::File(FileRequest::SetPathTimes {
-            dir: PathAnchor::PendingFd {
-                child: ProcessId(77),
+            dir: PathAnchor::Fd {
+                io: IoTarget::PendingChild(ProcessId(77)),
                 fd: GuestFd(3)
             },
             path: sequence(14, 42),
@@ -655,10 +658,11 @@ fn request_codec_round_trips_all_variants() {
         }),
         BrokerOperation::File(FileRequest::SetProcessExecutable {
             handle,
-            close_on_exec: true
+            close_on_exec: true,
+            io: IoTarget::Thread(ThreadId(32)),
         }),
         BrokerOperation::Fd(FdRequest {
-            pending_child: Some(ProcessId(77)),
+            io: IoTarget::PendingChild(ProcessId(77)),
             operation: FdOperation::FileAttribute {
                 target: FileTarget::Cwd,
                 operation: FileAttributeOperation::Chown {
@@ -672,25 +676,38 @@ fn request_codec_round_trips_all_variants() {
                 },
             },
         }),
-        BrokerOperation::Thread(ThreadRequest::Create),
+        fd(FdOperation::CloseRange {
+            first: GuestFd(3),
+            last: GuestFd(u32::MAX),
+            cloexec: true,
+            unshare: true
+        }),
+        BrokerOperation::Thread(ThreadRequest::Create(CloneIo {
+            source: IoTarget::Thread(ThreadId(32)),
+            share_fs: true,
+            share_files: false
+        })),
         BrokerOperation::Thread(ThreadRequest::Exit(thread_id(u32::MAX))),
         BrokerOperation::Process(ProcessRequest::AllocateChild(AllocateChildRequest {
             new_pid_namespace: None,
             sibling: false,
             inherit_segment_attachments: true,
             vfork: false,
+            io: CloneIo::SHARE,
         })),
         BrokerOperation::Process(ProcessRequest::AllocateChild(AllocateChildRequest {
             new_pid_namespace: Some(PidNamespaceOptions::new(true, false)),
             sibling: true,
             inherit_segment_attachments: false,
             vfork: true,
+            io: CloneIo::default(),
         })),
         BrokerOperation::Process(ProcessRequest::AllocateChild(AllocateChildRequest {
             new_pid_namespace: Some(PidNamespaceOptions::new(false, true)),
             sibling: false,
             inherit_segment_attachments: false,
             vfork: false,
+            io: CloneIo::default(),
         })),
         BrokerOperation::Process(ProcessRequest::CreateNamespaces(CreateNamespacesRequest {
             process_id: process_id(7),
@@ -698,6 +715,7 @@ fn request_codec_round_trips_all_variants() {
             new_segment_namespace: false,
             copy_host_names: false,
             copy_mount_view: true,
+            ..CreateNamespacesRequest::default()
         })),
         BrokerOperation::Process(ProcessRequest::CreateNamespaces(CreateNamespacesRequest {
             process_id: process_id(u32::MAX),
@@ -705,6 +723,8 @@ fn request_codec_round_trips_all_variants() {
             new_segment_namespace: true,
             copy_host_names: true,
             copy_mount_view: false,
+            unshare_files: true,
+            ..CreateNamespacesRequest::default()
         })),
         BrokerOperation::Process(ProcessRequest::CreateNamespaces(CreateNamespacesRequest {
             process_id: process_id(1),
@@ -712,6 +732,8 @@ fn request_codec_round_trips_all_variants() {
             new_segment_namespace: false,
             copy_host_names: true,
             copy_mount_view: true,
+            unshare_fs: true,
+            ..CreateNamespacesRequest::default()
         })),
         fd(FdOperation::PidfdJoin {
             fd: GuestFd(3),
@@ -822,7 +844,7 @@ fn request_codec_round_trips_all_variants() {
             name: sequence(0, 0),
         })),
         BrokerOperation::Fd(FdRequest {
-            pending_child: Some(process_id(u32::MAX)),
+            io: IoTarget::PendingChild(process_id(u32::MAX)),
             operation: FdOperation::Socket {
                 socket: SocketTarget::Retry(u64::MAX),
                 operation: FdSocketOperation::Bind {
@@ -868,7 +890,7 @@ fn request_codec_round_trips_all_variants() {
             },
         }),
         BrokerOperation::Fd(FdRequest {
-            pending_child: None,
+            io: IoTarget::Caller,
             operation: FdOperation::Create {
                 object: FdCreate::UnixPair(CreateUnixSocketRequest {
                     socket_type: SocketType::SeqPacket,
@@ -878,7 +900,7 @@ fn request_codec_round_trips_all_variants() {
             },
         }),
         BrokerOperation::Fd(FdRequest {
-            pending_child: Some(process_id(u32::MAX)),
+            io: IoTarget::PendingChild(process_id(u32::MAX)),
             operation: FdOperation::Create {
                 object: FdCreate::Open(OpenFileRequest {
                     dir: PathAnchor::Object(handle),
@@ -892,7 +914,7 @@ fn request_codec_round_trips_all_variants() {
             },
         }),
         BrokerOperation::Fd(FdRequest {
-            pending_child: None,
+            io: IoTarget::Caller,
             operation: FdOperation::Duplicate {
                 fd: GuestFd(3),
                 target: DupTarget::Exact {
@@ -903,7 +925,7 @@ fn request_codec_round_trips_all_variants() {
             },
         }),
         BrokerOperation::Fd(FdRequest {
-            pending_child: None,
+            io: IoTarget::Caller,
             operation: FdOperation::Exec,
         }),
         fd(FdOperation::Create {
@@ -1036,7 +1058,7 @@ fn file_lock_wire_values_are_stable_and_round_trip() {
         let request = BrokerRequest {
             request_id: TEST_REQUEST_ID,
             operation: BrokerOperation::Fd(FdRequest {
-                pending_child: None,
+                io: IoTarget::Caller,
                 operation: FdOperation::File {
                     fd: GuestFd(7),
                     operation: FdFileOperation::Lock {
@@ -1070,7 +1092,7 @@ fn file_lock_wire_rejects_invalid_operations() {
     let mut encoded = encode_request(&BrokerRequest {
         request_id: TEST_REQUEST_ID,
         operation: BrokerOperation::Fd(FdRequest {
-            pending_child: None,
+            io: IoTarget::Caller,
             operation: FdOperation::File {
                 fd: GuestFd(7),
                 operation: FdFileOperation::Lock {
@@ -1739,7 +1761,7 @@ fn decode_rejects_malformed_handshake_request_frames() {
         decode_handshake_request(&encode_request(&BrokerRequest {
             request_id: TEST_REQUEST_ID,
             operation: BrokerOperation::Fd(FdRequest {
-                pending_child: None,
+                io: IoTarget::Caller,
                 operation: FdOperation::Stat {
                     target: FileTarget::Fd(GuestFd(3)),
                     expected: None
@@ -1788,7 +1810,7 @@ fn decode_rejects_malformed_request_frames() {
     let mut invalid_semaphore_flag = encode_request(&BrokerRequest {
         request_id: TEST_REQUEST_ID,
         operation: BrokerOperation::Fd(FdRequest {
-            pending_child: None,
+            io: IoTarget::Caller,
             operation: FdOperation::Create {
                 object: FdCreate::Event {
                     initial_count: 0,
@@ -1808,7 +1830,7 @@ fn decode_rejects_malformed_request_frames() {
     let mut unknown_fd_io_target = encode_request(&BrokerRequest {
         request_id: TEST_REQUEST_ID,
         operation: BrokerOperation::Fd(FdRequest {
-            pending_child: None,
+            io: IoTarget::Caller,
             operation: FdOperation::Io {
                 file: FdIoTarget::Number {
                     fd: GuestFd(3),
@@ -1831,7 +1853,7 @@ fn decode_rejects_malformed_request_frames() {
     let truncated_timer_set = encode_request(&BrokerRequest {
         request_id: TEST_REQUEST_ID,
         operation: BrokerOperation::Fd(FdRequest {
-            pending_child: None,
+            io: IoTarget::Caller,
             operation: FdOperation::TimerSet {
                 fd: GuestFd(3),
                 setting: TimerSpec::default().into(),
@@ -1915,7 +1937,7 @@ fn decode_rejects_malformed_request_frames() {
     let mut unknown_readiness_queue_flags = encode_request(&BrokerRequest {
         request_id: TEST_REQUEST_ID,
         operation: BrokerOperation::Fd(FdRequest {
-            pending_child: None,
+            io: IoTarget::Caller,
             operation: FdOperation::EpollCtl {
                 queue: GuestFd(1),
                 target: GuestFd(2),
@@ -1990,7 +2012,7 @@ fn decode_rejects_malformed_request_frames() {
     );
     let mut unknown_thread_request = encode_request(&BrokerRequest {
         request_id: TEST_REQUEST_ID,
-        operation: BrokerOperation::Thread(ThreadRequest::Create),
+        operation: BrokerOperation::Thread(ThreadRequest::Create(CloneIo::SHARE)),
     });
     unknown_thread_request[10] = 0xff;
     assert_eq!(
@@ -2044,9 +2066,10 @@ fn decode_rejects_malformed_request_frames() {
             sibling: true,
             inherit_segment_attachments: true,
             vfork: false,
+            io: CloneIo::default(),
         })),
     });
-    assert_eq!(allocate_child[10..], [0, 1, 1, 1, 1, 1, 0]);
+    assert_eq!(allocate_child[10..], [0, 1, 1, 1, 1, 1, 0, 0, 0, 0]);
     for (index, value) in [
         (11, 2),
         (12, 0b100),
@@ -2072,6 +2095,7 @@ fn decode_rejects_malformed_request_frames() {
                 new_segment_namespace: false,
                 copy_host_names: false,
                 copy_mount_view: false,
+                ..CreateNamespacesRequest::default()
             },
         )),
     });
@@ -2092,7 +2116,7 @@ fn decode_rejects_malformed_request_frames() {
     let mut frame = encode_request(&BrokerRequest {
         request_id: TEST_REQUEST_ID,
         operation: BrokerOperation::Fd(FdRequest {
-            pending_child: None,
+            io: IoTarget::Caller,
             operation: FdOperation::Stat {
                 target: FileTarget::Fd(GuestFd(3)),
                 expected: None,
@@ -2299,7 +2323,7 @@ fn decode_rejects_malformed_fs_request_frames() {
     let mut invalid_write = encode_request(&BrokerRequest {
         request_id: TEST_REQUEST_ID,
         operation: BrokerOperation::Fd(FdRequest {
-            pending_child: None,
+            io: IoTarget::Caller,
             operation: FdOperation::File {
                 fd: GuestFd(7),
                 operation: FdFileOperation::MapShared {

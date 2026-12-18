@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use litebox_broker_local::BrokerLocal;
 use litebox_broker_protocol::fd::{
-    FdCreate, FdIoMode, FdIoTarget, FdOperation, FdRequest, FdResponse, GuestFd,
+    FdCreate, FdIoMode, FdIoTarget, FdOperation, FdRequest, FdResponse, GuestFd, IoTarget,
 };
 use litebox_broker_protocol::fs::FileOpenFlags;
 use litebox_broker_protocol::process::{AllocateChildRequest, ProcessStartupData};
@@ -72,7 +72,7 @@ where
 {
     let response = local
         .fd_request(FdRequest {
-            pending_child: None,
+            io: IoTarget::Caller,
             operation: FdOperation::Create {
                 object: FdCreate::Event {
                     initial_count,
@@ -301,7 +301,7 @@ fn run_fake_runner(args: &[OsString]) {
         let fd_request = |operation| {
             local
                 .fd_request(FdRequest {
-                    pending_child: None,
+                    io: IoTarget::Caller,
                     operation,
                 })
                 .unwrap()
@@ -353,7 +353,7 @@ fn run_fake_runner(args: &[OsString]) {
         };
         let sent = local
             .fd_socket_io(
-                None,
+                IoTarget::Caller,
                 FdOperation::Socket {
                     socket: udp.into(),
                     operation: Op::Send {
@@ -379,7 +379,7 @@ fn run_fake_runner(args: &[OsString]) {
             let length = u32::try_from(reply.len()).unwrap();
             match local
                 .fd_socket_io(
-                    None,
+                    IoTarget::Caller,
                     FdOperation::Socket {
                         socket,
                         operation: Op::Receive {
@@ -488,7 +488,7 @@ fn run_fake_runner(args: &[OsString]) {
         .unwrap();
         let mut events = Vec::new();
         local
-            .poll_fds(None, 1, buffer, &bitmap, &mut events)
+            .poll_fds(IoTarget::Caller, 1, buffer, &bitmap, &mut events)
             .unwrap();
         let [event] = events.as_slice() else {
             panic!("expected one poll record");
@@ -504,7 +504,7 @@ fn run_fake_runner(args: &[OsString]) {
     assert_eq!(
         local
             .fd_io(
-                None,
+                IoTarget::Caller,
                 FdIoTarget::from(fd),
                 buffer,
                 FdIoMode::Write { valid: 8 },
@@ -522,7 +522,7 @@ fn run_fake_runner(args: &[OsString]) {
         ..
     } = local
         .fd_request(FdRequest {
-            pending_child: None,
+            io: IoTarget::Caller,
             operation: FdOperation::Create {
                 object: FdCreate::Pipe {
                     capacity: 64,
@@ -543,7 +543,7 @@ fn run_fake_runner(args: &[OsString]) {
     assert_eq!(
         local
             .fd_io(
-                None,
+                IoTarget::Caller,
                 FdIoTarget::from(writer),
                 write_buffer,
                 FdIoMode::Write {
@@ -560,7 +560,7 @@ fn run_fake_runner(args: &[OsString]) {
     assert_eq!(
         local
             .fd_io(
-                None,
+                IoTarget::Caller,
                 FdIoTarget::from(reader),
                 read_buffer,
                 FdIoMode::Read,

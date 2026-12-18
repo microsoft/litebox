@@ -1,10 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-use litebox_broker_protocol::ThreadId;
 use litebox_broker_protocol::message::{
     BrokerOperation, BrokerResult, ThreadRequest, ThreadResponse,
 };
+use litebox_broker_protocol::{ThreadId, process::CloneIo};
 use litebox_broker_transport::channel::LocalCallChannel;
 
 use crate::{BrokerLocal, BrokerLocalError, Result};
@@ -15,8 +15,8 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
     /// # Panics
     ///
     /// Panics if the broker returns a response for a different operation.
-    pub fn create_thread(&self) -> Result<ThreadId, Channel::Error> {
-        match self.request_thread(ThreadRequest::Create)? {
+    pub fn create_thread(&self, io: CloneIo) -> Result<ThreadId, Channel::Error> {
+        match self.request_thread(ThreadRequest::Create(io))? {
             ThreadResponse::Create(thread_id) => Ok(thread_id),
             response @ ThreadResponse::Exit => {
                 panic!("broker returned unexpected thread response: {response:?}")

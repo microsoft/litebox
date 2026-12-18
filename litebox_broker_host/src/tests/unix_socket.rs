@@ -35,7 +35,7 @@ fn association_shared_buffer_sequences_stage_unix_socket_data_and_fds() {
         complete_request(handle_request(
             &process,
             BrokerOperation::Fd(FdRequest {
-                pending_child: None,
+                io: litebox_broker_protocol::fd::IoTarget::Caller,
                 operation,
             }),
             &buffers,

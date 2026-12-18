@@ -383,7 +383,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
         let wants_write = prot.contains(ProtFlags::PROT_WRITE);
         let object = match self.global.litebox.fd_shared_object::<_, PAGE_SIZE>(
-            self.pending_fd_child(),
+            self.io_target(),
             GuestFd::try_from(fd).map_err(|_| Errno::EBADF)?,
             self.global.platform,
             (offset + len) as u64,

@@ -48,12 +48,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
             .0)
     }
 
-    /// Installs CLONE_PIDFD in the parent after the child table is copied.
+    /// Installs CLONE_PIDFD and returns its fd and rollback token.
     pub(crate) fn install_child_pidfd(
         &self,
         child: &PendingChild,
         dest: UserPtrMut<i32>,
-    ) -> Result<GuestFd, Errno> {
+    ) -> Result<(GuestFd, u64), Errno> {
         let response = self.fd_request(FdOperation::Create {
             object: FdCreate::Pidfd(OpenProcessHandleRequest {
                 process_id: child.identity().process_id,
@@ -69,6 +69,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
             self.rollback_fds(first, None, installed);
             return Err(Errno::EFAULT);
         }
-        Ok(first)
+        Ok((first, installed))
     }
 }

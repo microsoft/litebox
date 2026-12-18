@@ -24,14 +24,14 @@ use litebox_broker_protocol::fs::{
     FileAccessMode, FileError, FileOpenFlags, FileStatusFlags, SetStatusFlagsRequest,
 };
 use litebox_broker_protocol::process::{
-    AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest, HostName,
-    HostNameKind, HostNames, JoinedNamespaces, PidNamespaceOptions, ProcessExitStatus,
+    AllocateChildRequest, ChildExit, ChildSelector, CloneIo, CpuTime, CreateNamespacesRequest,
+    HostName, HostNameKind, HostNames, JoinedNamespaces, PidNamespaceOptions, ProcessExitStatus,
     ProcessIdentity, ProcessInfo, ResourceKind, ResourceLimit, ThreadInfo,
 };
 
 use crate::pid_namespace::PerNamespaceIds;
 use crate::process_group::ProcessGroup;
-use litebox_broker_protocol::fd::GuestFd;
+use litebox_broker_protocol::fd::{GuestFd, IoTarget};
 use litebox_broker_protocol::readiness::ReadinessFlags;
 use litebox_broker_protocol::signal::MAX_SIGNAL;
 use litebox_broker_protocol::{ObjectHandle, ProcessId, ThreadId};
@@ -178,9 +178,134 @@ struct ProcessReferences {
     pending_handles: usize,
 }
 
+#[derive(Default)]
 pub(crate) struct FsState {
     // None is the initial root, which does not need an open reference.
     pub(crate) cwd: Mutex<Option<crate::fs::HeldFile>>,
+}
+
+#[derive(Clone, Default)]
+struct IoState {
+    files: Arc<crate::fd::FdTable>,
+    fs: Arc<FsState>,
+}
+
+struct ProcessThread {
+    ids: PerNamespaceIds,
+    io: IoState,
+}
+
+/// The process and I/O state selected for one request. The state stays alive without holding
+/// the process's thread lock during filesystem, descriptor or provider operations.
+pub struct BrokerTask<'a> {
+    process: &'a BrokerProcess,
+    pub(crate) thread: ThreadId,
+    pub(crate) files: Arc<crate::fd::FdTable>,
+    pub(crate) fs_state: Arc<FsState>,
+    pub(crate) readiness: Option<&'a Arc<dyn ReadinessSink>>,
+}
+
+impl<'a> BrokerTask<'a> {
+    /// Enables readiness publication for the association serving this request.
+    #[must_use]
+    pub fn with_readiness<'b>(self, sink: &'b Arc<dyn ReadinessSink>) -> BrokerTask<'b>
+    where
+        'a: 'b,
+    {
+        BrokerTask {
+            readiness: Some(sink),
+            ..self
+        }
+    }
+
+    pub(crate) fn selector(&self) -> IoTarget {
+        IoTarget::Thread(self.thread)
+    }
+
+    fn clone_fs(&self, share: bool) -> Arc<FsState> {
+        if share {
+            self.fs_state.clone()
+        } else {
+            Arc::new(FsState {
+                cwd: Mutex::new(self.fs_state.cwd.lock().clone()),
+            })
+        }
+    }
+
+    fn clone_io(&self, share_files: bool, share_fs: bool) -> Result<IoState> {
+        Ok(IoState {
+            files: if share_files {
+                self.files.clone()
+            } else {
+                self.copy_files(None)?
+            },
+            fs: self.clone_fs(share_fs),
+        })
+    }
+
+    fn take_private_files(&mut self) -> Result<()> {
+        // One reference is in the authoritative thread entry and one is in this request.
+        if Arc::strong_count(&self.files) > 2 {
+            self.files = self.copy_files(None)?;
+        }
+        Ok(())
+    }
+
+    /// Closes or marks a range, optionally detaching from the shared table first.
+    pub fn close_range(
+        mut self,
+        first: GuestFd,
+        last: GuestFd,
+        cloexec: bool,
+        unshare: bool,
+    ) -> Result<()> {
+        if unshare {
+            self.take_private_files()?;
+        }
+        self.sweep_fds(first, last, cloexec, false)?;
+        if unshare {
+            let thread = self.thread;
+            self.install_io(thread)?;
+        }
+        Ok(())
+    }
+
+    /// Detaches the table before applying CLOEXEC, and leaves the surviving task's state
+    /// at the initial thread ID (the shim rebinds a nonleader at exec).
+    pub fn exec(mut self) -> Result<()> {
+        self.take_private_files()?;
+        self.close_on_exec()?;
+        let initial = self.initial_thread_id();
+        self.install_io(initial)
+    }
+
+    fn install_io(self, thread: ThreadId) -> Result<()> {
+        let old = {
+            let mut threads = self.process.threads.lock();
+            let target = threads.get_mut(&thread).ok_or(BrokerError::UnknownObject)?;
+            core::mem::replace(
+                &mut target.io,
+                IoState {
+                    files: self.files,
+                    fs: self.fs_state,
+                },
+            )
+        };
+        drop(old);
+        Ok(())
+    }
+
+    pub(crate) fn replace_cwd(&self, dir: crate::fs::HeldFile, pending: bool) -> Result<()> {
+        self.replace_held_file(&self.fs_state.cwd, dir, pending)
+    }
+}
+
+impl core::ops::Deref for BrokerTask<'_> {
+    type Target = BrokerProcess;
+
+    fn deref(&self) -> &Self::Target {
+        self.process
+    }
 }
 
 /// What a namespace's thread registry records about one live thread with an
@@ -275,8 +400,6 @@ pub struct BrokerProcess {
     ///
     /// No other lock is taken while this one is held.
     children_namespace: Mutex<Option<Arc<PidNamespace>>>,
-    // XXX: Share this state between processes created with CLONE_FS.
-    pub(crate) fs_state: Arc<FsState>,
     /// The file of the program image this process runs, if it has loaded one: its creator's until
     /// it loads its own.
     pub(crate) executable: Mutex<Option<crate::fs::HeldFile>>,
@@ -308,8 +431,9 @@ pub struct BrokerProcess {
     pub(crate) caller_credential: CallerCredential,
     /// Handles of the live object references owned by this process.
     references: Mutex<ProcessReferences>,
-    // XXX: Share this table for CLONE_FILES across processes.
-    pub(crate) files: Arc<crate::fd::FdTable>,
+    /// Descriptor references remain charged to their installer until the last table drops them.
+    fd_references: Arc<AtomicUsize>,
+    pub(crate) fd_retries: Mutex<crate::fd::FdRetries>,
     // Pending fd handles are usable only via the creator's association until handoff; typed
     // shim clients borrow them and never issue Drop RPCs.
     pending_fd_access: Option<(ProcessKey, Arc<AtomicBool>)>,
@@ -322,7 +446,7 @@ pub struct BrokerProcess {
     /// Each entry owns the thread's IDs in its process's namespace and every
     /// namespace above; the thread registry of each of those namespaces
     /// describes the thread with a [`BrokerThreadInfo`].
-    threads: Mutex<HashMap<ThreadId, PerNamespaceIds>>,
+    threads: Mutex<HashMap<ThreadId, ProcessThread>>,
     /// IDs of the threads that ended with this process, which stay allocated
     /// until teardown decides whether they can be reused.
     ended_thread_ids: Mutex<Vec<PerNamespaceIds>>,
@@ -742,9 +866,6 @@ impl BrokerProcess {
                 }),
             ),
             children_namespace: Mutex::new(None),
-            fs_state: Arc::new(FsState {
-                cwd: Mutex::new(creator.and_then(|creator| creator.fs_state.cwd.lock().clone())),
-            }),
             executable: Mutex::new(creator.and_then(|creator| creator.executable.lock().clone())),
             session_keyring: Mutex::new(creator.map_or(SessionKeyring::Absent, |creator| {
                 creator.session_keyring.lock().clone()
@@ -782,7 +903,8 @@ impl BrokerProcess {
                 handles: Vec::new(),
                 pending_handles: 0,
             }),
-            files: Arc::default(),
+            fd_references: Arc::default(),
+            fd_retries: Mutex::default(),
             pending_fd_access: creator
                 .map(|creator| (creator.key, Arc::new(AtomicBool::new(true)))),
             pending_fd_calls: AtomicUsize::new(0),
@@ -856,7 +978,11 @@ impl BrokerProcess {
             self.initial_thread_id.get().is_none(),
             "broker process initial thread was created twice"
         );
-        let thread_id = self.add_thread(true)?;
+        self.init_thread(IoState::default())
+    }
+
+    fn init_thread(&self, io: IoState) -> Result<()> {
+        let thread_id = self.add_thread(true, io)?;
         self.initial_thread_id.call_once(|| thread_id);
         Ok(())
     }
@@ -919,6 +1045,15 @@ impl BrokerProcess {
             .ok_or(BrokerError::PeerClosed)
     }
 
+    #[cfg(test)]
+    pub(crate) fn create_child(
+        &self,
+        pid_namespace: &Arc<PidNamespace>,
+        sibling: bool,
+    ) -> Result<Arc<Self>> {
+        self.create_child_with_io(pid_namespace, sibling, CloneIo::default())
+    }
+
     /// Creates one child of this process and its initial thread, with IDs in
     /// `pid_namespace`, which is this process's namespace or nested in it, in
     /// this process's job, with its file service, credential and host names.
@@ -928,11 +1063,13 @@ impl BrokerProcess {
     /// child until it starts. Returns `PeerClosed` if this process's owner
     /// died, it exited or its job is terminating. If initial-thread creation
     /// fails, the child is discarded before the error is returned.
-    pub(crate) fn create_child(
+    fn create_child_with_io(
         &self,
         pid_namespace: &Arc<PidNamespace>,
         sibling: bool,
+        io: CloneIo,
     ) -> Result<Arc<BrokerProcess>> {
+        let source = self.select_thread(io.source)?;
         // Snapshot the creator's file service, even for a sibling, without holding the process tree
         // lock.
         let fs = self.file_service()?;
@@ -981,7 +1118,18 @@ impl BrokerProcess {
             }
             child
         };
-        if let Err(error) = child.create_initial_thread() {
+        let started = (|| {
+            let files = if io.share_files {
+                source.files.clone()
+            } else {
+                source.copy_files(Some(&child))?
+            };
+            child.init_thread(IoState {
+                files,
+                fs: source.clone_fs(io.share_fs),
+            })
+        })();
+        if let Err(error) = started {
             child.discard(error);
             return Err(error);
         }
@@ -1018,6 +1166,7 @@ impl BrokerProcess {
             .map(|options| self.new_nested_pid_namespace(options))
             .transpose()?;
         let mut fs_copy = None;
+        let mut replaced_io = None;
         let replaced_fs = loop {
             // Copying takes file service locks, which may not nest in a
             // process's, so the copy is made first, and again if the target's
@@ -1054,7 +1203,33 @@ impl BrokerProcess {
                 continue;
             }
 
-            // The only check left, last since its lock may not nest another.
+            let detach_fs = request.unshare_fs || request.copy_mount_view;
+            let task = if request.unshare_files || detach_fs {
+                let io = match request.io {
+                    IoTarget::PendingChild(pid) if pid == request.process_id && child.is_some() => {
+                        IoTarget::Caller
+                    }
+                    io => io,
+                };
+                Some(target.select_thread(io)?)
+            } else {
+                None
+            };
+            let detached = task
+                .as_ref()
+                .map(|task| task.clone_io(!request.unshare_files, !detach_fs))
+                .transpose()?;
+            let mut threads = task.as_ref().map(|_| target.threads.lock());
+            let entry = if let (Some(task), Some(threads)) = (&task, &mut threads) {
+                Some(
+                    threads
+                        .get_mut(&task.thread)
+                        .ok_or(BrokerError::UnknownObject)?,
+                )
+            } else {
+                None
+            };
+
             // Each later change locks only its own namespace and cannot fail.
             if pid_namespace.is_some() {
                 let mut children_namespace = self.children_namespace.lock();
@@ -1073,12 +1248,16 @@ impl BrokerProcess {
             if request.new_segment_namespace {
                 target.segments.lock().reset_namespace();
             }
+            if let (Some(entry), Some(detached)) = (entry, detached) {
+                replaced_io = Some(core::mem::replace(&mut entry.io, detached));
+            }
             // Leaving the loop releases the locks before the replaced file service drops.
             break fs_copy
                 .take()
                 .and_then(|(_, copy)| target_state.fs.replace(MountMember::new(copy)));
         };
         drop(replaced_fs);
+        drop(replaced_io);
         Ok(())
     }
 
@@ -1124,7 +1303,7 @@ impl BrokerProcess {
     ///   it, since the creator may still replace the source's view.
     pub fn join_pidfd_namespaces(
         &self,
-        files: &Self,
+        files: &BrokerTask<'_>,
         fd: GuestFd,
         children_pid_namespace: bool,
         mount_view: bool,
@@ -1172,6 +1351,9 @@ impl BrokerProcess {
             None
         };
         let joined_mount_view = if mount_view {
+            if Arc::strong_count(&files.fs_state) > 2 {
+                return Err(BrokerError::InvalidArgument);
+            }
             // Taken under the source's state lock, so that a move of a mount onto the source's
             // root (see `replace_mount_view`) either counts this process or has happened.
             Some(source.mount_member()?)
@@ -1189,7 +1371,7 @@ impl BrokerProcess {
             }
             if let Some(view) = joined_mount_view {
                 _replaced_mount_view = state.fs.replace(view);
-                _replaced_cwd = self.fs_state.cwd.lock().take();
+                _replaced_cwd = files.fs_state.cwd.lock().take();
             }
             // Last, since its lock may not nest another.
             let mut children_namespace = self.children_namespace.lock();
@@ -1237,8 +1419,12 @@ impl BrokerProcess {
             new_pid_namespace,
             sibling,
             inherit_segment_attachments,
-            ..
+            io,
+            vfork,
         } = request;
+        if vfork && (io.share_files || io.share_fs) {
+            return Err(BrokerError::InvalidArgument);
+        }
         if !self.core.policy.process_duplication_enabled() {
             return Err(BrokerError::PolicyDenied);
         }
@@ -1256,8 +1442,8 @@ impl BrokerProcess {
             Some(options) => self.new_nested_pid_namespace(options)?,
             None => self.children_namespace(),
         };
-        let child = self.create_child(&pid_namespace, sibling)?;
-        let result = self.copy_fds_to(&child).and_then(|()| {
+        let child = self.create_child_with_io(&pid_namespace, sibling, io)?;
+        let result = {
             let mut state = self.state.lock();
             if !self.accepts_operations(&state) {
                 Err(BrokerError::PeerClosed)
@@ -1303,7 +1489,7 @@ impl BrokerProcess {
                     identity
                 }
             }
-        });
+        };
         if result.is_err() {
             child.discard(BrokerError::PeerClosed);
         }
@@ -1462,15 +1648,57 @@ impl BrokerProcess {
         let pending = state.pending_children.swap_remove(index);
         pending.process.revoke_pending_fd_access();
         drop(state);
-        pending.process.reset_fd_readiness();
+        pending.process.reset_fd_readiness(true);
         pending
     }
 
-    /// Runs one descriptor-table operation on this process or its pending child.
+    /// Finds the broker's object handle behind an initial-thread descriptor for tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fd_handle(&self, number: GuestFd) -> Result<ObjectHandle> {
+        self.initial_task()?.fd_handle(number)
+    }
+
+    /// Finds the kind of an initial-thread descriptor for broker test instrumentation.
+    #[cfg(feature = "test-support")]
+    pub fn fd_kind(&self, number: GuestFd) -> Result<litebox_broker_protocol::fd::FdKind> {
+        self.initial_task()?.fd_kind(number)
+    }
+
+    /// Borrows the initial thread's I/O state.
+    pub fn initial_task(&self) -> Result<BrokerTask<'_>> {
+        self.select_thread(IoTarget::Caller)
+    }
+
+    fn select_thread(&self, io: IoTarget) -> Result<BrokerTask<'_>> {
+        let thread = match io {
+            IoTarget::Caller => *self
+                .initial_thread_id
+                .get()
+                .ok_or(BrokerError::UnknownObject)?,
+            IoTarget::Thread(thread) => thread,
+            IoTarget::PendingChild(_) => return Err(BrokerError::InvalidArgument),
+        };
+        let state = self
+            .threads
+            .lock()
+            .get(&thread)
+            .ok_or(BrokerError::UnknownObject)?
+            .io
+            .clone();
+        Ok(BrokerTask {
+            process: self,
+            thread,
+            files: state.files,
+            fs_state: state.fs,
+            readiness: None,
+        })
+    }
+
+    /// Runs an I/O operation against a thread in this association or its pending child.
     pub fn with_fd_target<R, E: From<BrokerError>>(
         &self,
-        pending_child: Option<ProcessId>,
-        f: impl FnOnce(&Self) -> core::result::Result<R, E>,
+        io: IoTarget,
+        f: impl FnOnce(BrokerTask<'_>) -> core::result::Result<R, E>,
     ) -> core::result::Result<R, E> {
         struct InFlight<'a>(&'a AtomicUsize);
         impl Drop for InFlight<'_> {
@@ -1478,15 +1706,15 @@ impl BrokerProcess {
                 self.0.fetch_sub(1, Ordering::Release);
             }
         }
-        let Some(pid) = pending_child else {
-            return f(self);
+        let Some(pid) = io.pending_child() else {
+            return f(self.select_thread(io)?);
         };
         let child = self.with_pending_child(pid, |child| {
             child.pending_fd_calls.fetch_add(1, Ordering::Relaxed);
             Arc::clone(child)
         })?;
         let _in_flight = InFlight(&child.pending_fd_calls);
-        f(&child)
+        f(child.initial_task()?)
     }
 
     /// Whether this process's creator hasn't started it yet, and so may still replace its
@@ -1503,14 +1731,13 @@ impl BrokerProcess {
         }
     }
 
-    fn reset_fd_readiness(&self) {
-        let process_references = self.references.lock();
-        let mut references = self.core.references.write();
-        for handle in &process_references.handles {
-            if let Some(reference) = references.get_mut(handle)
-                && reference.fd_owned
-            {
+    fn reset_fd_readiness(&self, pending_handoff: bool) {
+        for reference in self.core.references.write().values_mut() {
+            if reference.owner == self.key && reference.fd_owned {
                 reference.readiness = None;
+                if pending_handoff {
+                    reference.fd_readiness.clear();
+                }
             }
         }
     }
@@ -2041,7 +2268,7 @@ impl BrokerProcess {
         self.threads
             .lock()
             .get(&initial)
-            .and_then(|ids| ids.id_in_namespace(pid_namespace))
+            .and_then(|thread| thread.ids.id_in_namespace(pid_namespace))
             .map(ThreadId)
     }
 
@@ -2838,6 +3065,11 @@ impl BrokerProcess {
         Ok(duplicates)
     }
 
+    #[cfg(test)]
+    pub(crate) fn create_thread(&self) -> Result<ThreadId> {
+        self.create_thread_with_io(CloneIo::SHARE)
+    }
+
     /// Creates a broker thread belonging to this process.
     ///
     /// Returns `ResourceExhausted` once this process's job has as many threads
@@ -2847,11 +3079,13 @@ impl BrokerProcess {
     ///
     /// Panics if the shared ID allocator violates its range or uniqueness
     /// invariants.
-    pub fn create_thread(&self) -> Result<ThreadId> {
-        self.add_thread(false)
+    pub fn create_thread_with_io(&self, io: CloneIo) -> Result<ThreadId> {
+        let task = self.select_thread(io.source)?;
+        let state = task.clone_io(io.share_files, io.share_fs)?;
+        self.add_thread(false, state)
     }
 
-    fn add_thread(&self, initial: bool) -> Result<ThreadId> {
+    fn add_thread(&self, initial: bool, io: IoState) -> Result<ThreadId> {
         // Creating a thread fails once the thread count reaches this
         // process's soft limit on tasks, which a new process copies from its
         // creator. The count is the job's, so jobs don't use one another's
@@ -2923,7 +3157,9 @@ impl BrokerProcess {
             );
         }
         assert!(
-            threads.insert(thread_id, ids).is_none(),
+            threads
+                .insert(thread_id, ProcessThread { ids, io })
+                .is_none(),
             "the ID allocator returned an occupied thread ID"
         );
         Ok(thread_id)
@@ -2935,16 +3171,18 @@ impl BrokerProcess {
     /// dropped.
     pub fn exit_thread(&self, thread_id: ThreadId) -> Result<()> {
         let mut threads = self.threads.lock();
-        let ids = threads
+        let thread = threads
             .remove(&thread_id)
             .ok_or(BrokerError::UnknownObject)?;
-        unregister_threads(core::slice::from_ref(&ids));
+        unregister_threads(core::slice::from_ref(&thread.ids));
         // Under the thread table lock, so no signal for the thread arrives later,
         // and before its IDs can be reused.
         self.signals.discard_signals_of_thread(thread_id);
+        let retries = self.fd_retries.lock().remove_thread(thread_id);
         drop(threads);
+        drop(retries);
         self.uncount_threads(1);
-        ids.release();
+        thread.ids.release();
         Ok(())
     }
 
@@ -3069,18 +3307,26 @@ impl BrokerProcess {
             return Err(BrokerError::InvalidRights);
         }
 
+        target.duplicate_open_reference(object, rights)
+    }
+
+    pub(crate) fn duplicate_open_reference(
+        &self,
+        object: Arc<RwLock<ObjectEntry>>,
+        rights: ObjectRights,
+    ) -> Result<ObjectHandle> {
         if !object.read().is_duplicable() {
             return Err(BrokerError::UnsupportedOperation);
         }
 
-        let target_rights = target
+        let target_rights = self
             .core
             .policy
-            .principal_object_rights(target.caller_credential)?;
+            .principal_object_rights(self.caller_credential)?;
         if !target_rights.contains(rights) {
             return Err(BrokerError::PolicyDenied);
         }
-        target.create_object_reference_with_rights(object, rights)
+        self.create_object_reference_with_rights(object, rights)
     }
 
     /// Returns the object `handle` refers to, and the reference's rights.
@@ -3120,8 +3366,16 @@ impl BrokerProcess {
                 .filter(|reference| reference.owner == self.key)
                 .ok_or(BrokerError::UnknownObject)?;
             if reference.readiness.is_none() {
-                reference.readiness = reference.object.read().watch(handle, readiness_sink)?;
+                reference.readiness = reference
+                    .object
+                    .read()
+                    .watch(handle, || readiness_sink.clone())?;
             }
+        }
+        drop(references);
+        drop(process_references);
+        if let Ok(task) = self.initial_task() {
+            task.watch_files(readiness_sink)?;
         }
         Ok(())
     }
@@ -3241,6 +3495,7 @@ impl BrokerProcess {
             .handles
             .len()
             .checked_add(pending_and_additional)
+            .and_then(|count| count.checked_add(self.fd_references.load(Ordering::Relaxed)))
             .is_none_or(|count| count > self.core.limits.max_references_per_process)
         {
             return Err(BrokerError::ResourceExhausted);
@@ -3271,6 +3526,7 @@ impl BrokerProcess {
                 process_reference_index,
                 readiness,
                 fd_owned: false,
+                fd_readiness: Vec::new(),
                 pending_fd_access: None,
             },
         );
@@ -3347,29 +3603,88 @@ impl BrokerProcess {
                 .filter(|reference| reference.owner == self.key)
                 .ok_or(BrokerError::UnknownObject)?;
             if reference.readiness.is_none() {
-                reference.readiness = reference.object.read().watch(*handle, sink)?;
+                reference.readiness = reference.object.read().watch(*handle, || sink.clone())?;
             }
         }
         Ok(())
     }
 
-    pub(crate) fn mark_fd_handles(&self, handles: &[ObjectHandle]) -> Result<()> {
-        let mut references = self.core.references.write();
-        if handles.iter().any(|handle| {
-            !references
-                .get(handle)
-                .is_some_and(|reference| reference.owner == self.key && !reference.fd_owned)
-        }) {
-            return Err(BrokerError::UnknownObject);
+    pub(crate) fn take_fd_handles<const N: usize>(
+        &self,
+        handles: [ObjectHandle; N],
+    ) -> Result<[Arc<crate::fd::FdReference>; N]> {
+        let state = self.state.lock();
+        if !(self.awaits_startup(&state) || self.accepts_operations(&state)) {
+            return Err(BrokerError::PeerClosed);
         }
-        for handle in handles {
-            let reference = references.get_mut(handle).unwrap();
+        let mut owned = self.references.lock();
+        let mut references = self.core.references.write();
+        for (i, handle) in handles.iter().enumerate() {
+            let reference = references.get(handle).ok_or(BrokerError::UnknownObject)?;
+            if reference.owner != self.key || reference.fd_owned || handles[..i].contains(handle) {
+                return Err(BrokerError::UnknownObject);
+            }
+            if owned.handles.get(reference.process_reference_index) != Some(handle) {
+                return Err(BrokerError::Internal);
+            }
+        }
+        self.fd_references.fetch_add(N, Ordering::Relaxed);
+        Ok(handles.map(|handle| {
+            let reference = references.get_mut(&handle).unwrap();
             reference.fd_owned = true;
             reference
                 .pending_fd_access
                 .clone_from(&self.pending_fd_access);
+            let index = reference.process_reference_index;
+            owned.handles.swap_remove(index);
+            if let Some(moved) = owned.handles.get(index) {
+                references.get_mut(moved).unwrap().process_reference_index = index;
+            }
+            Arc::new(crate::fd::FdReference {
+                handle,
+                core: Arc::downgrade(&self.core),
+                charged: self.fd_references.clone(),
+            })
+        }))
+    }
+
+    pub(crate) fn watch_fd(
+        &self,
+        handle: ObjectHandle,
+        sink: &Arc<dyn ReadinessSink>,
+    ) -> Result<Option<ReadinessRegistration>> {
+        let mut references = self.core.references.write();
+        let reference = references
+            .get_mut(&handle)
+            .ok_or(BrokerError::UnknownObject)?;
+        if let Some(primary) = &reference.readiness
+            && primary.is_for(sink)
+        {
+            return Ok(Some(primary.clone()));
         }
-        Ok(())
+        reference
+            .fd_readiness
+            .retain(|(sink, _)| sink.strong_count() != 0);
+        let weak = Arc::downgrade(sink);
+        if let Some((_, registration)) = reference
+            .fd_readiness
+            .iter()
+            .find(|(sink, _)| sink.ptr_eq(&weak))
+        {
+            return Ok(Some(registration.clone()));
+        }
+        let registration = reference
+            .object
+            .read()
+            .watch(handle, || crate::readiness::weak_sink(&weak))?;
+        if let Some(registration) = &registration {
+            reference
+                .fd_readiness
+                .try_reserve(1)
+                .map_err(|_| BrokerError::OutOfMemory)?;
+            reference.fd_readiness.push((weak, registration.clone()));
+        }
+        Ok(registration)
     }
 
     /// Returns the current readiness of a broker-owned object.
@@ -3402,7 +3717,7 @@ impl BrokerProcess {
         object::set_status_flags(&object, request.mask, request.flags)
     }
 
-    /// Replaces `current`, this process's file service, with `view`, and its working directory
+    /// Replaces `current`, this process's file service, with `view`, and its working directories
     /// with the new root. Fails with `Busy` if other processes share `current`.
     pub(crate) fn replace_mount_view(
         &self,
@@ -3410,7 +3725,7 @@ impl BrokerProcess {
         view: Arc<dyn FileService>,
     ) -> Result<crate::fs::FileResult<()>> {
         let view = MountMember::new(view);
-        let (replaced, cwd) = {
+        let (replaced, cwds) = {
             // A process the host creates with `current` later keeps it unchanged.
             let mut state = self.state.lock();
             if !(self.awaits_startup(&state) || self.accepts_operations(&state)) {
@@ -3423,16 +3738,22 @@ impl BrokerProcess {
             {
                 return Ok(Err(FileError::Busy));
             }
-            (state.fs.replace(view), self.fs_state.cwd.lock().take())
+            // The mount view changes process-wide, even when the working directories differ.
+            let threads = self.threads.lock();
+            let mut cwds = Vec::new();
+            cwds.try_reserve_exact(threads.len())
+                .map_err(|_| BrokerError::OutOfMemory)?;
+            cwds.extend(
+                threads
+                    .values()
+                    .filter_map(|thread| thread.io.fs.cwd.lock().take()),
+            );
+            (state.fs.replace(view), cwds)
         };
         // Dropped outside this process's locks, but maybe under the view's mount lock.
         drop(replaced);
-        drop(cwd);
+        drop(cwds);
         Ok(Ok(()))
-    }
-
-    pub(crate) fn replace_cwd(&self, dir: crate::fs::HeldFile, pending: bool) -> Result<()> {
-        self.replace_held_file(&self.fs_state.cwd, dir, pending)
     }
 
     pub(crate) fn replace_executable(&self, file: crate::fs::HeldFile) -> Result<()> {
@@ -3463,7 +3784,7 @@ impl BrokerProcess {
     /// Destruction happens after releasing the process-wide reference-table
     /// lock, so an object may safely release platform resources.
     pub fn close_object_reference(&self, handle: ObjectHandle) -> Result<()> {
-        let reference = self.remove_object_reference(handle, false)?;
+        let reference = self.remove_object_reference(handle)?;
         let pending = self.pending_opens.lock().remove(&handle);
         if let Some(open) = pending {
             open.cancel();
@@ -3472,13 +3793,7 @@ impl BrokerProcess {
         Ok(())
     }
 
-    /// Infallible because the caller has already freed the descriptor number, as Linux close does.
-    /// The handle may already be gone if the process is concurrently releasing its references.
-    pub(crate) fn close_fd_handle(&self, handle: ObjectHandle) {
-        drop(self.remove_object_reference(handle, true));
-    }
-
-    fn remove_object_reference(&self, handle: ObjectHandle, fd: bool) -> Result<ObjectReference> {
+    fn remove_object_reference(&self, handle: ObjectHandle) -> Result<ObjectReference> {
         let mut process_references = self.references.lock();
         let reference_handles = &mut process_references.handles;
         let mut references = self.core.references.write();
@@ -3490,7 +3805,7 @@ impl BrokerProcess {
         // reach the shared rollback below instead of dropping the removed
         // reference while either reference-index lock is held.
         let removal_result = (|| {
-            if reference.owner != self.key || reference.fd_owned != fd {
+            if reference.owner != self.key || reference.fd_owned {
                 return Err(BrokerError::UnknownObject);
             }
             if reference_handles.get(index) != Some(&handle) {
@@ -3586,8 +3901,6 @@ impl BrokerProcess {
     ///
     /// Calling this method more than once is harmless.
     fn release_references(&self) -> bool {
-        let cwd = self.fs_state.cwd.lock().take();
-        drop(cwd);
         let executable = self.executable.lock().take();
         drop(executable);
         let session_keyring =
@@ -3595,9 +3908,11 @@ impl BrokerProcess {
         drop(session_keyring);
         self.segments.lock().close(self);
         self.revoke_pending_fd_access();
-        self.retire_fds();
+        self.reset_fd_readiness(false);
         let pending_opens = core::mem::take(&mut *self.pending_opens.lock());
-        drop(pending_opens);
+        for (_, open) in pending_opens {
+            open.cancel();
+        }
         let mut invariant_fault = self.references.lock().pending_handles != 0;
         loop {
             let Some(handle) = self.references.lock().handles.pop() else {
@@ -3630,7 +3945,7 @@ impl BrokerProcess {
             let stale = {
                 let references = self.core.references.read();
                 references.iter().find_map(|(handle, reference)| {
-                    (reference.owner == self.key).then_some(*handle)
+                    (reference.owner == self.key && !reference.fd_owned).then_some(*handle)
                 })
             };
             let Some(handle) = stale else {
@@ -3646,7 +3961,7 @@ impl BrokerProcess {
                 .references
                 .read()
                 .values()
-                .any(|reference| reference.owner == self.key)
+                .any(|reference| reference.owner == self.key && !reference.fd_owned)
         );
 
         // Dropping the account may release provider state, so it must not
@@ -3696,14 +4011,18 @@ impl BrokerProcess {
     /// allocated and they stay counted in the core's active thread count.
     fn take_threads(&self) -> Vec<PerNamespaceIds> {
         let mut table = self.threads.lock();
-        let ids = core::mem::take(&mut *table)
+        let (ids, io): (Vec<_>, Vec<_>) = core::mem::take(&mut *table)
             .into_values()
-            .collect::<Vec<_>>();
+            .map(|thread| (thread.ids, thread.io))
+            .unzip();
         // Under the thread table lock, so a registered thread is always in it.
         unregister_threads(&ids);
         // Under the thread table lock, so no signal for the threads arrives later.
         self.signals.discard_signals_of_threads();
+        let retries = core::mem::take(&mut *self.fd_retries.lock());
         drop(table);
+        drop(retries);
+        drop(io);
         ids
     }
 
@@ -4176,10 +4495,8 @@ mod tests {
         parent
             .create_namespaces(CreateNamespacesRequest {
                 process_id: child_id,
-                children_pid_namespace: None,
-                new_segment_namespace: false,
-                copy_host_names: false,
                 copy_mount_view: true,
+                ..Default::default()
             })
             .unwrap();
         let child = parent.take_child_process(child_id).unwrap();
@@ -4267,9 +4584,8 @@ mod tests {
             .create_namespaces(CreateNamespacesRequest {
                 process_id: child.id(),
                 children_pid_namespace: Some(PidNamespaceOptions::default()),
-                new_segment_namespace: false,
-                copy_host_names: false,
                 copy_mount_view: true,
+                ..Default::default()
             })
             .unwrap();
         assert!(!Arc::ptr_eq(
@@ -5239,7 +5555,7 @@ mod tests {
                 children_pid_namespace: Some(PidNamespaceOptions::default()),
                 new_segment_namespace: true,
                 copy_host_names: true,
-                copy_mount_view: false,
+                ..Default::default()
             }),
             Err(BrokerError::ResourceExhausted),
         );
@@ -5262,10 +5578,9 @@ mod tests {
         // Without the PID namespace, the same request succeeds.
         root.create_namespaces(CreateNamespacesRequest {
             process_id: root.id(),
-            children_pid_namespace: None,
             new_segment_namespace: true,
             copy_host_names: true,
-            copy_mount_view: false,
+            ..Default::default()
         })
         .unwrap();
         assert!(
@@ -5310,10 +5625,8 @@ mod tests {
         );
         root.create_namespaces(CreateNamespacesRequest {
             process_id: child_id,
-            children_pid_namespace: None,
-            new_segment_namespace: false,
             copy_host_names: true,
-            copy_mount_view: false,
+            ..Default::default()
         })
         .unwrap();
         root.set_host_name(child_id, HostNameKind::Host, host_name(b"child"))
@@ -5554,10 +5867,8 @@ mod tests {
         parent
             .create_namespaces(CreateNamespacesRequest {
                 process_id,
-                children_pid_namespace: None,
-                new_segment_namespace: false,
-                copy_host_names: false,
                 copy_mount_view: true,
+                ..Default::default()
             })
             .unwrap();
         let child = broker.pid_namespace.registered_process(process_id).unwrap();
@@ -6560,6 +6871,7 @@ mod tests {
             .unwrap();
         assert_eq!(source.close_object_reference(event), Ok(()));
         let readiness: Arc<dyn ReadinessSink> = readiness_sink();
+        let target = target.initial_task().unwrap();
         let ([reader, writer], _) = target
             .reserve_fds::<2>(false)
             .unwrap()
@@ -6657,6 +6969,8 @@ mod tests {
         .unwrap();
         let install = |process: &BrokerProcess, handle| {
             let ([info], _) = process
+                .initial_task()
+                .unwrap()
                 .reserve_fds::<1>(false)
                 .unwrap()
                 .install(process, process, [(handle, FdKind::File)], &readiness)
@@ -6664,7 +6978,7 @@ mod tests {
             info
         };
         let source_fd = install(&source, file);
-        let mapping = crate::fs::fd_map_shared(&source, source_fd, 0, true)
+        let mapping = crate::fs::fd_map_shared(&source.initial_task().unwrap(), source_fd, 0, true)
             .unwrap()
             .unwrap();
         assert!(mapping.writable);
@@ -6675,7 +6989,7 @@ mod tests {
             .duplicate_object_reference_to(file, &target, ObjectRights::WAIT)
             .unwrap();
         let reader = install(&target, reader);
-        let shared = crate::fs::fd_map_shared(&target, reader, 0, false)
+        let shared = crate::fs::fd_map_shared(&target.initial_task().unwrap(), reader, 0, false)
             .unwrap()
             .unwrap();
         assert!(!shared.writable);
@@ -6686,12 +7000,13 @@ mod tests {
             .unwrap();
         let writer = install(&target, writer);
         assert_eq!(
-            crate::fs::fd_map_shared(&target, writer, 0, false).map(|r| r.map(|_| ())),
+            crate::fs::fd_map_shared(&target.initial_task().unwrap(), writer, 0, false)
+                .map(|r| r.map(|_| ())),
             Ok(Err(FileError::AccessNotAllowed))
         );
 
         for (process, fd) in [(&source, source_fd), (&target, reader), (&target, writer)] {
-            process.close_fd(fd).unwrap();
+            process.initial_task().unwrap().close_fd(fd).unwrap();
         }
         assert_eq!(
             crate::fs::unlink(&source, None, "/mapped", ROOT),
@@ -7467,6 +7782,8 @@ mod tests {
             .process_id_in_namespace(process.pid_namespace())
             .unwrap();
         let FdResponse::Installed { first, .. } = process
+            .initial_task()
+            .unwrap()
             .create_pidfd(
                 process,
                 OpenProcessHandleRequest {
@@ -7522,6 +7839,7 @@ mod tests {
             .unwrap()
             .unwrap();
         // Every reference shares the status flags.
+        let root = root.initial_task().unwrap();
         root.fd_status(
             pidfd,
             Some((FileOpenFlags::NONBLOCKING, FileOpenFlags::NONBLOCKING)),
@@ -7595,7 +7913,7 @@ mod tests {
         torn_down.cleanup(true);
         assert_eq!(published(&torn_down_sink), [HANDLE_RELEASED]);
         assert_eq!(
-            crate::signal::send_pidfd(&observer, torn_down_fd, 0),
+            crate::signal::send_pidfd(&observer.initial_task().unwrap(), torn_down_fd, 0),
             Err(BrokerError::PeerClosed)
         );
 
@@ -7622,7 +7940,11 @@ mod tests {
 
         run_to_exit(&first, EXITED);
         assert_eq!(
-            root.fd_poll(1, &[1 << pidfd.0]).unwrap()[0].state,
+            root.initial_task()
+                .unwrap()
+                .fd_poll(1, &[1 << pidfd.0])
+                .unwrap()[0]
+                .state,
             FdPollState::Ready {
                 object: root.fd_handle(pidfd).unwrap(),
                 flags: ReadinessFlags::default(),
@@ -7646,7 +7968,7 @@ mod tests {
             .unwrap();
         // The process is gone for its handles, even while still held.
         assert_eq!(
-            crate::signal::send_pidfd(&root, pidfd, 0),
+            crate::signal::send_pidfd(&root.initial_task().unwrap(), pidfd, 0),
             Err(BrokerError::PeerClosed)
         );
         drop(child);
@@ -7664,7 +7986,7 @@ mod tests {
         assert_eq!(reused.id(), child_id);
         let signals = crate::signal::open(&reused, readiness_sink()).unwrap();
         assert_eq!(
-            crate::signal::send_pidfd(&root, pidfd, 15),
+            crate::signal::send_pidfd(&root.initial_task().unwrap(), pidfd, 15),
             Err(BrokerError::PeerClosed)
         );
         assert_eq!(
@@ -7673,7 +7995,9 @@ mod tests {
         );
         run_to_exit(&reused, EXITED);
         assert_eq!(
-            root.fd_pidfd_wait(&root, PidfdWaitTarget::Number(pidfd), true),
+            root.initial_task()
+                .unwrap()
+                .fd_pidfd_wait(&root, PidfdWaitTarget::Number(pidfd), true),
             Ok(FdResponse::PidfdMissing { thread: false })
         );
         assert_eq!(
@@ -7703,7 +8027,7 @@ mod tests {
 
         for signal in [0, 15] {
             assert_eq!(
-                crate::signal::send_pidfd(&nested, pidfd, signal),
+                crate::signal::send_pidfd(&nested.initial_task().unwrap(), pidfd, signal),
                 Err(BrokerError::PeerClosed)
             );
         }
@@ -7724,6 +8048,8 @@ mod tests {
         let (to_itself, _) = open_pidfd(&child, &child);
         let signals = crate::signal::open(&child, readiness_sink()).unwrap();
 
+        let root = root.initial_task().unwrap();
+        let child = child.initial_task().unwrap();
         crate::signal::send_pidfd(&root, pidfd, 15).unwrap();
         assert_eq!(
             crate::signal::take(&child, signals),
@@ -7761,6 +8087,7 @@ mod tests {
         let child = child_of(&root);
         let other = child_of(&root);
         let (pidfd, _) = open_pidfd(&root, &child);
+        let root = root.initial_task().unwrap();
         let FdResponse::WouldBlock { retry, .. } = root
             .fd_pidfd_wait(&root, PidfdWaitTarget::Number(pidfd), false)
             .unwrap()

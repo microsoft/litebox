@@ -7,12 +7,12 @@ use alloc::{sync::Arc, vec::Vec};
 use core::net::SocketAddrV4;
 use hashbrown::HashMap;
 use litebox_broker_protocol::{
-    ObjectHandle, ProcessId,
+    ObjectHandle,
     error::ErrorCode,
     fd::{
         FdIoMode, FdIoTarget, FdOperation, FdPollEvent, FdRequest, FdResponse, FdSocketOperation,
-        GuestFd, ReceivedFd, SignalMaskOperation, SocketBuffer, SocketDestination, SocketReceive,
-        SocketSend, SocketTarget,
+        GuestFd, IoTarget, ReceivedFd, SignalMaskOperation, SocketBuffer, SocketDestination,
+        SocketReceive, SocketSend, SocketTarget,
     },
     fs::{FileError, MAX_FILE_TRANSFER_SIZE},
     readiness_queue::{MAX_READINESS_QUEUE_EVENTS, ReadyEvent},
@@ -52,7 +52,7 @@ pub enum FdReadResult {
 /// open file across descriptor replacement until the reader is dropped.
 pub struct SignalMaskReader {
     broker: Arc<dyn BrokerControl>,
-    pending_child: Option<ProcessId>,
+    io: IoTarget,
     retry: Option<u64>,
     pub initial_mask: u64,
 }
@@ -69,7 +69,7 @@ impl SignalMaskReader {
             return Ok(self.initial_mask);
         };
         match self.broker.fd_request(FdRequest {
-            pending_child: self.pending_child,
+            io: self.io,
             operation: FdOperation::SignalMask {
                 file: FdIoTarget::Retry(retry),
                 operation: SignalMaskOperation::Query,
@@ -85,7 +85,7 @@ impl Drop for SignalMaskReader {
     fn drop(&mut self) {
         if let Some(retry) = self.retry {
             let _ = self.broker.fd_request(FdRequest {
-                pending_child: self.pending_child,
+                io: self.io,
                 operation: FdOperation::CancelIo(retry),
             });
         }
@@ -248,13 +248,13 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
     /// Resumes an [`FdResponse::OpenPending`]. A peer that arrived before cancellation wins.
     pub fn fd_resume_open(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         object: ObjectHandle,
         cx: &WaitContext<'_, P>,
     ) -> Result<FdResponse, FdIoError> {
         let resume = |final_attempt| {
             self.fd_request(FdRequest {
-                pending_child,
+                io,
                 operation: FdOperation::ResumeOpen {
                     object,
                     final_attempt,
@@ -281,25 +281,22 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
     /// Performs one poll/select scan, including the soft open-file limit check.
     pub fn poll_fds(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         nfds: u32,
         bitmap: &[u8],
         distinct: usize,
         events: &mut Vec<FdPollEvent>,
     ) -> Result<(), ErrorCode> {
-        Ok(self.broker_control().ok_or(ErrorCode::Internal)?.poll_fds(
-            pending_child,
-            nfds,
-            bitmap,
-            distinct,
-            events,
-        )?)
+        Ok(self
+            .broker_control()
+            .ok_or(ErrorCode::Internal)?
+            .poll_fds(io, nfds, bitmap, distinct, events)?)
     }
 
     /// Takes ready epoll events, waiting locally between attempts on the original identity.
     pub fn fd_epoll_wait(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         queue: GuestFd,
         cx: &WaitContext<'_, P>,
         max_events: usize,
@@ -316,7 +313,7 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
         loop {
             let sequence = wait.begin_scan();
             let (object, count) = broker
-                .fd_epoll_take(pending_child, queue, expected, &mut events)
+                .fd_epoll_take(io, queue, expected, &mut events)
                 .map_err(ErrorCode::from)?;
             if count != 0 {
                 events.truncate(count);
@@ -341,7 +338,7 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
     )]
     pub fn fd_read(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         fd: GuestFd,
         cx: &WaitContext<'_, P>,
         mut buffer: impl ReadBuffer,
@@ -364,20 +361,18 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
                         offset: offset.map(|offset| (offset as u64).saturating_add(copied as u64)),
                     };
                     let response = self.wait_fd_attempt(
-                        pending_child,
+                        io,
                         target,
                         cx,
                         Events::IN,
-                        |file, _| {
-                            broker.fd_io(pending_child, file, mode, left > len, &mut staging[..len])
-                        },
+                        |file, _| broker.fd_io(io, file, mode, left > len, &mut staging[..len]),
                         None,
                     );
                     let response = match response {
                         Ok(FdResponse::SignalMask { mask, retry }) => {
                             return Ok(FdReadResult::SignalMask(SignalMaskReader {
                                 broker,
-                                pending_child,
+                                io,
                                 retry,
                                 initial_mask: mask,
                             }));
@@ -429,7 +424,7 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
     /// Panics if the staging limit does not fit in the protocol's `u32` transfer size.
     pub fn fd_write(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         fd: GuestFd,
         cx: &WaitContext<'_, P>,
         buffer: impl WriteBuffer,
@@ -445,7 +440,7 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
         let cancel = |target| {
             if let FdIoTarget::Retry(retry) = target {
                 let _ = broker.fd_request(FdRequest {
-                    pending_child,
+                    io,
                     operation: FdOperation::CancelIo(retry),
                 });
             }
@@ -493,7 +488,7 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
                     };
                     let sequence = wait.begin_scan();
                     let (object, wait_timeout, events) =
-                        match broker.fd_io(pending_child, target, transfer, more, window) {
+                        match broker.fd_io(io, target, transfer, more, window) {
                             Ok(FdResponse::EventWords(retry)) if done == 0 && words.is_none() => {
                                 target = FdIoTarget::Retry(retry);
                                 let Some(stage_words) = event_words else {
@@ -585,20 +580,20 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
     /// Controls a terminal, retaining its open file while waiting for it to drain.
     pub fn fd_terminal(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         fd: GuestFd,
         cx: &WaitContext<'_, P>,
         operation: TerminalOperation,
     ) -> Result<TerminalResponse, FdIoError> {
         let broker = self.broker_control().ok_or(ErrorCode::Internal)?;
         match self.wait_fd_attempt(
-            pending_child,
+            io,
             FdIoTarget::Number { fd, offset: None },
             cx,
             Events::OUT,
             |file, _| {
                 broker.fd_request(FdRequest {
-                    pending_child,
+                    io,
                     operation: FdOperation::Terminal { file, operation },
                 })
             },
@@ -616,7 +611,7 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
     /// Panics if the shared-buffer pool cannot encode the bounded socket transfer.
     pub fn fd_socket_send(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         fd: GuestFd,
         cx: &WaitContext<'_, P>,
         data: impl WriteBuffer,
@@ -624,7 +619,7 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
         mut send: SocketSend,
     ) -> Result<usize, FdIoError> {
         let broker = self.broker_control().ok_or(ErrorCode::Internal)?;
-        let mut wait = SocketWait::new(self, &*broker, pending_child, fd, cx, Events::OUT);
+        let mut wait = SocketWait::new(self, &*broker, io, fd, cx, Events::OUT);
         let mut done = 0;
         let limit = MAX_UNIX_SOCKET_TRANSFER_SIZE as usize;
         if prefix.len() > limit {
@@ -653,7 +648,7 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
                     let result = wait
                         .run(|socket| {
                             broker.fd_socket_io(
-                                pending_child,
+                                io,
                                 &|buffer| FdOperation::Socket {
                                     socket,
                                     operation: FdSocketOperation::Send {
@@ -689,7 +684,7 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
     /// Panics if the shared-buffer pool cannot encode the bounded socket transfer.
     pub fn fd_socket_receive(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         fd: GuestFd,
         cx: &WaitContext<'_, P>,
         mut output: impl ReadBuffer,
@@ -717,7 +712,7 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
         data.resize(staged, 0);
         let writable = receive.writable as usize;
         let mut done = 0;
-        let mut wait = SocketWait::new(self, &*broker, pending_child, fd, cx, Events::IN);
+        let mut wait = SocketWait::new(self, &*broker, io, fd, cx, Events::IN);
         loop {
             let left = output.len() - done;
             let capacity = left.min(capacity);
@@ -732,7 +727,7 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
             let mut attempt = |receive| {
                 wait.run(|socket| {
                     broker.fd_socket_io(
-                        pending_child,
+                        io,
                         &|buffer| FdOperation::Socket {
                             socket,
                             operation: FdSocketOperation::Receive {
@@ -851,7 +846,7 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
     /// Attempts a socket operation by fd, using broker-supplied identity for retries.
     pub fn fd_socket_control(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         fd: GuestFd,
         cx: &WaitContext<'_, P>,
         bytes: Option<&mut [u8]>,
@@ -861,7 +856,7 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
         let broker = self.broker_control().ok_or(ErrorCode::Internal)?;
         let mut bytes = bytes;
         self.wait_fd_attempt(
-            pending_child,
+            io,
             SocketTarget::Number(fd).into(),
             cx,
             if connect {
@@ -879,10 +874,10 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
                     operation: operation(buffer, restart),
                 };
                 if let Some(bytes) = bytes.as_deref_mut() {
-                    broker.fd_socket_io(pending_child, &|buffer| make(Some(buffer)), bytes)
+                    broker.fd_socket_io(io, &|buffer| make(Some(buffer)), bytes)
                 } else {
                     broker.fd_request(FdRequest {
-                        pending_child,
+                        io,
                         operation: make(None),
                     })
                 }
@@ -901,7 +896,7 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
 
     fn wait_fd_attempt(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         mut file: FdIoTarget,
         cx: &WaitContext<'_, P>,
         events: Events,
@@ -910,12 +905,7 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
     ) -> Result<FdResponse, FdIoError> {
         let broker = self.broker_control().ok_or(ErrorCode::Internal)?;
         let mut wait = self.fd_readiness_wait(cx);
-        let request = |operation| {
-            broker.fd_request(FdRequest {
-                pending_child,
-                operation,
-            })
-        };
+        let request = |operation| broker.fd_request(FdRequest { io, operation });
         let broker_error = |error| match error {
             BrokerControlError::Broker(error) => FdIoError::Broker(error),
             _ => ErrorCode::Internal.into(),
@@ -996,7 +986,7 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
 
 struct SocketWait<'a, P: RawSyncPrimitivesProvider + TimeProvider> {
     broker: &'a dyn BrokerControl,
-    pending_child: Option<ProcessId>,
+    io: IoTarget,
     fd: GuestFd,
     retry: Option<u64>,
     cx: WaitContext<'a, P>,
@@ -1010,14 +1000,14 @@ impl<'a, P: RawSyncPrimitivesProvider + TimeProvider> SocketWait<'a, P> {
     fn new(
         litebox: &LiteBox<P>,
         broker: &'a dyn BrokerControl,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         fd: GuestFd,
         cx: &WaitContext<'a, P>,
         events: Events,
     ) -> Self {
         Self {
             broker,
-            pending_child,
+            io,
             fd,
             retry: None,
             cx: cx.with_timeout(None),
@@ -1090,7 +1080,7 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> Drop for SocketWait<'_, P> {
     fn drop(&mut self) {
         if let Some(retry) = self.retry.take() {
             let _ = self.broker.fd_request(FdRequest {
-                pending_child: self.pending_child,
+                io: self.io,
                 operation: FdOperation::CancelIo(retry),
             });
         }
