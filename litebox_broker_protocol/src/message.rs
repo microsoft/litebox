@@ -12,6 +12,10 @@ use crate::fs::{
     SetTimesFileRequest, SymlinkFileRequest, UnlinkFileRequest, WriteFileRequest,
     WriteFileResponse,
 };
+use crate::key::{
+    AddKeyRequest, JoinSessionKeyringRequest, KeyError, KeyId, KeyInfo, KeyScope, ReadKeyRequest,
+    SearchKeyRequest, UnlinkKeyRequest,
+};
 use crate::process::{
     AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest,
     DuplicateObjectsToChildRequest, ExitChildProcessRequest, GetHostNamesRequest,
@@ -80,6 +84,7 @@ wire_enum! {
         Segment(SegmentRequest),
         /// Guest descriptor table request.
         Fd(FdRequest),
+        Key(KeyRequest),
     }
 }
 
@@ -108,6 +113,12 @@ impl BrokerOperation {
                 ..
             })
             | Self::FillRandom(buffer)
+            | Self::Key(
+                KeyRequest::Search(SearchKeyRequest { buffer, .. })
+                | KeyRequest::Add(AddKeyRequest { buffer, .. })
+                | KeyRequest::Read(ReadKeyRequest { buffer, .. })
+                | KeyRequest::JoinSessionKeyring(JoinSessionKeyringRequest { name: Some(buffer) }),
+            )
             | Self::File(
                 FileRequest::Open(OpenFileRequest { path: buffer, .. })
                 | FileRequest::Read(ReadFileRequest { buffer, .. })
@@ -156,6 +167,13 @@ impl BrokerOperation {
             | Self::Signal(_)
             | Self::SharedFutex(_)
             | Self::Segment(_)
+            | Self::Key(
+                KeyRequest::Info { .. }
+                | KeyRequest::Unlink(_)
+                | KeyRequest::Clear(_)
+                | KeyRequest::KeyringId { .. }
+                | KeyRequest::JoinSessionKeyring(JoinSessionKeyringRequest { name: None }),
+            )
             | Self::Process(
                 ProcessRequest::AllocateChild(_)
                 | ProcessRequest::CreateNamespaces(_)
@@ -269,6 +287,21 @@ wire_enum! {
         Attach(SegmentId),
         /// Stop counting attachments of a segment the caller has ended.
         Release(ReleaseSegmentRequest),
+    }
+}
+
+wire_enum! {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum KeyRequest {
+        Search(SearchKeyRequest),
+        Add(AddKeyRequest),
+        Info { scope: KeyScope, key: KeyId },
+        Read(ReadKeyRequest),
+        Unlink(UnlinkKeyRequest),
+        Clear(KeyScope),
+        /// `create` applies only to the implicit session keyring, never an explicit ID.
+        KeyringId { scope: KeyScope, create: bool },
+        JoinSessionKeyring(JoinSessionKeyringRequest),
     }
 }
 
@@ -478,6 +511,23 @@ wire_enum! {
         Segment(SegmentResponse),
         /// Guest descriptor table response.
         Fd(FdResponse),
+        Key(KeyResponse),
+    }
+}
+
+wire_enum! {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum KeyResponse {
+        Found(KeyId),
+        Added(KeyId),
+        Info(KeyInfo),
+        /// Length written at the start of the request's buffer.
+        Read(u32),
+        Unlinked,
+        Cleared,
+        KeyringId(KeyId),
+        JoinedSessionKeyring(KeyId),
+        Failed(KeyError),
     }
 }
 

@@ -89,6 +89,7 @@ impl<E> From<BrokerLocalError<E>> for BrokerControlError {
         match error {
             BrokerLocalError::Channel(_)
             | BrokerLocalError::ChannelClosed
+            | BrokerLocalError::KeyBufferWipeFailed
             | BrokerLocalError::RequestIdExhausted
             | BrokerLocalError::UnexpectedResponseId { .. } => Self::AssociationFailed,
             BrokerLocalError::Broker(error) => Self::Broker(error),

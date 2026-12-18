@@ -12,6 +12,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::fs::FileService;
 use crate::job::Job;
+use crate::key::SessionKeyring;
 use crate::object::{self, ObjectEntry, ObjectReference, ObjectRights, StatusFlags};
 use crate::pid_namespace::PidNamespace;
 use crate::readiness::{ReadinessRegistration, ReadinessSink, ReadinessWatchers};
@@ -279,6 +280,8 @@ pub struct BrokerProcess {
     /// The file of the program image this process runs, if it has loaded one: its creator's until
     /// it loads its own.
     pub(crate) executable: Mutex<Option<crate::fs::HeldFile>>,
+    /// Inherited from the creator and kept across program replacement.
+    pub(crate) session_keyring: Mutex<SessionKeyring>,
     /// The job that accounts for it: its parent's, for a child.
     pub(crate) job: Arc<Job>,
     /// This process's IDs in its own namespace, [`Self::pid_namespace`], which
@@ -743,6 +746,9 @@ impl BrokerProcess {
                 cwd: Mutex::new(creator.and_then(|creator| creator.fs_state.cwd.lock().clone())),
             }),
             executable: Mutex::new(creator.and_then(|creator| creator.executable.lock().clone())),
+            session_keyring: Mutex::new(creator.map_or(SessionKeyring::Absent, |creator| {
+                creator.session_keyring.lock().clone()
+            })),
             job,
             ids,
             key,
@@ -3584,6 +3590,9 @@ impl BrokerProcess {
         drop(cwd);
         let executable = self.executable.lock().take();
         drop(executable);
+        let session_keyring =
+            core::mem::replace(&mut *self.session_keyring.lock(), SessionKeyring::Closed);
+        drop(session_keyring);
         self.segments.lock().close(self);
         self.revoke_pending_fd_access();
         self.retire_fds();

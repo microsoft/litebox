@@ -25,6 +25,7 @@ mod fd;
 pub mod fs;
 mod id;
 pub mod job;
+pub mod key;
 mod object;
 pub mod pid_namespace;
 pub mod pipe;
@@ -151,6 +152,13 @@ pub struct BrokerCoreLimits {
     pub max_pid_namespaces_per_job: usize,
     /// Maximum PID namespaces created by one process.
     pub max_pid_namespaces_per_process: usize,
+    /// Maximum bytes of keyring names, key names, payloads and entry overhead across all jobs.
+    pub max_total_key_bytes: u64,
+    pub max_key_bytes_per_job: u64,
+    /// Maximum keys in one keyring, also capped so all IDs fit in one read.
+    pub max_keys_per_keyring: usize,
+    /// Maximum combined bytes of key names and payloads in one keyring.
+    pub max_key_bytes_per_keyring: usize,
 }
 
 impl BrokerCoreLimits {
@@ -182,6 +190,10 @@ impl BrokerCoreLimits {
         max_pid_namespaces: 1024,
         max_pid_namespaces_per_job: 256,
         max_pid_namespaces_per_process: 64,
+        max_total_key_bytes: 16 * 1024 * 1024,
+        max_key_bytes_per_job: 4 * 1024 * 1024,
+        max_keys_per_keyring: 200,
+        max_key_bytes_per_keyring: 256 * 1024,
     };
 
     /// Creates a broker core limit set.
@@ -217,6 +229,10 @@ impl BrokerCoreLimits {
             max_pid_namespaces: Self::DEFAULT.max_pid_namespaces,
             max_pid_namespaces_per_job: Self::DEFAULT.max_pid_namespaces_per_job,
             max_pid_namespaces_per_process: Self::DEFAULT.max_pid_namespaces_per_process,
+            max_total_key_bytes: Self::DEFAULT.max_total_key_bytes,
+            max_key_bytes_per_job: Self::DEFAULT.max_key_bytes_per_job,
+            max_keys_per_keyring: Self::DEFAULT.max_keys_per_keyring,
+            max_key_bytes_per_keyring: Self::DEFAULT.max_key_bytes_per_keyring,
         }
     }
 
@@ -258,6 +274,10 @@ impl BrokerCoreLimits {
             max_pid_namespaces: Self::DEFAULT.max_pid_namespaces,
             max_pid_namespaces_per_job: Self::DEFAULT.max_pid_namespaces_per_job,
             max_pid_namespaces_per_process: Self::DEFAULT.max_pid_namespaces_per_process,
+            max_total_key_bytes: Self::DEFAULT.max_total_key_bytes,
+            max_key_bytes_per_job: Self::DEFAULT.max_key_bytes_per_job,
+            max_keys_per_keyring: Self::DEFAULT.max_keys_per_keyring,
+            max_key_bytes_per_keyring: Self::DEFAULT.max_key_bytes_per_keyring,
         }
     }
 
@@ -274,6 +294,22 @@ impl BrokerCoreLimits {
         Self {
             max_references_per_process,
             max_pipe_capacity_per_process,
+            ..self
+        }
+    }
+
+    #[must_use]
+    pub const fn with_key_limits(
+        self,
+        (max_total_key_bytes, max_key_bytes_per_job): (u64, u64),
+        max_keys_per_keyring: usize,
+        max_key_bytes_per_keyring: usize,
+    ) -> Self {
+        Self {
+            max_total_key_bytes,
+            max_key_bytes_per_job,
+            max_keys_per_keyring,
+            max_key_bytes_per_keyring,
             ..self
         }
     }
@@ -420,6 +456,8 @@ pub struct BrokerCore {
     pub(crate) limits: BrokerCoreLimits,
     /// The next [`ProcessKey`] to allocate.
     pub(crate) next_process_key: AtomicU64,
+    pub(crate) key_ids: Arc<Mutex<id::IdAllocator>>,
+    pub(crate) key_bytes: Arc<AtomicU64>,
     /// Keyed shared segment IDs, byte usage and storage.
     pub(crate) segments: segment::SegmentService,
     /// The next [`PidNamespaceId`](pid_namespace::PidNamespaceId) to allocate.
@@ -489,6 +527,8 @@ impl BrokerCore {
             policy,
             limits,
             next_process_key: AtomicU64::new(1),
+            key_ids: Arc::new(Mutex::new(id::IdAllocator::new(id::MAX_ALLOCATED_ID)?)),
+            key_bytes: Arc::default(),
             segments,
             next_pid_namespace_id: AtomicU64::new(1),
             next_fd_slot_id: AtomicU64::new(1),

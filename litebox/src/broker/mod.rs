@@ -18,6 +18,7 @@ use litebox_broker_protocol::fs::{
     FileSeekWhence, FileStatus, FileStatusFlags, FileType, FileUser, MAX_FILE_TRANSFER_SIZE,
     MountOperation, OpenFileRequest, PathAnchor, ReadDirectoryResponse, SetFileTimes,
 };
+use litebox_broker_protocol::key::{KeyError, KeyFormat, KeyId, KeyInfo, KeyScope, KeyType};
 use litebox_broker_protocol::process::{
     AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest, HostName,
     HostNameKind, HostNames, MAX_CHILD_MEMORY_WRITE_SIZE, MAX_CHILD_OBJECT_DUPLICATES,
@@ -73,6 +74,39 @@ pub(crate) trait SegmentControl: Send + Sync {
     fn release_segment(&self, request: ReleaseSegmentRequest) -> SegmentControlResult<()>;
 }
 
+pub(crate) type KeyControlResult<T> =
+    core::result::Result<core::result::Result<T, KeyError>, BrokerControlError>;
+
+pub(crate) trait KeyControl: Send + Sync {
+    fn search_key(
+        &self,
+        scope: KeyScope,
+        key_type: KeyType,
+        name: &[u8],
+    ) -> KeyControlResult<KeyId>;
+
+    fn add_key(
+        &self,
+        scope: KeyScope,
+        key_type: KeyType,
+        name: &[u8],
+        payload: &[u8],
+    ) -> KeyControlResult<KeyId>;
+
+    fn key_info(&self, scope: KeyScope, key: KeyId) -> KeyControlResult<KeyInfo>;
+
+    fn read_key(&self, key: KeyId, format: KeyFormat, output: &mut [u8])
+    -> KeyControlResult<usize>;
+
+    fn unlink_key(&self, scope: KeyScope, key: KeyId) -> KeyControlResult<()>;
+
+    fn clear_keyring(&self, scope: KeyScope) -> KeyControlResult<()>;
+
+    fn keyring_id(&self, scope: KeyScope, create: bool) -> KeyControlResult<KeyId>;
+
+    fn join_session_keyring(&self, name: Option<&[u8]>) -> KeyControlResult<KeyId>;
+}
+
 /// Local-core access to the negotiated broker control channel.
 ///
 /// LiteBox owns broker-backed local objects and constructs broker protocol
@@ -82,7 +116,7 @@ pub(crate) trait SegmentControl: Send + Sync {
 /// The current interface is intentionally blocking for the initial broker POC.
 /// Longer-term broker integrations should move away from blocking control calls
 /// once the local-core wait and notification model supports that shape.
-pub(crate) trait BrokerControl: SegmentControl {
+pub(crate) trait BrokerControl: SegmentControl + KeyControl {
     fn allocate_child_process(
         &self,
         request: AllocateChildRequest,
@@ -758,6 +792,24 @@ where
         }
     }
 
+    fn key_transfer<T>(
+        &self,
+        length: usize,
+        transfer: impl FnOnce(
+            &BrokerLocal<Channel>,
+            SharedBufferSequence,
+        ) -> litebox_broker_local::Result<T, Channel::Error>,
+    ) -> Result<T, BrokerControlError> {
+        use core::mem::DropGuard;
+
+        let lease = self.acquire_shared_buffer(length)?;
+        // On unwind the local buffer's Drop cannot report a failed wipe.
+        let on_panic = DropGuard::new((), |()| self.fail_association());
+        let result = self.request(|local| transfer(local, lease.sequence()));
+        DropGuard::dismiss(on_panic);
+        result
+    }
+
     fn acquire_file_path_buffer(
         &self,
         path: &str,
@@ -825,6 +877,69 @@ where
 
     fn release_segment(&self, request: ReleaseSegmentRequest) -> SegmentControlResult<()> {
         self.request(|local| local.release_segment(request))
+    }
+}
+
+impl<Platform, Channel> KeyControl for BrokerLocalControl<Platform, Channel>
+where
+    Platform: RawSyncPrimitivesProvider + TimeProvider,
+    Channel: LocalCallChannel + Send + Sync,
+{
+    fn search_key(
+        &self,
+        scope: KeyScope,
+        key_type: KeyType,
+        name: &[u8],
+    ) -> KeyControlResult<KeyId> {
+        let lease = self.acquire_shared_buffer(name.len())?;
+        self.request(|local| local.search_key(scope, key_type, lease.sequence(), name))
+    }
+
+    fn add_key(
+        &self,
+        scope: KeyScope,
+        key_type: KeyType,
+        name: &[u8],
+        payload: &[u8],
+    ) -> KeyControlResult<KeyId> {
+        self.key_transfer(name.len() + payload.len(), |local, buffer| {
+            local.add_key(scope, key_type, buffer, name, payload)
+        })
+    }
+
+    fn key_info(&self, scope: KeyScope, key: KeyId) -> KeyControlResult<KeyInfo> {
+        self.request(|local| local.key_info(scope, key))
+    }
+
+    fn read_key(
+        &self,
+        key: KeyId,
+        format: KeyFormat,
+        output: &mut [u8],
+    ) -> KeyControlResult<usize> {
+        self.key_transfer(output.len(), |local, buffer| {
+            local.read_key(key, format, buffer, output)
+        })
+    }
+
+    fn unlink_key(&self, scope: KeyScope, key: KeyId) -> KeyControlResult<()> {
+        self.request(|local| local.unlink_key(scope, key))
+    }
+
+    fn clear_keyring(&self, scope: KeyScope) -> KeyControlResult<()> {
+        self.request(|local| local.clear_keyring(scope))
+    }
+
+    fn keyring_id(&self, scope: KeyScope, create: bool) -> KeyControlResult<KeyId> {
+        self.request(|local| local.keyring_id(scope, create))
+    }
+
+    fn join_session_keyring(&self, name: Option<&[u8]>) -> KeyControlResult<KeyId> {
+        let Some(name) = name else {
+            return self.request(|local| local.join_session_keyring(None));
+        };
+        let lease = self.acquire_shared_buffer(name.len())?;
+        self.request(|local| local.join_session_keyring(Some((lease.sequence(), name))))
     }
 }
 

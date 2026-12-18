@@ -31,6 +31,7 @@ use litebox_broker_protocol::{
 };
 use litebox_broker_transport::channel::LocalCallChannel;
 use litebox_broker_transport::control_ring::{ControlRing, ControlRingLayout};
+use litebox_broker_transport::shared_memory::SharedMemory;
 #[cfg(target_os = "linux")]
 use litebox_broker_transport_linux_userland::unix_socket::UnixStreamLocalSetupChannel;
 #[cfg(windows)]
@@ -221,7 +222,7 @@ fn run_fake_runner(args: &[OsString]) {
         Instant::now() + Duration::from_secs(5),
     )
     .unwrap();
-    let (local, startup, ()) = BrokerLocal::negotiate(setup_channel, |mut setup| {
+    let (local, startup, memory) = BrokerLocal::negotiate(setup_channel, |mut setup| {
         #[cfg(target_os = "linux")]
         let (shared_memory, control_memory, process_image) = {
             let shared_memory = setup.receive_memfd(
@@ -257,7 +258,8 @@ fn run_fake_runner(args: &[OsString]) {
         let (call_channel, _notifications, _shutdown) = setup.into_active(control_ring, || {})?;
         #[cfg(windows)]
         let (call_channel, _notifications) = setup.into_active(control_ring)?;
-        Ok((call_channel, Arc::new(shared_memory), ()))
+        let memory = Arc::new(shared_memory);
+        Ok((call_channel, memory.clone(), memory))
     })
     .unwrap();
     if let Some(bootstrap) = startup {
@@ -569,7 +571,40 @@ fn run_fake_runner(args: &[OsString]) {
         FdResponse::Io(len)
     );
     assert_eq!(received, data);
+    check_key_transfers(&local, memory.as_ref());
     drop(local);
+}
+
+fn check_key_transfers<C: LocalCallChannel>(local: &BrokerLocal<C>, memory: &dyn SharedMemory)
+where
+    C::Error: std::fmt::Debug,
+{
+    use litebox_broker_protocol::key::{KeyFormat, KeyScope, KeyType};
+
+    let slot = SharedBufferSequence::new(&[SharedBufferSlotIndex(0)], 10).unwrap();
+    let assert_wiped = || {
+        let mut bytes = [0xff; 10];
+        memory.read(0, &mut bytes).unwrap();
+        assert_eq!(bytes, [0; 10]);
+    };
+    let name = b"a\0b\xff";
+    let key = local
+        .add_key(KeyScope::Session, KeyType::Data, slot, name, b"secret")
+        .unwrap()
+        .unwrap();
+    assert_wiped();
+    for (format, expected) in [
+        (KeyFormat::Raw, b"secret".as_slice()),
+        (KeyFormat::Name, name),
+    ] {
+        let mut output = [0; 10];
+        let n = local
+            .read_key(key, format, slot, &mut output)
+            .unwrap()
+            .unwrap();
+        assert_eq!(&output[..n], expected);
+        assert_wiped();
+    }
 }
 
 fn run_fake_child(local: BrokerLocal<impl LocalCallChannel>, bootstrap: ProcessStartupData) {
