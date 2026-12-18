@@ -832,3 +832,116 @@ fn dynamic_guest_cache_instance_is_private() {
         "host libsystem_kernel __TEXT changed"
     );
 }
+
+#[cfg(feature = "test-broker")]
+fn run_runner_with_timeout(arguments: &[&str]) -> (Option<i32>, Vec<u8>, String) {
+    use std::io::Read as _;
+    let mut child = KillOnDrop(
+        Command::new(env!("CARGO_BIN_EXE_litebox_runner_macos_userland"))
+            .args(arguments)
+            .env_remove("LITEBOX_LOG")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    // Both pipes drain while the guest runs, so neither fills and blocks it.
+    let mut out = child.0.stdout.take().unwrap();
+    let stdout = std::thread::spawn(move || {
+        let mut stdout = Vec::new();
+        out.read_to_end(&mut stdout).unwrap();
+        stdout
+    });
+    let mut err = child.0.stderr.take().unwrap();
+    let stderr = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let stderr_reader = std::thread::spawn({
+        let stderr = std::sync::Arc::clone(&stderr);
+        move || {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match err.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(count) => stderr.lock().unwrap().extend_from_slice(&chunk[..count]),
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        }
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "guest {arguments:?} did not exit within a minute; stderr so far:\n{}",
+            String::from_utf8_lossy(&stderr.lock().unwrap())
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    stderr_reader.join().unwrap();
+    let stderr = String::from_utf8(std::mem::take(&mut *stderr.lock().unwrap())).unwrap();
+    (status.code(), stdout.join().unwrap(), stderr)
+}
+
+/// Sorts stdout because guest threads may print in any order.
+#[cfg(feature = "test-broker")]
+fn run_threads_scenario(scenario: &[&str]) -> (Option<i32>, Vec<String>, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let binary = compile(
+        dir.path(),
+        "clang",
+        "threads.c",
+        include_str!("fixtures/threads.c"),
+        &["-O1"],
+    );
+    let mut arguments = vec!["--", binary.to_str().unwrap()];
+    arguments.extend(scenario);
+    let (code, stdout, stderr) = run_runner_with_timeout(&arguments);
+    let mut lines: Vec<_> = String::from_utf8(stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    lines.sort_unstable();
+    (code, lines, stderr)
+}
+
+#[cfg(feature = "test-broker")]
+fn hello_lines() -> Vec<String> {
+    (1..=4).map(|i| format!("hello from thread {i}")).collect()
+}
+
+/// Threads print, keep their own errno and TSD value, and are joined.
+#[cfg(feature = "test-broker")]
+#[test]
+fn threads_print_keep_their_state_and_are_joined() {
+    let mut lines = hello_lines();
+    lines.push("joined 4 threads".to_owned());
+    assert_eq!(run_threads_scenario(&[]), (Some(0), lines, String::new()));
+}
+
+/// The process runs until its last thread ends, which exits with 0.
+#[cfg(feature = "test-broker")]
+#[test]
+fn threads_run_on_after_main_calls_pthread_exit() {
+    assert_eq!(
+        run_threads_scenario(&["exit"]),
+        (Some(0), hello_lines(), String::new())
+    );
+}
+
+#[cfg(feature = "test-broker")]
+struct KillOnDrop(std::process::Child);
+
+#[cfg(feature = "test-broker")]
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}

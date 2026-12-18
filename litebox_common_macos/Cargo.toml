@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 litebox_trampoline = { path = "../litebox_trampoline", version = "0.1.0" }
 litebox = { path = "../litebox", version = "0.1.0" }
+litebox_platform = { path = "../litebox_platform", version = "0.1.0" }
 litebox_broker_protocol = { path = "../litebox_broker_protocol", version = "0.1.0", default-features = false }
 bitflags = { version = "2.13.1", default-features = false }
 object = { version = "0.36.7", default-features = false, features = ["macho", "read_core"] }

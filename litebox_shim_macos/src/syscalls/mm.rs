@@ -67,6 +67,72 @@ impl MachoMapping {
     }
 }
 
+/// Test-only hook points: a hook set on a host thread runs when it reaches a `Point`.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) mod hook {
+    extern crate std;
+
+    use alloc::{boxed::Box, vec::Vec};
+    use std::sync::Mutex;
+    use std::thread::{self, ThreadId};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Point {
+        /// A first parse of a file's Mach-O metadata finished, not cached yet.
+        MachoParsed,
+        /// A pausing thread interrupted the others and waits for one not paused yet.
+        PauseWaiting,
+        /// A thread entering the guest passed its pause check, interruptible, not in the
+        /// guest yet.
+        PauseChecked,
+        /// A thread is counted as paused, not blocked yet.
+        Paused,
+        /// A Mach message receive found a message, not dequeued yet.
+        MessageFound,
+        /// A guest wait has its deadline and any waiter queued, not waited yet.
+        GuestWaiting,
+    }
+
+    type Hook = Box<dyn FnMut(Point) + Send>;
+
+    #[derive(Default)]
+    pub(crate) struct Slot {
+        hooks: Mutex<Vec<(ThreadId, Hook)>>,
+    }
+
+    impl Slot {
+        pub(crate) fn set(&self, hook: impl FnMut(Point) + Send + 'static) {
+            let owner = thread::current().id();
+            let mut hooks = self.hooks.lock().unwrap();
+            hooks.retain(|(thread, _)| *thread != owner);
+            hooks.push((owner, Box::new(hook)));
+        }
+
+        pub(crate) fn clear(&self) {
+            let owner = thread::current().id();
+            self.hooks
+                .lock()
+                .unwrap()
+                .retain(|(thread, _)| *thread != owner);
+        }
+
+        pub(crate) fn reach(&self, point: Point) {
+            let owner = thread::current().id();
+            let mut hooks = self.hooks.lock().unwrap();
+            let Some(index) = hooks.iter().position(|(thread, _)| *thread == owner) else {
+                return;
+            };
+            let (_, mut hook) = hooks.swap_remove(index);
+            drop(hooks);
+            hook(point);
+            let mut hooks = self.hooks.lock().unwrap();
+            if !hooks.iter().any(|(thread, _)| *thread == owner) {
+                hooks.push((owner, hook));
+            }
+        }
+    }
+}
+
 struct MachoPatchInfo {
     metadata: CodeMetadata,
     slice_range: Range<usize>,
@@ -175,6 +241,32 @@ fn mapping_flags(
         direction == AllocationDirection::TopDown,
     );
     result
+}
+
+/// The access a guest data abort from EL0 needs, or `None` if it is not a VM fault (sleh.c
+/// `is_vm_fault`).
+pub(crate) fn vm_fault_access(esr: u64) -> Option<VmFlags> {
+    /// ESR_ELx.EC of a data abort from EL0.
+    const EC_DATA_ABORT_LOWER_EL: u64 = 0x24;
+    const EC_SHIFT: u32 = 26;
+    const EC_MASK: u64 = 0x3f;
+    const DFSC_MASK: u64 = 0x3f;
+    const ESR_WNR: u64 = 1 << 6;
+    const ESR_CM: u64 = 1 << 8;
+    let vm_fault = matches!(esr & DFSC_MASK, 0x04..=0x07 | 0x09..=0x0b | 0x0d..=0x0f);
+    if (esr >> EC_SHIFT) & EC_MASK != EC_DATA_ABORT_LOWER_EL || !vm_fault {
+        return None;
+    }
+    // sleh.c `inspect_data_abort`: cache maintenance reports WnR, but needs write access
+    // only if it took a permission fault.
+    let permission_fault = matches!(esr & DFSC_MASK, 0x0d..=0x0f);
+    Some(
+        if esr & ESR_WNR != 0 && (esr & ESR_CM == 0 || permission_fault) {
+            VmFlags::VM_WRITE
+        } else {
+            VmFlags::VM_READ
+        },
+    )
 }
 
 fn mapping_error(error: MappingError) -> Errno {
@@ -357,6 +449,7 @@ impl<P: ShimPlatform> Task<P> {
 
     /// Drop the maximum protections of `range` after an mmap or munmap that
     /// replaced or removed all of it (`complete`) or failed part way.
+    /// The caller holds `macho_mappings`.
     pub(crate) fn forget_replaced_maximum_protections(&self, range: Range<usize>, complete: bool) {
         let mut maximums = self.global.maximum_protections.lock();
         if complete {
@@ -435,9 +528,11 @@ impl<P: ShimPlatform> Task<P> {
             flags.set(CreatePagesFlags::NOREPLACE, !replace);
         }
         let range = address..address.saturating_add(length.as_usize());
-        let replacing = placement == (AnonymousPlacement::Fixed { replace: true });
-        // A failed replacement can still have destroyed the old pages.
-        let before = replacing.then(|| self.mapping_snapshot(range.clone()));
+        let replace = placement == (AnonymousPlacement::Fixed { replace: true });
+        // Held until the final permissions and maximum are in place, so no mprotect or
+        // set_maximum lands between.
+        let mut macho_mappings = self.global.macho_mappings.lock();
+        let before = replace.then(|| self.mapping_snapshot(range.clone()));
         // SAFETY: a replacing fixed mapping has Mach's VM_FLAGS_OVERWRITE
         // semantics; otherwise nothing existing is replaced.
         let result = unsafe {
@@ -450,19 +545,24 @@ impl<P: ShimPlatform> Task<P> {
                 |_| Ok(0),
             )
         };
-        let replaced = result.is_ok()
-            || before.is_some_and(|before| before != self.mapping_snapshot(range.clone()));
-        if replacing && replaced {
-            self.replace_macho_mappings(range.clone(), None);
-        }
-        let mut maximums = self.global.maximum_protections.lock();
-        match &result {
-            Ok(pointer) => {
-                let start = pointer.as_usize();
-                maximums.set(start..start + length.as_usize(), maximum);
+        {
+            let mut maximums = self.global.maximum_protections.lock();
+            match &result {
+                Ok(pointer) => {
+                    let start = pointer.as_usize();
+                    maximums.set(start..start + length.as_usize(), maximum);
+                }
+                Err(_) if replace => {
+                    self.forget_unmapped_maximum_protections(&mut maximums, range.clone());
+                }
+                Err(_) => {}
             }
-            Err(_) if replacing => self.forget_unmapped_maximum_protections(&mut maximums, range),
-            Err(_) => {}
+        }
+        if replace
+            && (result.is_ok()
+                || before.is_some_and(|before| before != self.mapping_snapshot(range.clone())))
+        {
+            self.replace_macho_mappings(&mut macho_mappings, range, None);
         }
         Ok(result?.as_usize())
     }
@@ -505,10 +605,10 @@ impl<P: ShimPlatform> Task<P> {
         if flags.contains(MmapFlags::FIXED) && self.overlaps_shared_cache(fixed_range.clone()) {
             return Err(Errno::EINVAL);
         }
-        let fixed_snapshot = flags
-            .contains(MmapFlags::FIXED)
-            .then(|| self.mapping_snapshot(fixed_range.clone()));
+        let fixed = flags.contains(MmapFlags::FIXED);
         if flags.contains(MmapFlags::ANONYMOUS) {
+            let mut macho_mappings = self.global.macho_mappings.lock();
+            let before = fixed.then(|| self.mapping_snapshot(fixed_range.clone()));
             // SAFETY: MAP_FIXED has Darwin's replacement semantics; otherwise
             // PageManager treats `suggested` only as an allocation hint.
             let result = unsafe {
@@ -521,15 +621,14 @@ impl<P: ShimPlatform> Task<P> {
                     |_| Ok(0),
                 )
             };
-            let replaced = result.is_ok()
-                || fixed_snapshot
-                    .as_ref()
-                    .is_some_and(|before| *before != self.mapping_snapshot(fixed_range.clone()));
-            if flags.contains(MmapFlags::FIXED) && replaced {
-                self.replace_macho_mappings(fixed_range.clone(), None);
-            }
-            if flags.contains(MmapFlags::FIXED) {
+            if fixed {
                 self.forget_replaced_maximum_protections(fixed_range.clone(), result.is_ok());
+                if result.is_ok()
+                    || before
+                        .is_some_and(|before| before != self.mapping_snapshot(fixed_range.clone()))
+                {
+                    self.replace_macho_mappings(&mut macho_mappings, fixed_range.clone(), None);
+                }
             }
             return result
                 .map(|pointer| pointer.as_usize())
@@ -551,15 +650,19 @@ impl<P: ShimPlatform> Task<P> {
             Vec::new()
         };
         let final_permissions = permissions(protection);
-        let trampoline_checkpoint = macho
-            .as_ref()
-            .filter(|_| executable)
-            .map(|patch_info| self.macho_trampoline_checkpoint(patch_info));
+        let rewritten = macho.as_ref().filter(|_| executable);
+        // Held through the trampoline's publication or rollback; see `GlobalState`.
+        let mut macho_mappings = self.global.macho_mappings.lock();
+        let trampoline_checkpoint =
+            rewritten.map(|patch_info| self.macho_trampoline_checkpoint(patch_info));
+        let before = fixed.then(|| self.mapping_snapshot(fixed_range.clone()));
         let mut file_offset = offset;
         let mut buffer = [0; PAGE_SIZE];
         let mut initialization_error = None;
-        // SAFETY: MAP_FIXED has Darwin's replacement semantics. Initialization
-        // runs while the new mapping is private to this syscall and still RW.
+        // TODO: initialize a MAP_FIXED replacement before it replaces the old pages; until
+        // then a sibling may see zeros or partial file contents.
+        // SAFETY: MAP_FIXED has Darwin's replacement semantics; the new pages are RW while
+        // they are initialized.
         let result = unsafe {
             self.global.mm.create_pages_with_permissions(
                 suggested,
@@ -574,7 +677,7 @@ impl<P: ShimPlatform> Task<P> {
                         let read = contents
                             .read(&mut buffer[..chunk], Some(file_offset), None)
                             .map_err(|error| {
-                                initialization_error = Some(error);
+                                initialization_error = Some(mmap_read_error(error));
                                 MappingError::NotForReading
                             })?;
                         if read == 0 {
@@ -588,39 +691,38 @@ impl<P: ShimPlatform> Task<P> {
                             .checked_add(read)
                             .expect("validated mapping offset and length cannot overflow");
                     }
-                    if let Some(info) = macho.as_ref().filter(|_| executable) {
+                    if let Some(info) = rewritten {
                         self.rewrite_macho_mapping(
                             pointer,
                             length.as_usize(),
                             &ranges,
                             info,
                             offset,
-                        )?;
+                        )
+                        .map_err(|errno| {
+                            initialization_error = Some(errno);
+                            MappingError::OutOfMemory
+                        })?;
                     }
                     Ok(copied)
                 },
             )
         };
+        let replaced = result.is_ok()
+            || before.is_some_and(|before| before != self.mapping_snapshot(fixed_range.clone()));
         let pointer = match result {
             Ok(pointer) => pointer,
             Err(error) => {
-                if let (Some(patch_info), Some(checkpoint)) =
-                    (macho.as_ref(), trampoline_checkpoint)
-                {
+                if let (Some(patch_info), Some(checkpoint)) = (rewritten, trampoline_checkpoint) {
                     self.rollback_macho_trampoline(patch_info, checkpoint);
                 }
-                let replaced = fixed_snapshot
-                    .as_ref()
-                    .is_some_and(|before| *before != self.mapping_snapshot(fixed_range.clone()));
-                if flags.contains(MmapFlags::FIXED) && replaced {
-                    self.replace_macho_mappings(fixed_range.clone(), None);
+                if replaced {
+                    self.replace_macho_mappings(&mut macho_mappings, fixed_range.clone(), None);
                 }
-                if flags.contains(MmapFlags::FIXED) {
+                if fixed {
                     self.forget_replaced_maximum_protections(fixed_range.clone(), false);
                 }
-                return Err(
-                    initialization_error.map_or_else(|| mapping_error(error), mmap_read_error)
-                );
+                return Err(initialization_error.unwrap_or_else(|| mapping_error(error)));
             }
         };
         let address = pointer.as_usize();
@@ -637,18 +739,20 @@ impl<P: ShimPlatform> Task<P> {
                 trampoline_invalidated: false,
             }
         });
-        if flags.contains(MmapFlags::FIXED) || mapping.is_some() {
-            self.replace_macho_mappings(address..address + length.as_usize(), mapping);
+        if fixed || mapping.is_some() {
+            self.replace_macho_mappings(
+                &mut macho_mappings,
+                address..address + length.as_usize(),
+                mapping,
+            );
         }
-        if flags.contains(MmapFlags::FIXED) {
+        if fixed {
             self.forget_replaced_maximum_protections(fixed_range, true);
         }
         Ok(address)
     }
 
-    // TODO: serialize this checkpoint through rollback with other mmap-based
-    // rewrites before supporting concurrent mmap of the same Mach-O. The
-    // current task model does not run mmap-based rewriting concurrently.
+    /// Callers hold `macho_mappings` from the checkpoint through rollback or publication.
     fn macho_trampoline_checkpoint(
         &self,
         patch_info: &Arc<MachoPatchInfo>,
@@ -707,6 +811,11 @@ impl<P: ShimPlatform> Task<P> {
         }
     }
 
+    /// Hold `macho_mappings` until the code is executable. Unrewritable code must fail:
+    /// the exception path cannot emulate trapped sites. Capacity/reach errors are ENOMEM;
+    /// rewriter/metadata errors are ENOEXEC.
+    // TODO: siblings are not paused (as on Linux), so a sibling's store to the code being
+    // rewritten races the rewrite.
     fn rewrite_macho_mapping(
         &self,
         pointer: P::RawMutPointer<u8>,
@@ -714,12 +823,12 @@ impl<P: ShimPlatform> Task<P> {
         ranges: &[core::ops::Range<usize>],
         patch_info: &MachoPatchInfo,
         file_offset: usize,
-    ) -> Result<(), MappingError> {
+    ) -> Result<(), Errno> {
         if ranges.is_empty() {
             return Ok(());
         }
         let rewriter = Rewriter::new(crate::aarch64_rewrite_options().target_host())
-            .map_err(|_| MappingError::OutOfMemory)?;
+            .map_err(|_| Errno::ENOEXEC)?;
         let callback = self.global.platform.get_syscall_entry_point();
         if callback == 0 {
             litebox_util_log::warn!(
@@ -729,47 +838,66 @@ impl<P: ShimPlatform> Task<P> {
         }
         let original = pointer
             .to_owned_slice(length)
-            .ok_or(MappingError::OutOfMemory)?
+            .ok_or(Errno::ENOMEM)?
             .into_vec();
         let virtual_address = pointer.as_usize();
-        let trap_fallback = |error: &dyn core::fmt::Display| {
-            litebox_util_log::warn!(error:% = error; "using traps for Mach-O mapping rewrite");
-            let mut trapped = original.clone();
-            let count = rewriter
-                .trap_code_segment(&mut trapped, virtual_address as u64, ranges)
-                .map_err(|rewrite_error| {
-                    litebox_util_log::error!(error:% = rewrite_error; "Mach-O trap fallback failed");
-                    MappingError::OutOfMemory
-                })?;
-            if count != 0 {
-                litebox_util_log::warn!(count:? = count, address:? = pointer.as_usize(), length:? = length; "trapped Mach-O patch sites");
-            }
-            pointer
-                .copy_from_slice(0, &trapped)
-                .ok_or(MappingError::OutOfMemory)
-        };
         let Some(tls_offset) = self
             .global
             .platform
             .guest_thread_pointer_offset()
             .and_then(|offset| u16::try_from(offset).ok())
         else {
-            return trap_fallback(&"invalid guest thread-pointer offset");
+            litebox_util_log::warn!("invalid guest thread-pointer offset");
+            return Err(Errno::ENOEXEC);
+        };
+        let patch_at = |trampoline_address: usize| {
+            let mut code = original.clone();
+            let (gates, trapped) = rewriter
+                .patch_code_segment(
+                    &mut code,
+                    virtual_address as u64,
+                    ranges,
+                    trampoline_address as u64,
+                    callback as u64,
+                    tls_offset,
+                )
+                .map_err(|error| {
+                    litebox_util_log::warn!(error:% = error; "cannot rewrite Mach-O code");
+                    Errno::ENOEXEC
+                })?;
+            // A site is trapped when its gate would lie beyond branch reach, as when gates
+            // overflow the trampoline's capacity.
+            if !trapped.is_empty() {
+                litebox_util_log::warn!(addresses:? = trapped; "Mach-O patch sites beyond gate reach");
+                return Err(Errno::ENOMEM);
+            }
+            Ok((code, gates))
+        };
+        // Code with no sites (e.g., already rewritten) needs no trampoline.
+        let publish_without_gates = |trampoline_address: usize| match patch_at(trampoline_address) {
+            Ok((code, gates)) if gates.is_empty() => {
+                Some(pointer.copy_from_slice(0, &code).ok_or(Errno::ENOMEM))
+            }
+            Ok(_) | Err(Errno::ENOMEM) => None,
+            Err(error) => Some(Err(error)),
         };
 
-        let load_span = match patch_info.load_span_for_mapping(file_offset, length, virtual_address)
-        {
-            Ok(span) => span,
-            Err(error) => return trap_fallback(&error),
-        };
-        let code_end = virtual_address
-            .checked_add(length)
-            .ok_or(MappingError::OutOfMemory)?;
+        let load_span = patch_info
+            .load_span_for_mapping(file_offset, length, virtual_address)
+            .map_err(|error| {
+                litebox_util_log::warn!(error:% = error; "invalid Mach-O load span");
+                Errno::ENOEXEC
+            })?;
+        let code_end = virtual_address.checked_add(length).ok_or(Errno::ENOMEM)?;
         let code_span = load_span.map_or(virtual_address..code_end, |span| {
             span.start.min(virtual_address)..span.end.max(code_end)
         });
         let Some(allowed_range) = trampoline_allocation_range(code_span) else {
-            return trap_fallback(&"Mach-O image exceeds trampoline branch reach");
+            if let Some(published) = publish_without_gates(virtual_address) {
+                return published;
+            }
+            litebox_util_log::warn!("Mach-O image exceeds trampoline branch reach");
+            return Err(Errno::ENOMEM);
         };
         let rewrite_id = &patch_info.rewrite_id;
         let key = Arc::as_ptr(rewrite_id) as usize;
@@ -784,20 +912,32 @@ impl<P: ShimPlatform> Task<P> {
             });
         debug_assert!(Arc::ptr_eq(&state.rewrite_id, rewrite_id));
         if state.invalidated {
-            return Err(MappingError::OutOfMemory);
+            return Err(Errno::ENOMEM);
         }
-        if state
-            .range
-            .as_ref()
-            .is_some_and(|range| range.start < allowed_range.start || range.end > allowed_range.end)
+        if let Some(range) = &state.range
+            && (range.start < allowed_range.start || range.end > allowed_range.end)
         {
-            return trap_fallback(&"Mach-O trampoline is outside branch reach");
+            if let Some(published) = publish_without_gates(allowed_range.start) {
+                return published;
+            }
+            litebox_util_log::warn!("Mach-O trampoline is outside branch reach");
+            return Err(Errno::ENOMEM);
         }
         let newly_allocated = state.range.is_none();
-        if newly_allocated {
+        let (range, cursor) = if let Some(range) = state.range.clone() {
+            let cursor = state
+                .cursor
+                .checked_next_multiple_of(litebox_trampoline::TRAMPOLINE_CURSOR_ALIGN)
+                .ok_or(Errno::ENOMEM)?;
+            (range, cursor)
+        } else {
             let capacity = patch_info.trampoline_capacity;
             let Some(length) = NonZeroPageSize::new(capacity) else {
-                return trap_fallback(&"invalid Mach-O trampoline capacity");
+                if let Some(published) = publish_without_gates(allowed_range.start) {
+                    return published;
+                }
+                litebox_util_log::warn!("no Mach-O trampoline capacity");
+                return Err(Errno::ENOMEM);
             };
             // SAFETY: no fixed address or replacement is requested; the entire
             // allocation is constrained to unused pages within branch reach.
@@ -811,117 +951,95 @@ impl<P: ShimPlatform> Task<P> {
                     |_| Ok(0),
                 )
             };
-            state.range = match allocation {
-                Ok(pointer) => Some(pointer.as_usize()..pointer.as_usize() + capacity),
-                Err(error) => return trap_fallback(&error),
-            };
-            state.cursor = 0;
-        }
-        let range = state.range.clone().expect("trampoline was just allocated");
-        let cursor = state
-            .cursor
-            .checked_next_multiple_of(litebox_trampoline::TRAMPOLINE_CURSOR_ALIGN)
-            .ok_or(MappingError::OutOfMemory)?;
-        let trampoline_address = range
-            .start
-            .checked_add(cursor)
-            .ok_or(MappingError::OutOfMemory)?;
-        let mut code = original.clone();
-        let patch = rewriter.patch_code_segment(
-            &mut code,
-            virtual_address as u64,
-            ranges,
-            trampoline_address as u64,
-            callback as u64,
-            tls_offset,
-        );
-        let (gates, trapped) = match patch {
-            Ok(result) => result,
-            Err(error) => {
-                if newly_allocated {
-                    state.range = None;
-                    self.remove_trampoline(range);
+            match allocation {
+                Ok(pointer) => (pointer.as_usize()..pointer.as_usize() + capacity, 0),
+                Err(error) => {
+                    if let Some(published) = publish_without_gates(virtual_address) {
+                        return published;
+                    }
+                    litebox_util_log::warn!(error:% = error; "no Mach-O trampoline allocation within branch reach");
+                    return Err(Errno::ENOMEM);
                 }
-                return trap_fallback(&error);
             }
         };
-        if !trapped.is_empty() {
-            litebox_util_log::warn!(count:? = trapped.len(), addresses:? = trapped; "Mach-O patch sites fell back to traps");
-        }
+        let release = |range: Range<usize>| {
+            if newly_allocated {
+                self.remove_trampoline(range);
+            }
+        };
+        let (code, gates) = match patch_at(range.start + cursor) {
+            Ok(patched) => patched,
+            Err(error) => {
+                release(range);
+                return Err(error);
+            }
+        };
         if gates.is_empty() {
-            if newly_allocated {
-                state.range = None;
-                self.remove_trampoline(range);
-            }
-            return pointer
-                .copy_from_slice(0, &code)
-                .ok_or(MappingError::OutOfMemory);
+            release(range);
+            return pointer.copy_from_slice(0, &code).ok_or(Errno::ENOMEM);
         }
-        let new_cursor = cursor
-            .checked_add(gates.len())
-            .ok_or(MappingError::OutOfMemory)?;
+        let new_cursor = cursor.checked_add(gates.len()).ok_or(Errno::ENOMEM)?;
         if new_cursor > range.len() {
-            if newly_allocated {
-                state.range = None;
-                self.remove_trampoline(range);
-            }
-            return trap_fallback(&"Mach-O trampoline capacity exhausted");
+            release(range);
+            litebox_util_log::warn!("Mach-O trampoline capacity exhausted");
+            return Err(Errno::ENOMEM);
         }
-        // Existing gates are RX. Temporarily make the shared region writable,
-        // append the new gates, then publish all gates RX before code branches.
-        if !newly_allocated {
-            // SAFETY: `range` is the live trampoline allocation, and the
-            // trampoline lock serializes permission changes and gate appends.
+        // TODO: rounding the cursor down to its page makes published gates on that page RW, so a
+        // sibling running one faults and ends the process (as on Linux).
+        let tail = (range.start + cursor) & !(PAGE_SIZE - 1)..range.end;
+        let protect_tail = |permissions| {
+            // SAFETY: `tail` is in the live trampoline allocation, and the trampoline lock
+            // serializes permission changes and appends.
             unsafe {
                 self.global.mm.change_page_permissions(
-                    P::RawMutPointer::from_usize(range.start),
-                    range.len(),
-                    Permissions::READ | Permissions::WRITE,
+                    P::RawMutPointer::from_usize(tail.start),
+                    tail.len(),
+                    permissions,
                 )
             }
-            .map_err(MappingError::ProtectError)?;
+            .map_err(|error| mapping_error(MappingError::ProtectError(error)))
+        };
+        // No code branches to the appended gates until the code is written below. The change
+        // to RX synchronizes instruction caches.
+        let published = if newly_allocated {
+            Ok(())
+        } else {
+            protect_tail(Permissions::READ | Permissions::WRITE)
         }
-        if P::RawMutPointer::from_usize(range.start)
-            .copy_from_slice(cursor, &gates)
-            .is_none()
-        {
+        .and_then(|()| {
+            P::RawMutPointer::from_usize(range.start)
+                .copy_from_slice(cursor, &gates)
+                .ok_or(Errno::ENOMEM)
+        })
+        .and_then(|()| protect_tail(Permissions::READ | Permissions::EXEC));
+        if let Err(error) = published {
             if newly_allocated {
-                state.range = None;
                 self.remove_trampoline(range);
             } else {
-                // SAFETY: `range` remains the live trampoline allocation and
-                // the trampoline lock still serializes this RX restoration.
-                let _ = unsafe {
-                    self.global.mm.change_page_permissions(
-                        P::RawMutPointer::from_usize(range.start),
-                        range.len(),
-                        Permissions::READ | Permissions::EXEC,
-                    )
-                };
+                let _ = protect_tail(Permissions::READ | Permissions::EXEC);
             }
-            return Err(MappingError::OutOfMemory);
+            return Err(error);
         }
-        // SAFETY: no code points to the newly appended gates until the final
-        // code copy. The RW-to-RX transition synchronizes instruction caches.
-        unsafe {
-            self.global.mm.change_page_permissions(
-                P::RawMutPointer::from_usize(range.start),
-                range.len(),
-                Permissions::READ | Permissions::EXEC,
-            )
-        }
-        .map_err(MappingError::ProtectError)?;
-        if pointer.copy_from_slice(0, &code).is_none() {
-            return Err(MappingError::OutOfMemory);
+        if newly_allocated {
+            state.range = Some(range);
         }
         state.cursor = new_cursor;
+        // The gates are published: like Linux, a failed write here is unrecoverable.
+        pointer
+            .copy_from_slice(0, &code)
+            .expect("rewritten code pages are writable");
         Ok(())
     }
 
     /// Remove tracking for `replaced`, preserving any mapped prefix and suffix,
     /// and optionally install the mapping that replaced it. Published runtime
     /// trampolines follow the Linux baseline and live until address-space teardown.
-    fn replace_macho_mappings(&self, replaced: Range<usize>, replacement: Option<MachoMapping>) {
+    fn replace_macho_mappings(
+        &self,
+        mappings: &mut BTreeMap<usize, MachoMapping>,
+        replaced: Range<usize>,
+        replacement: Option<MachoMapping>,
+    ) {
         let invalidated: Vec<_> = {
             let mut trampolines = self.global.macho_trampolines.lock();
             trampolines
@@ -935,7 +1053,6 @@ impl<P: ShimPlatform> Task<P> {
                 })
                 .collect()
         };
-        let mut mappings = self.global.macho_mappings.lock();
         for mapping in mappings.values_mut() {
             if invalidated.contains(&(Arc::as_ptr(&mapping.patch_info.rewrite_id) as usize)) {
                 mapping.trampoline_invalidated = true;
@@ -980,11 +1097,25 @@ impl<P: ShimPlatform> Task<P> {
         }
     }
 
-    fn cache_macho_patch_info(&self, file: &FileFd<P>, patch_info: Option<Arc<MachoPatchInfo>>) {
-        self.global
-            .litebox
-            .descriptor_table_mut()
-            .set_entry_metadata::<FileSubsystem<P>, _>(file, MachoPatchMetadata(patch_info));
+    /// The metadata another thread cached first, if any, else `patch_info`.
+    fn cache_macho_patch_info(
+        &self,
+        file: &FileFd<P>,
+        patch_info: Option<Arc<MachoPatchInfo>>,
+    ) -> Option<Arc<MachoPatchInfo>> {
+        let mut table = self.global.litebox.descriptor_table_mut();
+        if let Ok(cached) = table
+            .with_metadata::<FileSubsystem<P>, MachoPatchMetadata, _>(file, |metadata| {
+                metadata.0.clone()
+            })
+        {
+            return cached;
+        }
+        table.set_entry_metadata::<FileSubsystem<P>, _>(
+            file,
+            MachoPatchMetadata(patch_info.clone()),
+        );
+        patch_info
     }
 
     fn macho_patch_info(&self, file: &Arc<FileFd<P>>) -> Result<Arc<MachoPatchInfo>, Errno> {
@@ -1014,8 +1145,9 @@ impl<P: ShimPlatform> Task<P> {
             litebox_common_macos::loader::may_contain_arm64_macho(&header)
         };
         if !supported_header {
-            self.cache_macho_patch_info(file, None);
-            return Err(Errno::ENOEXEC);
+            return self
+                .cache_macho_patch_info(file, None)
+                .ok_or(Errno::ENOEXEC);
         }
         let mut bytes = vec![0; size];
         read_file_exact_at(&contents, &mut bytes, 0)?;
@@ -1031,10 +1163,7 @@ impl<P: ShimPlatform> Task<P> {
         })();
         let (slice_range, metadata) = match parsed {
             Ok(parsed) => parsed,
-            Err(error) => {
-                self.cache_macho_patch_info(file, None);
-                return Err(error);
-            }
+            Err(error) => return self.cache_macho_patch_info(file, None).ok_or(error),
         };
         let slice = &bytes[slice_range.clone()];
         let trampoline_capacity = metadata
@@ -1059,11 +1188,19 @@ impl<P: ShimPlatform> Task<P> {
             trampoline_capacity,
             rewrite_id: Arc::new(()),
         });
-        self.cache_macho_patch_info(file, Some(Arc::clone(&patch_info)));
-        Ok(patch_info)
+        #[cfg(all(test, target_os = "macos"))]
+        self.global.mapping_hook.reach(hook::Point::MachoParsed);
+        self.cache_macho_patch_info(file, Some(patch_info))
+            .ok_or(Errno::ENOEXEC)
     }
 
-    fn rewrite_mprotect_range(&self, address: usize, length: usize) -> Result<(), Errno> {
+    /// Caller holds `macho_mappings` through the permission change and records the returned
+    /// rewritten ranges only after that change succeeds.
+    fn rewrite_mprotect_range(
+        &self,
+        mappings: &BTreeMap<usize, MachoMapping>,
+        range: Range<usize>,
+    ) -> Result<Vec<(usize, Range<usize>)>, Errno> {
         struct RewriteRange {
             mapping_start: usize,
             range: Range<usize>,
@@ -1071,14 +1208,10 @@ impl<P: ShimPlatform> Task<P> {
             patch_info: Arc<MachoPatchInfo>,
         }
 
-        let end = address + length;
-        // Serialize discovery, rewriting, and publication with munmap and other
-        // executable transitions. The page-manager operations below do not
-        // acquire `macho_mappings`.
-        let mut mappings = self.global.macho_mappings.lock();
+        let (address, end) = (range.start, range.end);
         let patches = {
             let mut patches = Vec::new();
-            for (&mapping_start, mapping) in mappings.iter() {
+            for (&mapping_start, mapping) in mappings {
                 let start = address.max(mapping.range.start);
                 let patch_end = end.min(mapping.range.end);
                 if start >= patch_end {
@@ -1118,17 +1251,14 @@ impl<P: ShimPlatform> Task<P> {
             patches
         };
 
+        let mut rewritten = Vec::new();
         for patch in patches {
             let ranges = patch
                 .patch_info
                 .ranges_for_mapping(patch.file_offset, patch.range.len())
                 .map_err(|_| Errno::ENOEXEC)?;
             if ranges.is_empty() {
-                let completed = &mut mappings
-                    .get_mut(&patch.mapping_start)
-                    .expect("Mach-O mapping disappeared while its state lock was held")
-                    .patched_ranges;
-                record_patched_range(completed, patch.range.clone());
+                rewritten.push((patch.mapping_start, patch.range));
                 continue;
             }
             let previous: Vec<_> = self
@@ -1142,45 +1272,30 @@ impl<P: ShimPlatform> Task<P> {
                     (start < end).then(|| (start..end, Permissions::from(flags)))
                 })
                 .collect();
-            let mut made_writable = Vec::new();
-            for (range, previous_permissions) in &previous {
-                if let Err(error) = self.change_initialization_permissions(
+            let mut result = previous.iter().try_for_each(|(range, _)| {
+                self.change_initialization_permissions(
                     range.clone(),
                     Permissions::READ | Permissions::WRITE,
-                ) {
-                    for (range, previous_permissions) in made_writable {
-                        let _ = self.change_initialization_permissions(range, previous_permissions);
-                    }
-                    return Err(error);
-                }
-                made_writable.push((range.clone(), *previous_permissions));
+                )
+            });
+            if result.is_ok() {
+                result = self.rewrite_macho_mapping(
+                    P::RawMutPointer::from_usize(patch.range.start),
+                    patch.range.len(),
+                    &ranges,
+                    &patch.patch_info,
+                    patch.file_offset,
+                );
             }
-            let rewrite = self.rewrite_macho_mapping(
-                P::RawMutPointer::from_usize(patch.range.start),
-                patch.range.len(),
-                &ranges,
-                &patch.patch_info,
-                patch.file_offset,
-            );
-            let mut restore_error = None;
+            // As on Linux, every range is restored and the first error returned.
             for (range, previous_permissions) in previous {
-                if let Err(error) =
-                    self.change_initialization_permissions(range, previous_permissions)
-                    && restore_error.is_none()
-                {
-                    restore_error = Some(error);
-                }
+                let restored = self.change_initialization_permissions(range, previous_permissions);
+                result = result.and(restored);
             }
-            rewrite.map_err(mapping_error)?;
-            let mapping = mappings
-                .get_mut(&patch.mapping_start)
-                .expect("Mach-O mapping disappeared while its state lock was held");
-            record_patched_range(&mut mapping.patched_ranges, patch.range.clone());
-            if let Some(error) = restore_error {
-                return Err(error);
-            }
+            result?;
+            rewritten.push((patch.mapping_start, patch.range));
         }
-        Ok(())
+        Ok(rewritten)
     }
 
     fn change_initialization_permissions(
@@ -1206,7 +1321,8 @@ impl<P: ShimPlatform> Task<P> {
         protection: VmProtection,
     ) -> Result<(), Errno> {
         // SAFETY: PageManager validates the tracked range and maximum allowed
-        // permissions. Callers prevent concurrent execution while rewriting.
+        // permissions. Callers hold `macho_mappings`, so no other address-space change races
+        // this one.
         unsafe {
             self.global.mm.change_page_permissions(
                 P::RawMutPointer::from_usize(range.start),
@@ -1226,15 +1342,16 @@ impl<P: ShimPlatform> Task<P> {
         if self.overlaps_shared_cache(address..end) {
             return Err(Errno::EINVAL);
         }
+        let mut macho_mappings = self.global.macho_mappings.lock();
         // SAFETY: Darwin munmap relinquishes the caller-selected guest range.
         let result = unsafe {
             self.global
                 .mm
                 .remove_pages(P::RawMutPointer::from_usize(address), length)
         };
-        self.forget_replaced_maximum_protections(address..address + length, result.is_ok());
+        self.forget_replaced_maximum_protections(address..end, result.is_ok());
         result.map_err(|_| Errno::EINVAL)?;
-        self.replace_macho_mappings(address..address + length, None);
+        self.replace_macho_mappings(&mut macho_mappings, address..end, None);
         Ok(())
     }
 
@@ -1252,6 +1369,8 @@ impl<P: ShimPlatform> Task<P> {
         maximum: VmProtection,
     ) -> Result<(), KernReturn> {
         let requested = permissions(maximum);
+        // vm_map_protect holds the map lock.
+        let _mappings = self.global.macho_mappings.lock();
         let trampoline = self
             .global
             .macho_trampolines
@@ -1325,13 +1444,14 @@ impl<P: ShimPlatform> Task<P> {
             .ok_or(Errno::EINVAL)?;
         let end = address.checked_add(length).ok_or(Errno::EINVAL)?;
         let range = address..end;
+        let mut mappings = self.global.macho_mappings.lock();
         let cache_range = self.global.shared_cache.lock().as_ref().and_then(|cache| {
             let inner = cache.range.start.max(address)..cache.range.end.min(end);
             (inner.start < inner.end).then_some(inner)
         });
         let Some(cache_range) = cache_range else {
             self.check_task_memory_protection(range.clone(), protection)?;
-            return self.mprotect_task_memory(range, protection);
+            return self.mprotect_task_memory(&mut mappings, range, protection);
         };
         let below = address..cache_range.start;
         let above = cache_range.end..end;
@@ -1352,7 +1472,7 @@ impl<P: ShimPlatform> Task<P> {
         self.check_task_memory_protection(above.clone(), protection)?;
         for part in [below, above] {
             if part.start < part.end {
-                self.mprotect_task_memory(part, protection)?;
+                self.mprotect_task_memory(&mut mappings, part, protection)?;
             }
         }
         let mut cache = self.global.shared_cache.lock();
@@ -1367,37 +1487,10 @@ impl<P: ShimPlatform> Task<P> {
         Ok(())
     }
 
-    /// `mprotect` of task memory outside the shared-cache instance.
-    fn mprotect_task_memory(
-        &self,
-        range: Range<usize>,
-        protection: VmProtection,
-    ) -> Result<(), Errno> {
-        if protection.contains(VmProtection::EXECUTE) {
-            self.rewrite_mprotect_range(range.start, range.len())?;
-        }
-        if protection.contains(VmProtection::WRITE) {
-            // Publish writable permissions and invalidate rewrite state while
-            // holding the same lock used by executable transitions. Code may
-            // be changed as soon as this syscall returns.
-            let mut mappings = self.global.macho_mappings.lock();
-            self.change_permissions(range.clone(), protection)?;
-            for mapping in mappings.values_mut().filter(|mapping| {
-                mapping.range.start < range.end && range.start < mapping.range.end
-            }) {
-                forget_patched_range(&mut mapping.patched_ranges, range.clone());
-            }
-            Ok(())
-        } else {
-            self.change_permissions(range.clone(), protection)?;
-            Ok(())
-        }
-    }
-
     /// `vm_map_protect_preflight` for an mprotect of `range`, before anything
     /// changes and in address order: a hole fails with ENOMEM, a mapping whose
     /// `VM_MAY*` flags or recorded maximum protection do not allow
-    /// `protection` with EACCES.
+    /// `protection` with EACCES. The caller holds `macho_mappings` through the change.
     fn check_task_memory_protection(
         &self,
         range: Range<usize>,
@@ -1425,6 +1518,36 @@ impl<P: ShimPlatform> Task<P> {
         }
         Ok(())
     }
+
+    /// `mprotect` of task memory outside the shared-cache instance. The caller holds
+    /// `macho_mappings` from the rewrite through the permission change.
+    fn mprotect_task_memory(
+        &self,
+        mappings: &mut BTreeMap<usize, MachoMapping>,
+        range: Range<usize>,
+        protection: VmProtection,
+    ) -> Result<(), Errno> {
+        let rewritten = if protection.contains(VmProtection::EXECUTE) {
+            self.rewrite_mprotect_range(mappings, range.clone())?
+        } else {
+            Vec::new()
+        };
+        self.change_permissions(range.clone(), protection)?;
+        for (mapping_start, rewritten) in rewritten {
+            let mapping = mappings
+                .get_mut(&mapping_start)
+                .expect("Mach-O mapping disappeared while its state lock was held");
+            record_patched_range(&mut mapping.patched_ranges, rewritten);
+        }
+        if protection.contains(VmProtection::WRITE) {
+            for mapping in mappings.values_mut().filter(|mapping| {
+                mapping.range.start < range.end && range.start < mapping.range.end
+            }) {
+                forget_patched_range(&mut mapping.patched_ranges, range.clone());
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -1433,7 +1556,6 @@ mod tests {
 
     use super::*;
     use alloc::{sync::Arc, vec::Vec};
-    use core::sync::atomic::AtomicI32;
     use litebox::LiteBox;
     use litebox_broker_core::{
         CallerCredential, ObjectRights, PolicyEngine,
@@ -1569,14 +1691,12 @@ mod tests {
             .unwrap();
         assert_eq!(builder.inherit_file(file), Ok(0));
         let shim = builder.build();
-        let thread = crate::ThreadState::new(1u64 << 32, shim.global.platform);
-        Task {
-            global: shim.global,
-            files: shim.files,
-            params: TaskParams::default(),
-            process: Process(Arc::new(AtomicI32::new(-1))),
-            thread,
-        }
+        Task::new_main(
+            shim.global,
+            shim.files,
+            TaskParams::default(),
+            Process::new(),
+        )
     }
 
     fn mmap_with_protection(
@@ -1616,14 +1736,12 @@ mod tests {
     fn mprotect_validates_ranges() {
         let platform = Platform::new();
         let shim = MacosShimBuilder::new(platform).build();
-        let thread = crate::ThreadState::new(1u64 << 32, shim.global.platform);
-        let task = Task {
-            global: shim.global,
-            files: shim.files,
-            params: TaskParams::default(),
-            process: Process(Arc::new(AtomicI32::new(-1))),
-            thread,
-        };
+        let task = Task::new_main(
+            shim.global,
+            shim.files,
+            TaskParams::default(),
+            Process::new(),
+        );
 
         assert_eq!(
             task.sys_mprotect(PAGE_SIZE, PAGE_SIZE, VmProtection::READ),
@@ -1783,117 +1901,23 @@ mod tests {
         assert!(task.global.macho_mappings.lock().is_empty());
     }
 
+    /// Code whose image spans beyond trampoline reach fails the mapping.
     #[test]
-    fn sizing_failure_uses_traps_without_growing_trampoline() {
+    fn image_span_beyond_trampoline_reach_fails_the_mapping() {
         let mut image = macho_image();
-        image.resize(2 * PAGE_SIZE, 0);
-        put64(&mut image, 64, (2 * PAGE_SIZE) as u64);
-        put64(&mut image, 80, (2 * PAGE_SIZE) as u64);
-        put64(&mut image, 32 + 72 + 40, (PAGE_SIZE + 4 - TEXT) as u64);
-        for offset in (TEXT..PAGE_SIZE).step_by(4) {
-            put32(&mut image, offset, SVC);
-        }
-        // Unsupported SVC in an unmapped page prevents whole-file sizing.
-        put32(&mut image, PAGE_SIZE, 0xd400_0001);
-        let task = task_with_file(&image);
-        let address = mmap_with_protection(&task, VmProtection::READ).unwrap();
-        task.sys_close(0).unwrap();
-        task.sys_mprotect(
-            address,
-            PAGE_SIZE,
-            VmProtection::READ | VmProtection::EXECUTE,
-        )
-        .unwrap();
-        let code = UserPtr::<u8>::from_usize(address + TEXT)
-            .to_owned_slice::<Platform>(PAGE_SIZE - TEXT)
-            .unwrap();
-        for word in code.as_chunks::<4>().0 {
-            assert_eq!(u32::from_le_bytes(*word), 0xd436_2160); // BRK #0xB10B
-        }
-        let patch_info = {
-            let mappings = task.global.macho_mappings.lock();
-            let patch_info = Arc::clone(&mappings[&address].patch_info);
-            assert_eq!(patch_info.trampoline_capacity, PAGE_SIZE);
-            patch_info
-        };
-        let trampolines = task.global.macho_trampolines.lock();
-        let trampoline = &trampolines[&(Arc::as_ptr(&patch_info.rewrite_id) as usize)];
-        assert!(trampoline.range.is_none());
-        assert_eq!(trampoline.cursor, 0);
-        drop(trampolines);
-        assert_eq!(
-            task.global.mm.get_memory_permissions(
-                NonZeroAddress::new(address).unwrap(),
-                NonZeroPageSize::new(PAGE_SIZE).unwrap(),
-            ),
-            Some(Permissions::READ | Permissions::EXEC),
+        put64(
+            &mut image,
+            64,
+            2 * litebox_trampoline::MAX_TRAMPOLINE_DISPLACEMENT as u64,
         );
-        task.sys_munmap(address, PAGE_SIZE).unwrap();
-    }
-
-    /// Maps code whose trampoline cannot be allocated within reach and expects traps.
-    fn assert_unavailable_trampoline_uses_traps(span: usize, capacity: usize) {
-        let mut image = macho_image();
-        put64(&mut image, 64, span as u64);
         let task = task_with_file(&image);
-        let file = task.files.typed_fd(0).unwrap();
-        task.cache_macho_patch_info(
-            &file,
-            Some(Arc::new(MachoPatchInfo {
-                metadata: CodeMetadata::parse(&image).unwrap(),
-                slice_range: 0..image.len(),
-                trampoline_capacity: capacity,
-                rewrite_id: Arc::new(()),
-            })),
-        );
         let before = task.global.mm.mappings();
-        let address =
-            mmap_with_protection(&task, VmProtection::READ | VmProtection::EXECUTE).unwrap();
         assert_eq!(
-            UserPtr::<u8>::from_usize(address + TEXT)
-                .to_owned_slice::<Platform>(4)
-                .unwrap()
-                .as_ref(),
-            &0xd436_2160u32.to_le_bytes(), // BRK #0xB10B
+            mmap_with_protection(&task, VmProtection::READ | VmProtection::EXECUTE),
+            Err(Errno::ENOMEM)
         );
-        assert!(
-            task.global
-                .macho_trampolines
-                .lock()
-                .values()
-                .all(|state| state.range.is_none() && state.cursor == 0)
-        );
-        assert_eq!(
-            task.global.mm.get_memory_permissions(
-                NonZeroAddress::new(address).unwrap(),
-                NonZeroPageSize::new(PAGE_SIZE).unwrap(),
-            ),
-            Some(Permissions::READ | Permissions::EXEC),
-        );
-        task.sys_munmap(address, PAGE_SIZE).unwrap();
+        assert!(task.global.macho_mappings.lock().is_empty());
         assert_eq!(task.global.mm.mappings(), before);
-    }
-
-    // Each case needs its own process: a process may construct only one broker core.
-    #[test]
-    fn zero_trampoline_capacity_uses_traps() {
-        assert_unavailable_trampoline_uses_traps(PAGE_SIZE, 0);
-    }
-
-    #[test]
-    fn image_span_beyond_trampoline_reach_uses_traps() {
-        assert_unavailable_trampoline_uses_traps(
-            2 * litebox_trampoline::MAX_TRAMPOLINE_DISPLACEMENT,
-            PAGE_SIZE,
-        );
-    }
-
-    #[test]
-    fn trampoline_capacity_beyond_reach_uses_traps() {
-        assert_unavailable_trampoline_uses_traps(
-            PAGE_SIZE,
-            2 * litebox_trampoline::MAX_TRAMPOLINE_DISPLACEMENT,
-        );
     }
 
     #[test]
@@ -1914,6 +1938,28 @@ mod tests {
         );
         task.sys_munmap(first, PAGE_SIZE).unwrap();
         task.sys_munmap(second, PAGE_SIZE).unwrap();
+    }
+
+    /// Threads that both miss the metadata cache share the first parse's rewrite identity.
+    #[test]
+    fn racing_first_parses_share_one_patch_info() {
+        let task = task_with_file(&macho_image());
+        let file = task.files.typed_fd(0).unwrap();
+        let mut sibling = Some(task.new_sibling(0));
+        let raced = Arc::new(std::sync::Mutex::new(None));
+        let raced_in_hook = Arc::clone(&raced);
+        task.global.mapping_hook.set(move |point| {
+            if point == hook::Point::MachoParsed
+                && let Some(sibling) = sibling.take()
+            {
+                let file = sibling.files.typed_fd(0).unwrap();
+                *raced_in_hook.lock().unwrap() = Some(sibling.macho_patch_info(&file).unwrap());
+            }
+        });
+        let first = task.macho_patch_info(&file).unwrap();
+        task.global.mapping_hook.clear();
+        let raced = raced.lock().unwrap().take().unwrap();
+        assert!(Arc::ptr_eq(&first, &raced));
     }
 
     #[test]
@@ -2041,6 +2087,36 @@ mod tests {
                 .unwrap(),
         );
         assert!(decode_branch_target(instruction, site as u64).is_some());
+        task.sys_munmap(address, PAGE_SIZE).unwrap();
+    }
+
+    /// A failed executable mprotect records nothing as rewritten: its permission change fails.
+    #[test]
+    fn failed_executable_mprotect_rewrites_code_stored_after_it() {
+        use litebox_common_macos::user_pointers::UserPtrMut;
+
+        let task = task_with_file(&macho_image());
+        let address =
+            mmap_with_protection(&task, VmProtection::READ | VmProtection::WRITE).unwrap();
+        // The host refuses W|X after the rewrite.
+        assert!(
+            task.sys_mprotect(
+                address,
+                PAGE_SIZE,
+                VmProtection::READ | VmProtection::WRITE | VmProtection::EXECUTE,
+            )
+            .is_err()
+        );
+        UserPtrMut::<u8>::from_usize(address + TEXT)
+            .copy_from_slice::<Platform>(0, &SVC.to_le_bytes())
+            .unwrap();
+        task.sys_mprotect(
+            address,
+            PAGE_SIZE,
+            VmProtection::READ | VmProtection::EXECUTE,
+        )
+        .unwrap();
+        assert_ne!(instruction_at(address + TEXT), SVC);
         task.sys_munmap(address, PAGE_SIZE).unwrap();
     }
 
@@ -2288,16 +2364,9 @@ mod tests {
             .get_mut(&key)
             .unwrap()
             .cursor = first_range.len();
-        let exhausted =
-            mmap_with_protection(&task, VmProtection::READ | VmProtection::EXECUTE).unwrap();
-        let allowed = trampoline_allocation_range(exhausted..exhausted + PAGE_SIZE).unwrap();
-        assert!(first_range.start >= allowed.start && first_range.end <= allowed.end);
         assert_eq!(
-            UserPtr::<u8>::from_usize(exhausted + TEXT)
-                .to_owned_slice::<Platform>(4)
-                .unwrap()
-                .as_ref(),
-            &0xd436_2160u32.to_le_bytes(), // BRK #0xB10B
+            mmap_with_protection(&task, VmProtection::READ | VmProtection::EXECUTE),
+            Err(Errno::ENOMEM)
         );
         {
             let trampolines = task.global.macho_trampolines.lock();
@@ -2305,7 +2374,6 @@ mod tests {
             assert_eq!(trampolines[&key].range.as_ref(), Some(&first_range));
             assert_eq!(trampolines[&key].cursor, first_range.len());
         }
-        task.sys_munmap(exhausted, PAGE_SIZE).unwrap();
         task.sys_munmap(first, PAGE_SIZE).unwrap();
         task.sys_munmap(second, PAGE_SIZE).unwrap();
         task.sys_close(0).unwrap();
@@ -2331,6 +2399,33 @@ mod tests {
         assert!(trampolines.values().next().unwrap().range.is_none());
         drop(trampolines);
         task.sys_munmap(address, PAGE_SIZE).unwrap();
+
+        // Nor does it need trampoline space: every page within branch reach is taken.
+        let reach = litebox_trampoline::MAX_TRAMPOLINE_DISPLACEMENT;
+        let length = 2 * reach + PAGE_SIZE;
+        let reserved = task
+            .sys_mmap(
+                0,
+                length,
+                VmProtection::empty(),
+                MmapFlags::ANONYMOUS | MmapFlags::PRIVATE,
+                -1,
+                0,
+            )
+            .unwrap();
+        let address = reserved + reach;
+        assert_eq!(
+            task.sys_mmap(
+                address,
+                PAGE_SIZE,
+                VmProtection::READ | VmProtection::EXECUTE,
+                MmapFlags::PRIVATE | MmapFlags::FIXED,
+                0,
+                0,
+            ),
+            Ok(address)
+        );
+        task.sys_munmap(reserved, length).unwrap();
     }
 
     /// Unmaps part or all of a trampoline and checks that its surviving code is invalidated.

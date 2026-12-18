@@ -186,9 +186,10 @@ pub fn run(cli_args: CliArgs) -> Result<i32> {
     unsafe {
         litebox_platform_macos_userland::run_thread(entrypoints, &mut initial_ctx);
     }
+    // TODO: block the forwarded signals here; a SIGINT landing on this thread, which has no guest
+    // context, takes the host's default action and skips flushing the guest's output.
+    let status = process.wait_for_exit();
     #[cfg(feature = "test-broker")]
     test_broker::flush_output(&stdio)?;
-    process
-        .exit_status()
-        .context("guest stopped without an exit status")
+    status.context("guest stopped without an exit status")
 }

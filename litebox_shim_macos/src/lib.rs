@@ -12,8 +12,10 @@
 //! messages between its ports queue in the shim, and its kernel objects
 //! (task, thread, host, clocks, semaphores) are served by a typed MIG server.
 //! No host Mach right is ever exposed to or used on behalf of the guest.
-//! Networking, threads and signal delivery are not implemented yet; calls
-//! the shim does not implement fail closed with XNU's error, logged once.
+//!
+//! Each guest thread runs on its own host thread. Networking, workqueue (GCD) threads and
+//! signal delivery are not implemented; unimplemented calls fail closed with XNU's error,
+//! logged once.
 
 #![no_std]
 #![cfg(target_arch = "aarch64")]
@@ -21,7 +23,7 @@
 extern crate alloc;
 
 use alloc::{collections::BTreeMap, ffi::CString, sync::Arc, vec, vec::Vec};
-use core::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use litebox::shim::{ContinueOperation, EnterShim, ExceptionInfo};
 use litebox::{
     LiteBox,
@@ -52,6 +54,8 @@ pub mod shared_cache;
 pub mod syscalls;
 #[cfg(all(test, target_os = "macos"))]
 mod tests;
+mod thread;
+mod wait;
 
 /// Platform capabilities required for descriptor, page, gate, and wait management.
 pub trait ShimPlatform:
@@ -61,6 +65,7 @@ pub trait ShimPlatform:
     + litebox::platform::SignalProvider
     + litebox::platform::SystemInfoProvider
     + litebox::platform::ArchSpecificProvider
+    + litebox::platform::ThreadProvider<ExecutionContext = PtRegs>
     + litebox_common_macos::MachClock
     + 'static
     + Sized
@@ -75,6 +80,7 @@ where
         + litebox::platform::SignalProvider
         + litebox::platform::SystemInfoProvider
         + litebox::platform::ArchSpecificProvider
+        + litebox::platform::ThreadProvider<ExecutionContext = PtRegs>
         + litebox_common_macos::MachClock
         + 'static
         + Sized,
@@ -161,9 +167,16 @@ impl<P: ShimPlatform> MacosShimBuilder<P> {
                 host_sysctls: self.host_sysctls,
                 ipc: Mutex::new(syscalls::mach_ipc::IpcSpace::default()),
                 restartable_ranges: Mutex::new(None),
+                restartable_synchronizing: AtomicBool::new(false),
                 reported_unsupported: Mutex::new(alloc::collections::BTreeSet::new()),
                 reported_syscalls: Mutex::new(ReportedSyscalls::default()),
-                next_thread_id: core::sync::atomic::AtomicU64::new(1u64 << 32),
+                next_thread_id: AtomicU64::new(FIRST_THREAD_ID),
+                pthread_registration: Mutex::new(None),
+                ulocks: Mutex::new(syscalls::ulock::UlockTable::default()),
+                #[cfg(all(test, target_os = "macos"))]
+                mapping_hook: syscalls::mm::hook::Slot::default(),
+                #[cfg(all(test, target_os = "macos"))]
+                waited_deadlines: Mutex::new(Vec::new()),
             }),
             files: self.files,
             random_source: self.random_source,
@@ -251,16 +264,8 @@ impl<P: ShimPlatform> MacosShim<P> {
         envp: Vec<CString>,
     ) -> Result<(LoadedProgram<P>, Vec<CacheDependency>), MachoLoaderError> {
         let random_source = self.random_source;
-        let process = Process(Arc::new(AtomicI32::new(-1)));
-        let thread_id = self.global.next_thread_id.fetch_add(1, Ordering::Relaxed);
-        let thread = ThreadState::new(thread_id, self.global.platform);
-        let task = Task {
-            global: self.global,
-            files: self.files,
-            params,
-            process: process.clone(),
-            thread,
-        };
+        let process = Process::new();
+        let task = Task::new_main(self.global, self.files, params, process.clone());
         let (initial_ctx, dependencies) =
             loader::load(&task, path, image, dyld, random_source, &argv, &envp)?;
         let program = LoadedProgram {
@@ -275,29 +280,75 @@ impl<P: ShimPlatform> MacosShim<P> {
     }
 }
 
-/// Exit status can outlive the task without retaining its mappings or FDs.
-#[derive(Clone)]
-pub struct Process(Arc<AtomicI32>);
-impl Process {
+/// A guest process; it can outlive the task without retaining its mappings or FDs.
+pub struct Process<P: ShimPlatform>(Arc<ProcessState<P>>);
+
+impl<P: ShimPlatform> Clone for Process<P> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<P: ShimPlatform> Process<P> {
+    fn new() -> Self {
+        Self(Arc::new(ProcessState {
+            exit_status: AtomicI32::new(-1),
+            live_threads: <P::RawMutex as litebox_platform::sync::RawMutex>::INIT,
+            threads: Mutex::new(BTreeMap::new()),
+            pausing: <P::RawMutex as litebox_platform::sync::RawMutex>::INIT,
+            unpaused_threads: <P::RawMutex as litebox_platform::sync::RawMutex>::INIT,
+        }))
+    }
+
     pub fn exit_status(&self) -> Option<i32> {
-        let status = self.0.load(Ordering::Acquire);
+        let status = self.0.exit_status.load(Ordering::Acquire);
         (status >= 0).then_some(status)
     }
-    fn exit(&self, status: i32) {
-        self.0.store(status, Ordering::Release);
+
+    pub fn wait_for_exit(&self) -> Option<i32> {
+        use litebox_platform::sync::RawMutex as _;
+        let live = &self.0.live_threads;
+        loop {
+            let count = live.underlying_atomic().load(Ordering::Acquire);
+            if count == 0 {
+                return self.exit_status();
+            }
+            let _ = live.block(count);
+        }
     }
+
+    fn record_exit(&self, status: i32) -> bool {
+        self.0
+            .exit_status
+            .compare_exchange(-1, status, Ordering::SeqCst, Ordering::Acquire)
+            .is_ok()
+    }
+}
+
+struct ProcessState<P: ShimPlatform> {
+    /// -1 until the process exits.
+    exit_status: AtomicI32,
+    /// Guest threads that have not left the task; changed only under `threads`.
+    live_threads: P::RawMutex,
+    threads: Mutex<P, BTreeMap<ThreadId, Arc<GuestThread<P>>>>,
+    /// 1 while a thread pauses the others ([`Task::pause_other_threads`]), which block on it;
+    /// changed only under `threads`.
+    pausing: P::RawMutex,
+    /// Live threads not paused, which a pausing thread waits to be only itself; changed only
+    /// under `threads`.
+    unpaused_threads: P::RawMutex,
 }
 
 pub struct LoadedProgram<P: ShimPlatform> {
     // Private: guest code runs only after `into_parts` consumes the program.
     entrypoints: MacosShimEntrypoints<P>,
-    pub process: Process,
+    pub process: Process<P>,
     pub initial_ctx: PtRegs,
 }
 
 impl<P: ShimPlatform> LoadedProgram<P> {
     /// Take the program apart to run it.
-    pub fn into_parts(self) -> (MacosShimEntrypoints<P>, Process, PtRegs) {
+    pub fn into_parts(self) -> (MacosShimEntrypoints<P>, Process<P>, PtRegs) {
         (self.entrypoints, self.process, self.initial_ctx)
     }
 }
@@ -308,6 +359,21 @@ pub struct MacosShimEntrypoints<P: ShimPlatform> {
     _not_send: core::marker::PhantomData<*const ()>,
 }
 
+/// The shim's lock order (a lock is taken only under locks earlier in the list):
+///
+/// 1. a pause of the other threads ([`Task::pause_other_threads`]), begun holding no lock: a
+///    sibling may hold any lock until its pause point, where it holds none;
+/// 2. `macho_mappings`, XNU's map lock: held across a whole address-space change;
+/// 3. `ulocks`;
+/// 4. `macho_trampolines`, then `shared_cache`, then `shared_cache_reservation`;
+///    `maximum_protections`, only under `macho_mappings`;
+/// 5. the page manager's vmem lock (`mm`), released before a mapping's initializer runs;
+/// 6. leaves: `ipc` (taken under `ulocks` to resolve an owner), `ProcessState::threads`,
+///    `restartable_ranges`, `pthread_registration`, `reported_unsupported`,
+///    `reported_syscalls`, and each [`GuestThread`]'s `interrupt`.
+///
+/// Under any of these a thread may wake another (platform wait-state locks). Exit and a
+/// pause copy threads out of the registry and lock each `interrupt` without it.
 struct GlobalState<P: ShimPlatform> {
     platform: &'static P,
     litebox: Arc<LiteBox<P>>,
@@ -323,11 +389,26 @@ struct GlobalState<P: ShimPlatform> {
     ipc: Mutex<P, syscalls::mach_ipc::IpcSpace>,
     /// `task_restartable_ranges_register` state.
     restartable_ranges: Mutex<P, Option<Vec<syscalls::mig::RestartableRange>>>,
+    /// `task_rr_in_flight`: a restartable-ranges synchronize is in flight.
+    restartable_synchronizing: AtomicBool,
     /// `(feature, id)` pairs [`Task::log_unsupported_once`] logged.
     reported_unsupported: Mutex<P, alloc::collections::BTreeSet<(&'static str, i64)>>,
     reported_syscalls: Mutex<P, ReportedSyscalls>,
-    next_thread_id: core::sync::atomic::AtomicU64,
+    next_thread_id: AtomicU64,
+    pthread_registration: Mutex<P, Option<syscalls::thread::PthreadRegistration>>,
+    ulocks: Mutex<P, syscalls::ulock::UlockTable<P>>,
+    /// Test hook run at each [`syscalls::mm::hook::Point`] on the thread that set it.
+    #[cfg(all(test, target_os = "macos"))]
+    mapping_hook: syscalls::mm::hook::Slot,
+    /// The deadline each guest wait past [`syscalls::mm::hook::Point::GuestWaiting`] was given.
+    #[cfg(all(test, target_os = "macos"))]
+    waited_deadlines: Mutex<P, Vec<Option<P::Instant>>>,
 }
+
+/// `thread_tid`: a system-wide unique 64-bit thread ID.
+pub(crate) type ThreadId = u64;
+
+const FIRST_THREAD_ID: ThreadId = 1 << 32;
 
 /// Fixed-size record of the unsupported syscall selectors already logged, so a
 /// guest cycling through selectors cannot grow host memory: one bit per BSD
@@ -384,51 +465,69 @@ impl<P: ShimPlatform> Drop for GlobalState<P> {
     }
 }
 
-struct ThreadState<P: ShimPlatform> {
-    id: u64,
-    wait_state: litebox::event::wait::WaitState<P>,
+/// XNU's `thread` and `uthread` state that other threads reach.
+struct GuestThread<P: ShimPlatform> {
+    id: ThreadId,
+    port: syscalls::mach_ipc::PortId,
     /// `uu_sigmask`; guest signals are never delivered.
-    signal_mask: core::cell::Cell<u32>,
+    signal_mask: AtomicU32,
+    /// `machine.cthread_self`: the TSD base.
+    tsd_base: AtomicUsize,
+    /// Set when the thread first enters the shim.
+    interrupt: Mutex<P, Option<litebox::event::wait::ThreadHandle<P>>>,
+    /// `AST_RESET_PCS`: reset the PC before the thread next returns to the guest.
+    reset_pcs: AtomicBool,
 }
 
-impl<P: ShimPlatform> ThreadState<P> {
-    fn new(id: u64, platform: &'static P) -> Self {
-        Self {
-            id,
-            wait_state: litebox::event::wait::WaitState::new(platform),
-            signal_mask: core::cell::Cell::new(0),
-        }
-    }
+/// A guest thread's own state, used only by that thread.
+struct ThreadState<P: ShimPlatform> {
+    guest: Arc<GuestThread<P>>,
+    wait_state: litebox::event::wait::WaitState<P>,
+    /// Set by `bsdthread_create`; installed when the thread first enters the shim.
+    start: core::cell::Cell<Option<usize>>,
+    /// Set by `bsdthread_terminate`: the thread never returns to the guest.
+    terminated: core::cell::Cell<bool>,
+    /// `uus_bsdthread_terminate`: the join ulock's address and the thread's port name.
+    join_ulock: core::cell::Cell<Option<(usize, litebox_common_macos::syscall::MachPortName)>>,
 }
 
 struct Task<P: ShimPlatform> {
     global: Arc<GlobalState<P>>,
     files: Arc<syscalls::file::FilesState<P>>,
     params: TaskParams,
-    process: Process,
+    process: Process<P>,
     thread: ThreadState<P>,
+    /// `None` once the thread has left the task.
+    live: Option<thread::LiveThread<P>>,
 }
 
 impl<P: ShimPlatform> Task<P> {
-    /// Returns a wait context that a host signal, such as Ctrl-C, interrupts.
+    /// Interrupted by process exit and by a host signal (Ctrl-C). A pause holds the wait in
+    /// its interrupt check without ending it.
     fn wait_cx(&self) -> litebox::event::wait::WaitContext<'_, P> {
         self.thread
             .wait_state
             .context()
             .with_check_for_interrupt(self)
     }
-}
 
-impl<P: ShimPlatform> litebox::event::wait::CheckForInterrupt for Task<P> {
-    fn check_for_interrupt(&self) -> bool {
-        // Guest signal delivery is unsupported, so the signals themselves are dropped: the
-        // platform also marks the thread interrupted, which terminates the guest through
-        // `EnterShim::interrupt` once the interrupted syscall returns.
+    /// A host signal ends the guest like `SIGINT`: the shim does not deliver signals to guest handlers.
+    fn take_host_signal(&self) -> bool {
         let mut pending = false;
         self.global
             .platform
             .take_pending_signals(|_| pending = true);
+        if pending {
+            self.exit_process(128 + SIGINT);
+        }
         pending
+    }
+}
+
+impl<P: ShimPlatform> litebox::event::wait::CheckForInterrupt for Task<P> {
+    fn check_for_interrupt(&self) -> bool {
+        self.wait_while_paused();
+        self.take_host_signal() || self.process.exit_status().is_some()
     }
 }
 
@@ -517,7 +616,12 @@ impl<P: ShimPlatform> Task<P> {
                     platform.set_arch_specific_register(&ArchSpecificRegister::TpidrroEl0, tsd_base)
                 {
                     litebox_util_log::error!(error:?; "cannot set the guest TSD base");
-                    self.process.exit(128 + SIGSEGV);
+                    self.exit_process(128 + SIGSEGV);
+                } else {
+                    self.thread
+                        .guest
+                        .tsd_base
+                        .store(tsd_base, Ordering::Relaxed);
                 }
             }
             PlatformSyscall::GetCthreadSelf => {
@@ -525,7 +629,7 @@ impl<P: ShimPlatform> Task<P> {
                     Ok(tsd_base) => ctx.regs[0] = tsd_base,
                     Err(error) => {
                         litebox_util_log::error!(error:?; "cannot read the guest TSD base");
-                        self.process.exit(128 + SIGSEGV);
+                        self.exit_process(128 + SIGSEGV);
                     }
                 }
             }
@@ -649,6 +753,43 @@ impl<P: ShimPlatform> Task<P> {
             } => self
                 .sys_sigprocmask(how, mask, old_mask)
                 .to_syscall_result(),
+            SyscallRequest::BsdthreadRegister {
+                threadstart,
+                pthread_size,
+                data,
+                data_size,
+            } => self
+                .sys_bsdthread_register(threadstart, pthread_size, data, data_size)
+                .to_syscall_result(),
+            SyscallRequest::BsdthreadCreate {
+                function,
+                argument,
+                stack,
+                pthread,
+                flags,
+            } => self.sys_bsdthread_create(function, argument, stack, pthread, flags),
+            SyscallRequest::BsdthreadTerminate {
+                stack,
+                size,
+                port,
+                sema_or_ulock,
+            } => {
+                self.sys_bsdthread_terminate(stack, size, port, sema_or_ulock);
+                Ok(0)
+            }
+            SyscallRequest::UlockWait {
+                opcode,
+                flags,
+                address,
+                value,
+                timeout,
+            } => self.sys_ulock_wait(opcode, flags, address, value, timeout),
+            SyscallRequest::UlockWake {
+                opcode,
+                flags,
+                address,
+                wake_value,
+            } => self.sys_ulock_wake(opcode, flags, address, wake_value),
             SyscallRequest::Csops {
                 pid,
                 operation,
@@ -709,7 +850,7 @@ impl<P: ShimPlatform> Task<P> {
             SyscallRequest::Getgid => Ok(self.sys_getgid() as usize),
             SyscallRequest::Getegid => Ok(self.sys_getegid() as usize),
             SyscallRequest::ThreadSelfid => {
-                Ok(usize::try_from(self.thread.id).expect("AArch64 thread IDs fit in usize"))
+                Ok(usize::try_from(self.thread.guest.id).expect("AArch64 thread IDs fit in usize"))
             }
             SyscallRequest::Getentropy { buffer, count } => self.sys_getentropy(buffer, count),
             SyscallRequest::MachVmAllocate {
@@ -843,16 +984,34 @@ impl<P: ShimPlatform> Task<P> {
         Ok(count.min(MAX_KERNEL_BUF_SIZE))
     }
 
-    fn continuation(&self, ctx: &PtRegs) -> ContinueOperation {
-        if self.process.exit_status().is_some() {
-            ContinueOperation::Terminate
-        } else if !ctx.pc.is_multiple_of(size_of::<u32>())
-            || !ctx.sp.is_multiple_of(STACK_ALIGNMENT)
-        {
-            self.process.exit(128 + SIGSEGV);
-            ContinueOperation::Terminate
-        } else {
+    fn leave_guest(&self) {
+        self.thread.wait_state.finish_running_guest();
+    }
+
+    /// Arms interruption of guest execution, so a process exit or a pause from here on
+    /// reaches the thread at its next shim entry.
+    fn continuation(&self, ctx: &mut PtRegs) -> ContinueOperation {
+        if self.thread.terminated.get() {
+            return ContinueOperation::Terminate;
+        }
+        if !ctx.pc.is_multiple_of(size_of::<u32>()) || !ctx.sp.is_multiple_of(STACK_ALIGNMENT) {
+            self.exit_process(128 + SIGSEGV);
+            return ContinueOperation::Terminate;
+        }
+        // Checked once interruptible: a pausing thread either interrupts this one or is seen.
+        let resume = self.thread.wait_state.prepare_to_run_guest(|| {
+            self.wait_while_paused();
+            self.reset_pcs(ctx);
+            #[cfg(all(test, target_os = "macos"))]
+            self.global
+                .mapping_hook
+                .reach(syscalls::mm::hook::Point::PauseChecked);
+            !self.take_host_signal() && self.process.exit_status().is_none()
+        });
+        if resume {
             ContinueOperation::Resume
+        } else {
+            ContinueOperation::Terminate
         }
     }
 }
@@ -861,17 +1020,29 @@ impl<P: ShimPlatform> EnterShim for MacosShimEntrypoints<P> {
     type ExecutionContext = PtRegs;
 
     fn init(&self, ctx: &mut PtRegs) -> ContinueOperation {
+        self.task.start_thread();
         self.task.continuation(ctx)
     }
 
     fn syscall(&self, ctx: &mut PtRegs) -> ContinueOperation {
-        self.task.handle_syscall_request(ctx);
+        self.task.leave_guest();
+        // An interrupt for a recorded exit can be delivered as a racing syscall instead.
+        if self.task.process.exit_status().is_none() {
+            self.task.handle_syscall_request(ctx);
+        }
         self.task.continuation(ctx)
     }
 
     fn exception(&self, ctx: &mut PtRegs, info: &ExceptionInfo) -> ContinueOperation {
+        self.task.leave_guest();
+        if self.task.process.exit_status().is_some() {
+            return self.task.continuation(ctx);
+        }
         if info.exception == litebox::shim::Exception::DATA_ABORT_LOWER_EL
-            && self.task.page_in_shared_cache(info.fault_address)
+            && (self.task.page_in_shared_cache(info.fault_address)
+                || self
+                    .task
+                    .shared_cache_fault_resolved(info.fault_address, info.esr))
         {
             // Retry the access, like a page fault resolved by the kernel.
             return self.task.continuation(ctx);
@@ -893,13 +1064,12 @@ impl<P: ShimPlatform> EnterShim for MacosShimEntrypoints<P> {
             lr_in:? = in_shared_cache(ctx.regs[30]);
             "unhandled macOS guest exception"
         );
-        self.task.process.exit(128 + SIGSEGV);
+        self.task.exit_process(128 + SIGSEGV);
         ContinueOperation::Terminate
     }
 
-    fn interrupt(&self, _ctx: &mut PtRegs) -> ContinueOperation {
-        // Terminate interrupted guests because guest signal delivery is unsupported.
-        self.task.process.exit(128 + SIGINT);
-        ContinueOperation::Terminate
+    fn interrupt(&self, ctx: &mut PtRegs) -> ContinueOperation {
+        self.task.leave_guest();
+        self.task.continuation(ctx)
     }
 }
