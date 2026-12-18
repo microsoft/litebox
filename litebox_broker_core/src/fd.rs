@@ -207,15 +207,15 @@ impl<const N: usize> Drop for PendingFds<N> {
 }
 
 impl PendingFds<1> {
-    fn install_file(
+    pub fn install_one(
         self,
         caller: &BrokerProcess,
         target: &BrokerTask<'_>,
         handle: ObjectHandle,
+        kind: FdKind,
         readiness: &Arc<dyn ReadinessSink>,
     ) -> Result<FdResponse> {
-        let ([first], installed) =
-            self.install(caller, target, [(handle, FdKind::File)], readiness)?;
+        let ([first], installed) = self.install(caller, target, [(handle, kind)], readiness)?;
         Ok(FdResponse::Installed {
             first,
             second: None,
@@ -319,7 +319,7 @@ impl BrokerProcess {
             );
             return Ok(FdResponse::OpenPending(handle));
         }
-        pending.install_file(self, target, handle, readiness)
+        pending.install_one(self, target, handle, FdKind::File, readiness)
     }
 
     /// Retries a pending open, canceling it only if still pending on the final attempt.
@@ -351,7 +351,7 @@ impl BrokerProcess {
             self.close_object_reference(handle)?;
             return Ok(FdResponse::Done);
         }
-        pending.install_file(self, target, handle, readiness)
+        pending.install_one(self, target, handle, FdKind::File, readiness)
     }
 
     /// The pipe endpoint of the FIFO a reference opens, if it opens one.
@@ -1147,24 +1147,6 @@ impl BrokerTask<'_> {
         } else {
             Ok(FdResponse::Stat(object.non_file_status()?))
         }
-    }
-
-    pub(crate) fn fd_path(
-        &self,
-        fd: GuestFd,
-    ) -> Result<crate::fs::FileResult<alloc::string::String>> {
-        let file = self.open_fd_locked(&self.files.0.lock(), fd)?;
-        let object = file.object.read();
-        let label = match &*object {
-            ObjectEntry::File(fs_file) => {
-                let fs_file = fs_file.clone();
-                drop(object);
-                file.require(ObjectRights::WAIT | ObjectRights::WRITE)?;
-                return fs_file.path(self);
-            }
-            _ => object.non_file_path()?,
-        };
-        Ok(Ok(label.into()))
     }
 
     /// Queries or changes the open file's status flags.

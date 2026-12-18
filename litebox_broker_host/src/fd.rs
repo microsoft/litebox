@@ -260,13 +260,7 @@ fn install_one(
 ) -> RequestResult<FdResponse> {
     let pending = target.reserve_fds::<1>(cloexec)?;
     let handle = create()?;
-    let ([first], _) = pending.install(process, target, [(handle, kind)], readiness)?;
-    Ok(FdResponse::Installed {
-        installed: 0,
-        first,
-        second: None,
-        peer: None,
-    })
+    Ok(pending.install_one(process, target, handle, kind, readiness)?)
 }
 
 fn create<Memory: SharedMemory>(
@@ -418,13 +412,7 @@ fn create<Memory: SharedMemory>(
         Err(error) => return Ok(FdResponse::FileFailed(error)),
     };
     if kind != FdKind::File {
-        let ([first], installed) = pending.install(process, target, [(handle, kind)], readiness)?;
-        return Ok(FdResponse::Installed {
-            first,
-            second: None,
-            installed,
-            peer: None,
-        });
+        return Ok(pending.install_one(process, target, handle, kind, readiness)?);
     }
     if !request.flags.contains(FileOpenFlags::PATH)
         && matches!(

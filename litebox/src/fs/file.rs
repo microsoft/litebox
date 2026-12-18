@@ -161,6 +161,9 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
     /// mounts, and fail if the directory is on a mount this process's mount view lacks. The other
     /// path-taking methods share these rules.
     ///
+    /// The [`File`] returned here cannot read from or write to anonymous pipe endpoints.
+    /// Use [`Self::open_fd`] to reopen them instead.
+    ///
     /// `access` and `flags` use the architecture-independent broker contract.
     /// The `mode` is only significant when creating a file.
     pub fn open_file<'a>(

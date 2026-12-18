@@ -88,10 +88,6 @@ impl File {
         self.state.permissions_by_backend()
     }
 
-    pub(crate) fn path(&self, process: &BrokerProcess) -> ServiceResult<String> {
-        self.state.handle_path(Caller::new(process))
-    }
-
     pub(crate) fn terminal_control(
         &self,
         operation: TerminalOperation,
@@ -1578,12 +1574,12 @@ pub fn open_for_fd(
     readiness_sink: &Arc<dyn ReadinessSink>,
 ) -> Result<FileResult<(ObjectHandle, FdKind)>> {
     let rights = process.require_object_rights(open_required_rights(access, flags)?)?;
-    with_path_anchor(process, directory, path, |directory| {
+    with_path_anchor(process, directory, path, |caller, directory| {
         let mut reference = process.reserve_object_reference(rights)?;
         let (object, rights) = match process.file_service()?.open(
             directory,
             path,
-            Context::new(user, Caller::new(process)),
+            Context::new(user, caller),
             access,
             flags,
             mode,
@@ -1645,8 +1641,7 @@ fn open_held_without_reference(
     mode: FileMode,
 ) -> ServiceResult<(HeldFile, FileStatus)> {
     process.require_object_rights(open_required_rights(access, flags)?)?;
-    with_path_anchor(process, anchor, path, |dir| {
-        let caller = Caller::new(process);
+    with_path_anchor(process, anchor, path, |caller, dir| {
         let held = match process.file_service()?.open(
             dir,
             path,
@@ -2156,25 +2151,10 @@ pub fn path_status(
     follow_symlinks: bool,
 ) -> Result<FileResult<FileStatus>> {
     process.require_object_rights(ObjectRights::WAIT)?;
-    let directory = directory.into();
-    with_path_anchor(process, directory, path, |dir| {
-        if follow_symlinks
-            && let Some(result) = with_proc_fd(process, directory, dir, path, |target, fd| {
-                match target.fd_stat(fd, None)? {
-                    FdResponse::Stat(status) => Ok(Ok(status)),
-                    FdResponse::FileFailed(error) => Ok(Err(error)),
-                    _ => Err(BrokerError::Internal),
-                }
-            })
-        {
-            return result;
-        }
-        process.file_service()?.path_status(
-            dir,
-            path,
-            Context::new(user, Caller::new(process)),
-            follow_symlinks,
-        )
+    with_path_anchor(process, directory, path, |caller, dir| {
+        process
+            .file_service()?
+            .path_status(dir, path, Context::new(user, caller), follow_symlinks)
     })
 }
 
@@ -2187,61 +2167,11 @@ pub fn read_link(
     user: FileUser,
 ) -> Result<FileResult<String>> {
     process.require_object_rights(ObjectRights::WAIT)?;
-    let directory = directory.into();
-    with_path_anchor(process, directory, path, |dir| {
-        if let Some(result) = with_proc_fd(process, directory, dir, path, |target, fd| {
-            target.fd_path(fd)
-        }) {
-            return result;
-        }
+    with_path_anchor(process, directory, path, |caller, dir| {
         process
             .file_service()?
-            .read_link(dir, path, Context::new(user, Caller::new(process)))
+            .read_link(dir, path, Context::new(user, caller))
     })
-}
-
-// Pending vfork children still resolve procfs as their parent. Use the child's descriptor
-// table for direct stat/readlink lookups until procfs can resolve these as the child.
-// XXX: Only exact `/proc/self/fd/<n>` and `/dev/fd/<n>` names are redirected. `/proc/<child pid>/fd/<n>`, paths
-// through a descriptor (`/proc/self/fd/<n>/...`), and other procfs lookups still see the parent.
-fn with_proc_fd<T>(
-    process: &BrokerProcess,
-    anchor: PathAnchor,
-    dir: Option<&File>,
-    path: &str,
-    operation: impl FnOnce(BrokerTask<'_>, GuestFd) -> ServiceResult<T>,
-) -> Option<ServiceResult<T>> {
-    let (PathAnchor::Cwd(io) | PathAnchor::Fd { io, .. } | PathAnchor::Root(io)) = anchor else {
-        return None;
-    };
-    io.pending_child()?;
-    let relative;
-    let absolute = if path.starts_with('/') {
-        path
-    } else {
-        let base = dir
-            .map_or_else(|| Ok(Ok(String::from("/"))), |dir| dir.path(process))
-            .ok()?
-            .ok()?;
-        relative = alloc::format!("{}/{path}", base.trim_end_matches('/'));
-        &relative
-    };
-    let name = absolute
-        .strip_prefix("/proc/self/fd/")
-        .or_else(|| absolute.strip_prefix("/dev/fd/"))?;
-    // Leave the directory itself and anything below an entry to procfs.
-    if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    let Ok(fd) = name.parse().map(GuestFd) else {
-        return Some(Ok(Err(FileError::NoSuchFileOrDirectory)));
-    };
-    Some(
-        match process.with_fd_target(io, |target| operation(target, fd)) {
-            Err(BrokerError::UnknownObject) => Ok(Err(FileError::NoSuchFileOrDirectory)),
-            result => result,
-        },
-    )
 }
 
 /// Changes timestamps through an open file or directory, regardless of its access mode.
@@ -2298,10 +2228,10 @@ pub fn chmod(
     mode: FileMode,
 ) -> Result<FileResult<()>> {
     process.require_object_rights(ObjectRights::WRITE)?;
-    with_path_anchor(process, directory, path, |dir| {
+    with_path_anchor(process, directory, path, |caller, dir| {
         process
             .file_service()?
-            .chmod(dir, path, Context::new(user, Caller::new(process)), mode)
+            .chmod(dir, path, Context::new(user, caller), mode)
     })
 }
 
@@ -2318,11 +2248,11 @@ pub fn chown(
     group: Option<u32>,
 ) -> Result<FileResult<()>> {
     process.require_object_rights(ObjectRights::WRITE)?;
-    with_path_anchor(process, directory, path, |dir| {
+    with_path_anchor(process, directory, path, |caller, dir| {
         process.file_service()?.chown(
             dir,
             path,
-            Context::new(acting_user, Caller::new(process)),
+            Context::new(acting_user, caller),
             follow_symlinks,
             user,
             group,
@@ -2339,10 +2269,10 @@ pub fn unlink(
     user: FileUser,
 ) -> Result<FileResult<()>> {
     process.require_object_rights(ObjectRights::WRITE)?;
-    with_path_anchor(process, directory, path, |dir| {
+    with_path_anchor(process, directory, path, |caller, dir| {
         process
             .file_service()?
-            .unlink(dir, path, Context::new(user, Caller::new(process)))
+            .unlink(dir, path, Context::new(user, caller))
     })
 }
 
@@ -2357,14 +2287,14 @@ pub fn rename(
     user: FileUser,
 ) -> Result<FileResult<()>> {
     process.require_object_rights(ObjectRights::WRITE)?;
-    with_path_anchor(process, old_directory, old_path, |old_dir| {
-        with_path_anchor(process, new_directory, new_path, |new_dir| {
+    with_path_anchor(process, old_directory, old_path, |caller, old_dir| {
+        with_path_anchor(process, new_directory, new_path, |_, new_dir| {
             process.file_service()?.rename(
                 old_dir,
                 old_path,
                 new_dir,
                 new_path,
-                Context::new(user, Caller::new(process)),
+                Context::new(user, caller),
             )
         })
     })
@@ -2381,14 +2311,10 @@ pub fn create_node(
     file_type: FileType,
 ) -> Result<FileResult<()>> {
     process.require_object_rights(ObjectRights::WRITE)?;
-    with_path_anchor(process, directory, path, |dir| {
-        process.file_service()?.create_node(
-            dir,
-            path,
-            Context::new(user, Caller::new(process)),
-            mode,
-            file_type,
-        )
+    with_path_anchor(process, directory, path, |caller, dir| {
+        process
+            .file_service()?
+            .create_node(dir, path, Context::new(user, caller), mode, file_type)
     })
 }
 
@@ -2473,13 +2399,10 @@ pub fn symlink(
     user: FileUser,
 ) -> Result<FileResult<()>> {
     process.require_object_rights(ObjectRights::WRITE)?;
-    with_path_anchor(process, directory, linkpath, |dir| {
-        process.file_service()?.symlink(
-            target,
-            dir,
-            linkpath,
-            Context::new(user, Caller::new(process)),
-        )
+    with_path_anchor(process, directory, linkpath, |caller, dir| {
+        process
+            .file_service()?
+            .symlink(target, dir, linkpath, Context::new(user, caller))
     })
 }
 
@@ -2492,10 +2415,10 @@ pub fn rmdir(
     user: FileUser,
 ) -> Result<FileResult<()>> {
     process.require_object_rights(ObjectRights::WRITE)?;
-    with_path_anchor(process, directory, path, |dir| {
+    with_path_anchor(process, directory, path, |caller, dir| {
         process
             .file_service()?
-            .rmdir(dir, path, Context::new(user, Caller::new(process)))
+            .rmdir(dir, path, Context::new(user, caller))
     })
 }
 
@@ -2528,44 +2451,45 @@ fn validate_path(directory: PathAnchor, path: &str) -> FileResult<()> {
     }
 }
 
-/// Runs `operation` with the open directory a validated `path` is resolved from, if any.
+/// Resolves the caller and starting directory of a validated path together.
 fn with_path_anchor<T>(
     process: &BrokerProcess,
     directory: impl Into<PathAnchor>,
     path: &str,
-    operation: impl FnOnce(Option<&File>) -> ServiceResult<T>,
+    operation: impl FnOnce(Caller<'_>, Option<&File>) -> ServiceResult<T>,
 ) -> ServiceResult<T> {
     let directory = directory.into();
     if let Err(error) = validate_path(directory, path) {
         return Ok(Err(error));
     }
-    let file = match directory {
-        PathAnchor::None | PathAnchor::Root(_) => None,
-        PathAnchor::Object(handle) => Some(file_with_any_rights(
-            process,
-            handle,
-            ObjectRights::WAIT | ObjectRights::WRITE,
-        )?),
-        PathAnchor::Cwd(io) => process.with_fd_target(io, |target| {
-            Ok::<_, BrokerError>(
-                target
-                    .fs_state
-                    .cwd
-                    .lock()
-                    .as_ref()
-                    .map(|held| held.file.clone()),
-            )
-        })?,
-        PathAnchor::Fd { io, fd } => {
-            match process.with_fd_target(io, |target| target.fd_file(fd)) {
-                Ok(Some(file)) => Some(file),
-                Ok(None) => return Ok(Err(FileError::ComponentNotDirectory)),
-                Err(BrokerError::UnknownObject) => return Ok(Err(FileError::BadDescriptor)),
-                Err(error) => return Err(error),
-            }
+    match directory {
+        PathAnchor::None => operation(Caller::new(process), None),
+        PathAnchor::Object(handle) => {
+            let file =
+                file_with_any_rights(process, handle, ObjectRights::WAIT | ObjectRights::WRITE)?;
+            operation(Caller::new(process), Some(&file))
         }
-    };
-    operation(file.as_ref())
+        PathAnchor::Root(io) => {
+            process.with_fd_target(io, |target| operation(Caller::new(&target), None))
+        }
+        PathAnchor::Cwd(io) => process.with_fd_target(io, |target| {
+            let file = target
+                .fs_state
+                .cwd
+                .lock()
+                .as_ref()
+                .map(|held| held.file.clone());
+            operation(Caller::new(&target), file.as_ref())
+        }),
+        PathAnchor::Fd { io, fd } => {
+            process.with_fd_target(io, |target| match target.fd_file(fd) {
+                Ok(Some(file)) => operation(Caller::new(&target), Some(&file)),
+                Ok(None) => Ok(Err(FileError::ComponentNotDirectory)),
+                Err(BrokerError::UnknownObject) => Ok(Err(FileError::BadDescriptor)),
+                Err(error) => Err(error),
+            })
+        }
+    }
 }
 
 fn checked_offset(offset: Option<u64>, length: usize) -> FileResult<Option<usize>> {

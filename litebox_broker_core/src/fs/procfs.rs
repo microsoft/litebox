@@ -238,7 +238,6 @@ impl Directory {
 }
 
 fn requester(caller: Caller<'_>) -> Result<&BrokerProcess, PathError> {
-    // XXX: In-runner vfork children still make broker requests as their parent until exec.
     caller.process().ok_or(PathError::NoSuchFileOrDirectory)
 }
 

@@ -89,7 +89,12 @@ impl Fifo {
         if needs_reader && inner.readers == 0 {
             return Ok(Err(FileError::NoSuchDevice));
         }
-        let pipe = PipeObject::attach(&state, &mut inner, flags.access, status)?;
+        let peer_opens = match flags.access {
+            FileAccessMode::ReadOnly if inner.writers == 0 => Some(inner.writer_opens),
+            FileAccessMode::WriteOnly if inner.readers == 0 => Some(inner.reader_opens),
+            _ => None,
+        };
+        let pipe = PipeObject::attach(&state, &mut inner, flags.access, status, peer_opens)?;
         drop(inner);
         Ok(Ok(Arc::new(pipe)))
     }
@@ -144,7 +149,7 @@ impl PipeObject {
         access: FileAccessMode,
         status: StatusFlags,
     ) -> Result<Self> {
-        Self::attach(state, &mut state.write(), access, status)
+        Self::attach(state, &mut state.write(), access, status, None)
     }
 
     /// Adds an endpoint to `state`, whose lock `inner` is held.
@@ -153,6 +158,7 @@ impl PipeObject {
         inner: &mut PipeState,
         access: FileAccessMode,
         status: StatusFlags,
+        peer_opens: Option<u64>,
     ) -> Result<Self> {
         inner
             .endpoints
@@ -166,10 +172,9 @@ impl PipeObject {
             inner.writers += 1;
             inner.writer_opens += 1;
         }
-        let met_peer = inner.readers != 0 && inner.writers != 0;
         let endpoint = Arc::new(Endpoint {
             access,
-            peer_opens: (!met_peer).then(|| inner.peer_opens(access)),
+            peer_opens,
             watchers: spin::Mutex::default(),
             opening: AtomicBool::new(false),
         });
