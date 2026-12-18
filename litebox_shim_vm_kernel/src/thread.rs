@@ -197,6 +197,8 @@ impl Thread {
 pub(crate) struct FutexWait {
     addr: u64,
     deadline: Option<Instant>,
+    /// When it began (see [`wake_earliest`]).
+    since: Instant,
 }
 
 /// Where a [`FutexWait`] stands.
@@ -221,6 +223,36 @@ fn block(thread: &Thread, slot: u64, suspended: Suspended) -> Flow {
         }
         Err(status) => Flow::Return(Err(status)),
     }
+}
+
+/// Ends the waits on `addr` of up to `count` of `threads`, the earliest
+/// [`FutexWait::since`] first (ties in any order), whatever the threads'
+/// order; how many.
+fn wake_earliest(threads: &[Arc<Thread>], addr: u64, count: u64) -> u64 {
+    let waiters = || {
+        threads
+            .iter()
+            .filter_map(move |thread| match thread.suspended.get() {
+                Suspended::Futex(wait) if wait.addr == addr => Some((wait.since, thread)),
+                _ => None,
+            })
+    };
+    let mut woken = 0;
+    if count >= threads.len() as u64 {
+        // All of them, in one pass.
+        for (_, thread) in waiters() {
+            thread.suspended.set(Suspended::Woken(Ok(())));
+            woken += 1;
+        }
+    } else {
+        while woken < count
+            && let Some((_, thread)) = waiters().min_by_key(|&(since, _)| since)
+        {
+            thread.suspended.set(Suspended::Woken(Ok(())));
+            woken += 1;
+        }
+    }
+    woken
 }
 
 fn user_address(addr: u64) -> bool {
@@ -449,6 +481,7 @@ impl Inner {
         let wait = FutexWait {
             addr: r.addr,
             deadline: (r.deadline != 0).then(|| Instant::from_nanos(r.deadline)),
+            since: self.platform.now(),
         };
         match self.poll_futex(thread, &wait) {
             FutexState::Ended(result) => result.map(|()| None),
@@ -528,18 +561,7 @@ impl Inner {
 
     /// Wakes up to `count` threads waiting on `addr`; how many.
     pub(crate) fn futex_wake(&self, addr: u64, count: u64) -> u64 {
-        let mut woken = 0;
-        for thread in self.threads.borrow().iter() {
-            if woken == count {
-                break;
-            }
-            if let Suspended::Futex(wait) = thread.suspended.get()
-                && wait.addr == addr
-            {
-                thread.suspended.set(Suspended::Woken(Ok(())));
-                woken += 1;
-            }
-        }
+        let woken = wake_earliest(&self.threads.borrow(), addr, count);
         if woken != 0 {
             self.share_cpu();
         }
@@ -569,5 +591,64 @@ impl Inner {
             cpu::interrupt([cpu]);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec::Vec;
+
+    /// `thread` begins to wait on `addr` at `since`.
+    fn wait(thread: &Thread, addr: u64, since: u64) {
+        let wait = FutexWait {
+            addr,
+            deadline: None,
+            since: Instant::from_nanos(since),
+        };
+        thread.suspended.set(Suspended::Futex(wait));
+    }
+
+    /// Which of `threads` a wake ended, which then run on.
+    fn take_woken(threads: &[Arc<Thread>]) -> Vec<usize> {
+        let mut woken = Vec::new();
+        for (i, thread) in threads.iter().enumerate() {
+            if thread.suspended.get() == Suspended::Woken(Ok(())) {
+                thread.suspended.set(Suspended::No);
+                woken.push(i);
+            }
+        }
+        woken
+    }
+
+    #[test]
+    fn a_futex_wake_ends_the_earliest_waits_on_its_word() {
+        const A: u64 = 0x1000;
+        const B: u64 = 0x2000;
+        let threads: Vec<_> = (0..6)
+            .map(|_| new_thread(Thread::main(UserRange::default())))
+            .collect();
+        // In another order than the threads'; 1 and 4 tie.
+        wait(&threads[3], A, 10);
+        wait(&threads[5], B, 20);
+        wait(&threads[1], A, 30);
+        wait(&threads[4], A, 30);
+        assert_eq!(wake_earliest(&threads, A, 0), 0);
+        assert_eq!(wake_earliest(&threads, A, 1), 1);
+        assert_eq!(take_woken(&threads), [3]);
+        // Waiting again, it is the latest.
+        wait(&threads[3], A, 40);
+        assert_eq!(wake_earliest(&threads, A, 2), 2);
+        assert_eq!(take_woken(&threads), [1, 4]);
+        assert_eq!(wake_earliest(&threads, B, 5), 1);
+        assert_eq!(take_woken(&threads), [5]);
+        // A tie split by the count: either.
+        wait(&threads[0], A, 50);
+        wait(&threads[2], A, 50);
+        assert_eq!(wake_earliest(&threads, A, 2), 2);
+        assert!(matches!(take_woken(&threads)[..], [0 | 2, 3]));
+        wait(&threads[1], A, 60);
+        assert_eq!(wake_earliest(&threads, A, u64::MAX), 2);
+        assert!(matches!(take_woken(&threads)[..], [0, 1] | [1, 2]));
     }
 }
