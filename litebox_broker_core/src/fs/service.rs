@@ -47,7 +47,6 @@ pub struct File {
     /// Readiness of a file whose reads or writes can fail with `WouldBlock`.
     readiness: Option<Arc<dyn ReadinessSource>>,
     terminal: Option<Arc<dyn TerminalEndpoint>>,
-    pipe: Option<Arc<crate::pipe::PipeObject>>,
 }
 
 impl File {
@@ -110,7 +109,7 @@ impl File {
 
     /// The pipe endpoint of an open FIFO.
     pub(crate) fn pipe(&self) -> Option<&Arc<crate::pipe::PipeObject>> {
-        self.pipe.as_ref()
+        self.state.pipe()
     }
 
     pub(crate) fn get_status_flags(&self) -> FileStatusFlags {
@@ -268,6 +267,10 @@ enum DirectoryReadMode {
 }
 
 trait OpenFile: Send + Sync {
+    fn pipe(&self) -> Option<&Arc<crate::pipe::PipeObject>> {
+        None
+    }
+
     fn is_directory(&self) -> bool;
     fn reopen(
         &self,
@@ -330,7 +333,6 @@ impl PathOnlyObject {
             state: Arc::new(self),
             readiness: None,
             terminal: None,
-            pipe: None,
         })
     }
 }
@@ -445,6 +447,10 @@ struct FifoFile {
 }
 
 impl OpenFile for FifoFile {
+    fn pipe(&self) -> Option<&Arc<crate::pipe::PipeObject>> {
+        Some(&self.pipe)
+    }
+
     fn is_directory(&self) -> bool {
         false
     }
@@ -765,16 +771,14 @@ where
                     node,
                     pipe: Arc::clone(&pipe),
                 }),
-                readiness: Some(pipe.clone()),
+                readiness: Some(pipe),
                 terminal: None,
-                pipe: Some(pipe),
             }));
         }
         Ok(Ok(File {
             state: node,
             readiness,
             terminal,
-            pipe: None,
         }))
     }
 }
