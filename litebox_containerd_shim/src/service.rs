@@ -858,6 +858,7 @@ impl Inner {
                     deadline(CONTROL_TIMEOUT),
                     &CreateContainerRequest {
                         container_id: request.id.clone(),
+                        hostname: spec.hostname().clone().unwrap_or_default(),
                         process: MessageField::some(plan.process),
                         ..Default::default()
                     },

@@ -120,6 +120,9 @@ int main(int argc, char **argv) {
     // Reports whether it sees the guest service's files or the containers' directory, which its
     // root hides, and whether `..` leads out of `/`; then, with argv[2], waits for signals.
     if (strcmp(mode, "root") == 0) {
+        char hostname[65];
+        if (gethostname(hostname, sizeof hostname) < 0) return 1;
+        printf("hostname=%s\n", hostname);
         struct stat root, parent;
         if (stat("/", &root) < 0 || stat("/..", &parent) < 0) {
             perror("stat");

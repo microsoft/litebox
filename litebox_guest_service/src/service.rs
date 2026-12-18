@@ -707,6 +707,15 @@ impl GuestService for Service {
             if table.containers.contains_key(&container_id) {
                 return Err(status(Code::ALREADY_EXISTS, "the container exists"));
             }
+            if table.containers.is_empty() && !request.hostname.is_empty() {
+                rustix::system::sethostname(request.hostname.as_bytes()).map_err(|error| {
+                    let code = match error {
+                        rustix::io::Errno::INVAL => Code::INVALID_ARGUMENT,
+                        _ => Code::INTERNAL,
+                    };
+                    status(code, format!("cannot set the hostname: {error}"))
+                })?;
+            }
             // Where the reaper records its init process's exit, once cloned (see `create`).
             table
                 .containers
