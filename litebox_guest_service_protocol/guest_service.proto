@@ -75,6 +75,8 @@ message CreateContainerRequest {
     // Where, in a container made from its image, the directories at `container_volume`'s paths
     // are bound: absolute directories of the image.
     repeated string volumes = 3;
+    // Only the first container sets the hostname of the shared UTS namespace.
+    string hostname = 4;
 }
 
 message StartContainerRequest {

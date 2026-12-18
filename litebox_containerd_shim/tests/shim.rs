@@ -1578,13 +1578,19 @@ fn start_with_bind(shim: &Shim, id: &str, args: &[&str], source: &Path, at: &str
 /// with its last container, though its working directory, the sandbox's bundle, is gone.
 fn with_mount_privilege_a_pod_outlives_its_sandbox(backend: Backend) {
     let mut shim = Shim::launch(backend, &process(&["guest", "root", "wait"]));
-    shim.configure(|spec| spec["annotations"] = serde_json::json!({SANDBOX_ID: "c"}));
+    shim.configure(|spec| {
+        spec["annotations"] = serde_json::json!({SANDBOX_ID: "c"});
+        spec["hostname"] = "pod-server".into();
+    });
     let pid = shim.create().unwrap();
     shim.start("").unwrap();
+    // `application` copies this spec. Only the sandbox sets the pod's hostname.
+    shim.configure(|spec| spec["hostname"] = "ignored".into());
     let bundle = application(&shim, "d", &["guest", "root", "wait"]);
     let create = CreateTaskRequest {
         id: "d".to_owned(),
         bundle: bundle.to_str().unwrap().to_owned(),
+        stdout: format!("file://{}", shim.path("d.out")),
         ..Default::default()
     };
     shim.client.create(deadline(), &create).unwrap();
@@ -1593,6 +1599,14 @@ fn with_mount_privilege_a_pod_outlives_its_sandbox(backend: Backend) {
         ..Default::default()
     };
     shim.client.start(deadline(), &start).unwrap();
+    for output in ["c.out", "d.out"] {
+        shim.wait_output(output, "up=0\n");
+        assert!(
+            shim.output(output).contains("hostname=pod-server\n"),
+            "{}",
+            shim.output(output)
+        );
+    }
     shim.kill("", 9, false).unwrap();
     assert_eq!(shim.wait(""), 137);
     shim.delete("").unwrap();
@@ -2975,6 +2989,7 @@ fn refused_or_unsupported_specs_and_annotations_fail_create(backend: Backend) {
     )
     .unwrap();
     let mut cases: Vec<(&str, serde_json::Value, Code)> = vec![
+        ("hostname", "a".repeat(65).into(), Code::INVALID_ARGUMENT),
         (
             "hooks",
             serde_json::json!({"createContainer": [{"path": "/bin/true"}]}),
