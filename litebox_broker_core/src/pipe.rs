@@ -206,7 +206,7 @@ impl PipeObject {
         met_peer
     }
 
-    /// Withdraw an endpoint that the broker could not register as pending.
+    /// Withdraw an endpoint without installing a descriptor, even if a peer arrived.
     pub(crate) fn cancel_open(&self) {
         let mut state = self.state.write();
         self.endpoint.opening.store(false, Ordering::Relaxed);

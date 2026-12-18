@@ -1624,7 +1624,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         }
         match &file.layer {
             OverlayFileLayer::Upper(handle) => self.upper.write(handle, buf, offset),
-            // A writable open copies up first, so a lower-backed handle is read-only.
+            // Opening a lower-layer regular file for writing copies it up first.
             OverlayFileLayer::Lower { .. } => Err(WriteError::NotForWriting),
         }
     }

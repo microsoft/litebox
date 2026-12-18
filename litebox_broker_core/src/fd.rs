@@ -161,6 +161,21 @@ pub struct PendingFds<const N: usize> {
     reserved: usize,
 }
 
+pub(crate) struct PendingOpen {
+    reservation: PendingFds<1>,
+    pipe: Arc<crate::pipe::PipeObject>,
+}
+
+impl PendingOpen {
+    pub(crate) fn targets(&self, process: &BrokerProcess) -> bool {
+        Arc::ptr_eq(&self.reservation.table, &process.files)
+    }
+
+    pub(crate) fn cancel(self) {
+        self.pipe.cancel_open();
+    }
+}
+
 impl<const N: usize> Drop for PendingFds<N> {
     fn drop(&mut self) {
         if self.reserved != 0 {
@@ -260,13 +275,25 @@ impl BrokerProcess {
             && pipe.begin_open_wait()
         {
             let mut opens = self.pending_opens.lock();
+            // A concurrent close may already have removed the reference.
+            if let Err(error) = self.object_reference(handle) {
+                drop(opens);
+                pipe.cancel_open();
+                return Err(error);
+            }
             if opens.try_reserve(1).is_err() {
                 drop(opens);
                 pipe.cancel_open();
                 self.close_object_reference(handle)?;
                 return Err(BrokerError::OutOfMemory);
             }
-            opens.insert(handle, pending);
+            opens.insert(
+                handle,
+                PendingOpen {
+                    reservation: pending,
+                    pipe,
+                },
+            );
             return Ok(FdResponse::OpenPending(handle));
         }
         pending.install_file(self, target, handle, readiness)
@@ -280,21 +307,19 @@ impl BrokerProcess {
         final_attempt: bool,
         readiness: &Arc<dyn ReadinessSink>,
     ) -> Result<FdResponse> {
-        let pipe = self.fifo_endpoint(handle);
         let (met_peer, pending) = {
             let mut opens = self.pending_opens.lock();
             let Entry::Occupied(entry) = opens.entry(handle) else {
                 return Err(BrokerError::UnknownObject);
             };
-            if !Arc::ptr_eq(&entry.get().table, &target.files) {
+            if !entry.get().targets(target) {
                 return Err(BrokerError::UnknownObject);
             }
-            let pipe = pipe?.ok_or(BrokerError::InvalidArgument)?;
-            let met_peer = pipe.resume_open(final_attempt);
+            let met_peer = entry.get().pipe.resume_open(final_attempt);
             if !met_peer && !final_attempt {
                 return Ok(FdResponse::OpenPending(handle));
             }
-            (met_peer, entry.remove())
+            (met_peer, entry.remove().reservation)
         };
         if !met_peer {
             drop(pending);
@@ -1341,23 +1366,25 @@ mod tests {
     use crate::test_support::TestBrokerBuilder;
     use crate::{CallerCredential, PolicyEngine};
     use litebox_broker_protocol::fs::{FileAccessMode, FileMode, FileUser, PathAnchor};
+    use litebox_broker_protocol::process::{
+        AllocateChildRequest, ProcessExitStatus, ResourceLimit,
+    };
 
-    #[test]
-    fn fifo_pending_open_rendezvous() {
+    fn fifo_process() -> Arc<BrokerProcess> {
         let fs = Resolver::<TestPlatform, _>::new(InMem::<TestPlatform>::new(
             InodeAllocators::new().next(),
         ));
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::all(),
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
+                .with_process_duplication_enabled(true),
+        )
         .with_file_service(Arc::new(fs))
         .build()
         .unwrap();
         let process = broker
             .create_process(CallerCredential::Unauthenticated)
             .unwrap();
-        let sink = Arc::new(TestReadinessSink::default());
-        let readiness: Arc<dyn ReadinessSink> = sink.clone();
+        process.complete_start().unwrap();
         fs::create_node(
             &process,
             PathAnchor::None,
@@ -1368,19 +1395,137 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let open = |access, flags| {
-            fs::open(
-                &process,
-                PathAnchor::None,
-                "/fifo",
-                FileUser::ROOT,
-                access,
-                flags,
-                FileMode::empty(),
-                &readiness,
+        process
+    }
+
+    fn open_fifo(
+        process: &BrokerProcess,
+        access: FileAccessMode,
+        flags: FileOpenFlags,
+        readiness: &Arc<dyn ReadinessSink>,
+    ) -> core::result::Result<ObjectHandle, FileError> {
+        fs::open(
+            process,
+            PathAnchor::None,
+            "/fifo",
+            FileUser::ROOT,
+            access,
+            flags,
+            FileMode::empty(),
+            readiness,
+        )
+        .unwrap()
+    }
+
+    fn pending_fifo_open(
+        process: &BrokerProcess,
+        target: &BrokerProcess,
+        access: FileAccessMode,
+        readiness: &Arc<dyn ReadinessSink>,
+    ) -> ObjectHandle {
+        let pending = target.reserve_fds::<1>(false).unwrap();
+        let handle = open_fifo(process, access, FileOpenFlags::NONE, readiness).unwrap();
+        assert_eq!(
+            process.install_open_file(target, handle, pending, readiness),
+            Ok(FdResponse::OpenPending(handle))
+        );
+        handle
+    }
+
+    #[test]
+    fn fifo_pending_close_releases_descriptor_and_reader() {
+        let process = fifo_process();
+        let readiness: Arc<dyn ReadinessSink> = Arc::new(TestReadinessSink::default());
+        process
+            .set_resource_limit(
+                process.id(),
+                ResourceKind::OpenFiles,
+                ResourceLimit::new(1, 1).unwrap(),
             )
-            .unwrap()
-        };
+            .unwrap();
+        let reader = pending_fifo_open(&process, &process, FileAccessMode::ReadOnly, &readiness);
+        let _held = process.fifo_endpoint(reader).unwrap().unwrap();
+        process.close_object_reference(reader).unwrap();
+        let _next = process.reserve_fds::<1>(false).unwrap();
+        assert_eq!(
+            process.resume_open(&process, reader, false, &readiness),
+            Err(BrokerError::UnknownObject)
+        );
+        assert_eq!(
+            open_fifo(
+                &process,
+                FileAccessMode::WriteOnly,
+                FileOpenFlags::NONBLOCKING,
+                &readiness
+            ),
+            Err(FileError::NoSuchDevice)
+        );
+    }
+
+    #[test]
+    fn fifo_pending_child_open_blocks_handoff_but_not_teardown() {
+        let process = fifo_process();
+        let readiness: Arc<dyn ReadinessSink> = Arc::new(TestReadinessSink::default());
+        for cancel in [true, false] {
+            let child = process
+                .allocate_child_process(AllocateChildRequest {
+                    vfork: true,
+                    ..AllocateChildRequest::default()
+                })
+                .unwrap()
+                .process_id;
+            let reader = process
+                .with_fd_target(Some(child), |target| {
+                    Ok::<_, BrokerError>(pending_fifo_open(
+                        &process,
+                        target,
+                        FileAccessMode::ReadOnly,
+                        &readiness,
+                    ))
+                })
+                .unwrap();
+            assert!(matches!(
+                process.take_child_process(child),
+                Err(BrokerError::WouldBlock)
+            ));
+            assert!(matches!(
+                process.take_child_process_with_connection::<()>(child),
+                Err(BrokerError::WouldBlock)
+            ));
+            let other = pending_fifo_open(&process, &process, FileAccessMode::ReadOnly, &readiness);
+            if cancel {
+                process.cancel_child_process(child).unwrap();
+            } else {
+                process
+                    .exit_child_process(child, ProcessExitStatus::Exited { code: 0 })
+                    .unwrap();
+            }
+            assert_eq!(
+                process.check_readiness(reader),
+                Err(BrokerError::UnknownObject)
+            );
+            assert_eq!(
+                process.resume_open(&process, other, true, &readiness),
+                Ok(FdResponse::Done)
+            );
+            assert_eq!(
+                open_fifo(
+                    &process,
+                    FileAccessMode::WriteOnly,
+                    FileOpenFlags::NONBLOCKING,
+                    &readiness
+                ),
+                Err(FileError::NoSuchDevice)
+            );
+        }
+    }
+
+    #[test]
+    fn fifo_pending_open_rendezvous() {
+        let process = fifo_process();
+        let sink = Arc::new(TestReadinessSink::default());
+        let readiness: Arc<dyn ReadinessSink> = sink.clone();
+        let open = |access, flags| open_fifo(&process, access, flags, &readiness);
         let writer = || open(FileAccessMode::WriteOnly, FileOpenFlags::NONBLOCKING);
         let resume = |handle, final_attempt| {
             process
@@ -1388,14 +1533,7 @@ mod tests {
                 .unwrap()
         };
         let pending_open = |access| {
-            let pending = process.reserve_fds::<1>(false).unwrap();
-            let handle = open(access, FileOpenFlags::NONE).unwrap();
-            assert_eq!(
-                process
-                    .install_open_file(&process, handle, pending, &readiness)
-                    .unwrap(),
-                FdResponse::OpenPending(handle)
-            );
+            let handle = pending_fifo_open(&process, &process, access, &readiness);
             assert_eq!(resume(handle, false), FdResponse::OpenPending(handle));
             assert_eq!(process.open_fds(), []);
             handle

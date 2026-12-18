@@ -317,7 +317,7 @@ pub enum MkdirError {
     PathError(#[from] PathError),
 }
 
-/// Maps a failure to create a non-directory through an open-style backend call.
+/// Maps a node creation failure from an open-style backend call.
 pub(super) fn open_to_mkdir_error(error: OpenError) -> MkdirError {
     match error {
         OpenError::PathError(error) => MkdirError::PathError(error),

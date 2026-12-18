@@ -2998,8 +2998,7 @@ mod tests {
                     InodeType::File as u32 | u32::from((Mode::RUSR | Mode::WUSR).bits()),
                     0,
                 ),
-                Ok(()),
-                "transient broker handles must be closed after creating {path}"
+                Ok(())
             );
             assert!(task.sys_stat(&path).is_ok());
         }
