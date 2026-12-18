@@ -686,15 +686,9 @@ where
         let NinePFileHandle { fid, qid_path } = file.into_typed::<Self>();
 
         if !flags.contains(OFlags::PATH) {
-            // A 9P qid does not distinguish FIFOs from regular files. Never issue a
-            // potentially blocking server-side open of a host pipe.
-            const S_IFMT: u32 = 0o170_000;
-            const S_IFREG: u32 = 0o100_000;
-            let attr = self.verified_held_attr(&fid, qid_path, fcall::GetattrMask::MODE)?;
-            if !attr.valid.contains(fcall::GetattrMask::MODE) || attr.stat.mode & S_IFMT != S_IFREG
-            {
-                return Err(OpenError::NotSupported);
-            }
+            // TODO: A 9P qid cannot distinguish FIFOs from regular files. Opening a
+            // host FIFO here can block diod until a peer opens the other end.
+            //
             // An `O_PATH` handle addresses the file without opening it server-side.
             //
             // The file exists (it is what stopped the walk), so the creation flags say nothing
