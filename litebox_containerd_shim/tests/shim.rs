@@ -196,6 +196,7 @@ macro_rules! on_both_backends {
 on_both_backends! {
     a_container_runs_and_reports_its_exit,
     the_broker_group_dies_with_the_daemon,
+    sigterm_ends_the_daemon_with_a_running_container,
     a_container_with_a_small_memory_limit_runs,
     the_guest_reaches_the_namespace_s_loopback_as_far_as_egress_rules_allow,
     refused_or_unsupported_specs_and_annotations_fail_create;
@@ -2076,6 +2077,24 @@ fn a_created_container_is_deleted_with_its_broker(backend: Backend) {
         ]
     );
     assert_eq!(shim.output("c.out"), "");
+}
+
+fn sigterm_ends_the_daemon_with_a_running_container(backend: Backend) {
+    use std::os::unix::process::ExitStatusExt as _;
+    let mut shim = Shim::launch(backend, &process(&["guest", "root", "wait"]));
+    let pid = shim.create().unwrap();
+    shim.start("").unwrap();
+    shim.wait_output("c.out", "up=0\n");
+    let members = group_members(pid);
+    let daemon = rustix::process::Pid::from_raw(shim.daemon.id().try_into().unwrap()).unwrap();
+    rustix::process::kill_process(daemon, rustix::process::Signal::TERM).unwrap();
+    wait_until("the daemon ignored SIGTERM", || {
+        shim.daemon.try_wait().unwrap().is_some()
+    });
+    assert_eq!(shim.daemon.wait().unwrap().signal(), Some(libc::SIGTERM));
+    wait_until("the broker's group outlived the daemon", || members() == 0);
+    assert_eq!(shim.delete_action(), 137);
+    assert!(!shim.state_dir().exists());
 }
 
 fn the_broker_group_dies_with_the_daemon(backend: Backend) {

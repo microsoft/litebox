@@ -276,6 +276,17 @@ impl containerd_shim::Shim for Shim {
     type T = Service;
 
     fn new(runtime_id: &str, args: &Flags, _config: &mut Config) -> Self {
+        // The crate only logs these signals. Restore termination before it can block opening
+        // the log FIFO. Draining the server could hang on a pending Wait; the guardian takes
+        // care of the broker when the daemon dies.
+        #[cfg(target_os = "linux")]
+        if args.action.is_empty() {
+            for signal in [libc::SIGTERM, libc::SIGINT] {
+                let always = Arc::new(AtomicBool::new(true));
+                signal_hook::flag::register_conditional_default(signal, always)
+                    .expect("cannot restore the default termination action");
+            }
+        }
         Self {
             backend: Backend::from_runtime(runtime_id)
                 .expect("`main` runs the shim with a backend's runtime"),
