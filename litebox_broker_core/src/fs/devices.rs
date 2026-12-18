@@ -53,6 +53,7 @@ const PTMX_RDEV: Option<core::num::NonZeroU64> = core::num::NonZeroU64::new(0x50
 
 /// Name of the directory of pseudo-terminal subsidiaries.
 const PTS_DIR_NAME: &str = "pts";
+const FD_TARGET: &str = "/proc/self/fd";
 /// Major device number of pseudo-terminal subsidiaries, whose minors are their indices.
 const PTS_MAJOR: u64 = 136;
 
@@ -170,6 +171,8 @@ pub struct Devices {
     root_inode: NodeInfo,
     /// Stable inode info for the `pts` directory.
     pts_inode: NodeInfo,
+    /// Stable inode info for the `fd` symlink to `/proc/self/fd`.
+    fd_inode: NodeInfo,
     /// Stable inode info shared by `stdin`, `stdout`, and `stderr`.
     stdio_inode: NodeInfo,
     /// Stable inode info for `tty`.
@@ -223,10 +226,12 @@ impl Devices {
             rdev: PTMX_RDEV,
             ..allocator.next()
         };
+        let fd_inode = allocator.next();
         let first_pts_ino = allocator.next().ino;
         Self {
             root_inode,
             pts_inode,
+            fd_inode,
             stdio_inode,
             tty_inode,
             null_inode,
@@ -237,6 +242,19 @@ impl Devices {
             random,
             pseudo_terminals: PseudoTerminals::new(),
             _alloc: allocator,
+        }
+    }
+
+    fn fd_link_status(&self) -> FileStatus {
+        FileStatus {
+            file_type: FileType::SymbolicLink,
+            mode: Mode::RWXU | Mode::RWXG | Mode::RWXO,
+            size: FD_TARGET.len() as u64,
+            owner: UserInfo::ROOT,
+            times: None,
+            node_info: self.fd_inode,
+            link_count: 1,
+            blksize: super::DEFAULT_DIRECTORY_SIZE,
         }
     }
 
@@ -291,6 +309,7 @@ impl ReadinessSource for StdioReadiness {
 pub struct DeviceResolvedFile(DeviceResolvedTarget);
 
 enum DeviceResolvedTarget {
+    FdLink,
     Device(Device),
     Subsidiary {
         index: u32,
@@ -304,6 +323,7 @@ pub struct DeviceFileHandle(DeviceFile);
 
 #[derive(Clone)]
 enum DeviceFile {
+    FdLink,
     Device(Device),
     /// The manager of a pair that opening `ptmx` created.
     Manager(Arc<ManagerFile>),
@@ -320,7 +340,7 @@ enum DeviceFile {
 impl DeviceFile {
     fn terminal(&self) -> Option<Arc<dyn TerminalEndpoint>> {
         match self {
-            DeviceFile::Device(_) | DeviceFile::SubsidiaryPath { .. } => None,
+            DeviceFile::Device(_) | DeviceFile::FdLink | DeviceFile::SubsidiaryPath { .. } => None,
             DeviceFile::Manager(file) => Some(file.endpoint().clone()),
             DeviceFile::Subsidiary { file, .. } => Some(file.endpoint().clone()),
         }
@@ -374,6 +394,7 @@ impl Backend for Devices {
         let mut dir = from.into_typed::<Self>();
         for (index, &component) in components.iter().enumerate() {
             let target = match dir {
+                DeviceDirHandle::Root if component == "fd" => Some(DeviceResolvedTarget::FdLink),
                 DeviceDirHandle::Root if component == PTS_DIR_NAME => {
                     dir = DeviceDirHandle::Pts;
                     continue;
@@ -391,11 +412,15 @@ impl Backend for Devices {
             };
             match target {
                 Some(target) if index + 1 == components.len() => {
+                    let file_type = match target {
+                        DeviceResolvedTarget::FdLink => FileType::SymbolicLink,
+                        _ => FileType::CharacterDevice,
+                    };
                     return Ok(Resolution::Found(ResolvedTarget::File(
                         ResolvedFile::from_typed::<Self>(
                             DeviceResolvedFile(target),
                             PermissionCheck::ByBackend,
-                            FileType::CharacterDevice,
+                            file_type,
                         ),
                     )));
                 }
@@ -426,9 +451,12 @@ impl Backend for Devices {
     fn read_link_at(
         &self,
         _caller: Caller<'_>,
-        _dir: &ResolvedDir<'_>,
-        _name: &str,
+        dir: &ResolvedDir<'_>,
+        name: &str,
     ) -> Result<String, WalkError> {
+        if matches!(dir.get_typed::<Self>(), DeviceDirHandle::Root) && name == "fd" {
+            return Ok(String::from(FD_TARGET));
+        }
         Err(PathError::InvalidPathname.into())
     }
 
@@ -497,6 +525,8 @@ impl Backend for Devices {
         }
         let path_only = flags.contains(OFlags::PATH);
         let file = match target {
+            DeviceResolvedTarget::FdLink if path_only => DeviceFile::FdLink,
+            DeviceResolvedTarget::FdLink => return Err(PathError::TooManySymlinks.into()),
             DeviceResolvedTarget::Device(Device::Ptmx) if !path_only => {
                 DeviceFile::Manager(Arc::new(self.pseudo_terminals.open_manager()?))
             }
@@ -532,6 +562,7 @@ impl Backend for Devices {
             return Ok(file);
         }
         let target = match &file.get_typed::<Self>().0 {
+            DeviceFile::FdLink => return Err(PathError::TooManySymlinks.into()),
             DeviceFile::Device(device) => DeviceResolvedTarget::Device(*device),
             DeviceFile::Subsidiary { index, file } => DeviceResolvedTarget::Subsidiary {
                 index: *index,
@@ -563,11 +594,18 @@ impl Backend for Devices {
                     file_type: FileType::CharacterDevice,
                     ino_info: Some(d.file_status(self).node_info),
                 })
-                .chain([DirEntry {
-                    name: String::from(PTS_DIR_NAME),
-                    file_type: FileType::Directory,
-                    ino_info: Some(self.pts_inode),
-                }])
+                .chain([
+                    DirEntry {
+                        name: String::from("fd"),
+                        file_type: FileType::SymbolicLink,
+                        ino_info: Some(self.fd_inode),
+                    },
+                    DirEntry {
+                        name: String::from(PTS_DIR_NAME),
+                        file_type: FileType::Directory,
+                        ino_info: Some(self.pts_inode),
+                    },
+                ])
                 .collect(),
             DeviceDirHandle::Pts => self
                 .pseudo_terminals
@@ -673,6 +711,7 @@ impl Backend for Devices {
             DeviceFile::Device(
                 Device::Stdin | Device::Stdout | Device::Stderr | Device::Tty | Device::Ptmx,
             )
+            | DeviceFile::FdLink
             | DeviceFile::Manager(_)
             | DeviceFile::SubsidiaryPath { .. }
             | DeviceFile::Subsidiary { .. } => SeekBehavior::NonSeekable,
@@ -701,6 +740,7 @@ impl Backend for Devices {
     fn status(&self, _caller: Caller<'_>, h: HandleRef<'_>) -> Result<FileStatus, FileStatusError> {
         match h {
             HandleRef::File(h) => Ok(match &h.get_typed::<Self>().0 {
+                DeviceFile::FdLink => self.fd_link_status(),
                 DeviceFile::Device(device) => device.file_status(self),
                 DeviceFile::Manager(_) => Device::Ptmx.file_status(self),
                 DeviceFile::Subsidiary { index, file } => {
@@ -737,6 +777,7 @@ impl Backend for Devices {
     ) -> Result<FileStatus, FileStatusError> {
         match target {
             ResolvedTarget::File(h) => Ok(match &h.get_typed::<Self>().0 {
+                DeviceResolvedTarget::FdLink => self.fd_link_status(),
                 DeviceResolvedTarget::Device(device) => device.file_status(self),
                 DeviceResolvedTarget::Subsidiary { index, pair } => {
                     self.subsidiary_status(*index, pair.manager_open())

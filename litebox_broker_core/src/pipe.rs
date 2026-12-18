@@ -218,6 +218,11 @@ impl PipeObject {
         self.endpoint.access == FileAccessMode::ReadOnly
     }
 
+    /// A new description for the same end, with independent status flags.
+    pub(crate) fn reopen(&self, flags: FileOpenFlags) -> Result<Self> {
+        Self::new(&self.state, self.endpoint.access, StatusFlags::new(flags)?)
+    }
+
     /// Returns the endpoint's access mode and status flags.
     pub(crate) fn get_status_flags(&self) -> FileStatusFlags {
         self.status.read().get(self.endpoint.access)

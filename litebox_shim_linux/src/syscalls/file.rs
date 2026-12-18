@@ -489,12 +489,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
             // Fail at open: CPython falls back to closing fds individually only if opening the
             // directory fails, not getdents.
             // XXX: Resolve procfs against the child once it can make filesystem requests as itself.
+            let components = path
+                .path
+                .split('/')
+                .filter(|part| !matches!(*part, "" | "."));
             if path.path.starts_with('/')
-                && path
-                    .path
-                    .split('/')
-                    .filter(|part| !matches!(*part, "" | "."))
-                    .eq(["proc", "self", "fd"])
+                && (components.clone().eq(["proc", "self", "fd"]) || components.eq(["dev", "fd"]))
             {
                 log_unsupported!("opening /proc/self/fd in a vfork child");
                 return Err(Errno::ENOENT);
