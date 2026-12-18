@@ -28,7 +28,7 @@ fn association_shared_buffer_sequences_stage_ready_events() {
     let shared_buffers = test_shared_buffers();
     let fd_op = |operation| {
         BrokerOperation::Fd(FdRequest {
-            pending_child: None,
+            io: litebox_broker_protocol::fd::IoTarget::Caller,
             operation,
         })
     };
@@ -123,6 +123,7 @@ fn association_shared_buffer_sequences_stage_ready_events() {
         );
     }
 
+    let process = process.initial_task().unwrap();
     process.close_fd(queue).unwrap();
     process.close_fd(event).unwrap();
 }

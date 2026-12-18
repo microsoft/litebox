@@ -21,7 +21,7 @@ use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 
 use super::OpenFile;
 use crate::{
-    BrokerError, BrokerProcess, Result,
+    BrokerError, BrokerProcess, BrokerTask, Result,
     object::ObjectRights,
     readiness::ReadinessSink,
     socket::{InetOperation, InetTransfer, sync_readiness},
@@ -29,11 +29,11 @@ use crate::{
     vsock_socket::VsockOperation,
 };
 
-impl BrokerProcess {
+impl BrokerTask<'_> {
     /// Resolve a descriptor once, then dispatch the socket operation on the retained open file.
     pub fn fd_socket(
         &self,
-        caller: &Self,
+        caller: &BrokerProcess,
         target: SocketTarget,
         operation: FdSocketOperation,
         buffer: Option<&mut (impl ReadBuffer + WriteBuffer)>,

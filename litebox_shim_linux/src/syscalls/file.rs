@@ -21,7 +21,7 @@ use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
     DEFAULT_PIPE_ATOMIC_WRITE_SIZE, DEFAULT_PIPE_CAPACITY, DupTarget, EpollControl, FdCreate,
     FdFileOperation, FdIoMode, FdOperation, FdPeer, FdRequest, FdResponse, FileAttributeOperation,
-    FileTarget, GuestFd,
+    FileTarget, GuestFd, IoTarget,
 };
 use litebox_broker_protocol::fs::{
     DirectoryRecordBudget, FileAccessMode, FileError, FileLockOperation, FileMode as Mode,
@@ -32,7 +32,7 @@ use litebox_broker_protocol::readiness_queue::ReadinessQueueError;
 use litebox_broker_protocol::terminal::{
     ChangeTiming, TerminalOperation, TerminalResponse, TerminalSettings,
 };
-use litebox_broker_protocol::{ObjectHandle, ProcessGroupId, ProcessId};
+use litebox_broker_protocol::{ObjectHandle, ProcessGroupId, ThreadId};
 use litebox_common_linux::{
     AccessFlags, AtFlags, CloseRangeFlags, EfdFlags, EpollCreateFlags, EpollOp, FcntlArg,
     FileDescriptorFlags, FileStat, InodeType, IoReadVec, IoWriteVec, IoctlArg, OFlags, PAGE_SIZE,
@@ -220,11 +220,18 @@ pub(super) fn installed_fds(
 }
 
 impl<P: ShimPlatform> Task<P> {
-    pub(super) fn pending_fd_child(&self) -> Option<ProcessId> {
-        self.vfork
-            .borrow()
-            .as_ref()
-            .map(|state| state.child.identity().process_id)
+    pub(crate) fn io_target(&self) -> IoTarget {
+        let tid = self.tid();
+        self.vfork.borrow().as_ref().map_or_else(
+            || {
+                if tid == self.pid {
+                    IoTarget::Caller
+                } else {
+                    IoTarget::Thread(ThreadId(tid.cast_unsigned()))
+                }
+            },
+            |state| IoTarget::PendingChild(state.child.identity().process_id),
+        )
     }
 
     pub(super) fn fd_request(&self, operation: FdOperation) -> Result<FdResponse, Errno> {
@@ -239,7 +246,7 @@ impl<P: ShimPlatform> Task<P> {
         self.global
             .litebox
             .fd_request(FdRequest {
-                pending_child: self.pending_fd_child(),
+                io: self.io_target(),
                 operation,
             })
             .map_err(|error| fd_errno(error, exhaustion_errno))
@@ -312,14 +319,10 @@ impl LookupPath {
         &self,
         task: &Task<Platform>,
     ) -> DirectoryAnchor<'static, Platform> {
+        let io = task.io_target();
         match self.dir {
-            Some(fd) => DirectoryAnchor::Fd {
-                fd,
-                pending_child: task.pending_fd_child(),
-            },
-            None => DirectoryAnchor::Cwd {
-                pending_child: task.pending_fd_child(),
-            },
+            Some(fd) => DirectoryAnchor::Fd { fd, io },
+            None => DirectoryAnchor::Cwd(io),
         }
     }
 }
@@ -400,7 +403,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
     /// Queries the broker for the working directory's current name.
     fn query_cwd_name(&self) -> Result<String, Errno> {
-        Ok(self.global.litebox.getcwd(self.pending_fd_child())?)
+        Ok(self.global.litebox.getcwd(self.io_target())?)
     }
 
     fn lookup_relative(fd: i32, path: String) -> LookupPath {
@@ -480,9 +483,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
         mode: Mode,
     ) -> Result<u32, Errno> {
         let path = self.lookup_path_at(dirfd, pathname)?;
-        let pending_child = self.pending_fd_child();
+        let io = self.io_target();
         let mut options = flags - OFlags::CLOEXEC;
-        if pending_child.is_some() {
+        if io.pending_child().is_some() {
             // Fail at open: CPython falls back to closing fds individually only if opening the
             // directory fails, not getdents.
             // XXX: Resolve procfs against the child once it can make filesystem requests as itself.
@@ -503,7 +506,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             .global
             .litebox
             .open_fd(
-                pending_child,
+                io,
                 &self.fs_context(),
                 path.anchor(self),
                 &path.path,
@@ -516,7 +519,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let response = if let FdResponse::OpenPending(object) = response {
             self.global
                 .litebox
-                .fd_resume_open(pending_child, object, &self.wait_cx())
+                .fd_resume_open(io, object, &self.wait_cx())
                 .map_err(|error| match error {
                     FdIoError::Broker(error) => fd_errno(error, Errno::ENOBUFS),
                     error => fd_io_errno(error),
@@ -981,7 +984,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         mapping_key: Option<&mut Option<ObjectHandle>>,
     ) -> Result<usize, Errno> {
         match self.global.litebox.fd_read(
-            self.pending_fd_child(),
+            self.io_target(),
             fd,
             &self.wait_cx(),
             &mut buf,
@@ -1031,7 +1034,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
     ) -> Result<usize, Errno> {
         // TODO: Apply RLIMIT_FSIZE before reporting EFAULT for bytes beyond the permitted write.
         let result = self.global.litebox.fd_write(
-            self.pending_fd_child(),
+            self.io_target(),
             fd,
             &self.wait_cx(),
             buf,
@@ -1410,14 +1413,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
         {
             return Err(Errno::EINVAL);
         }
-        if flags.contains(CloseRangeFlags::UNSHARE) {
-            log_unsupported!("close_range with CLOSE_RANGE_UNSHARE");
-            return Err(Errno::EINVAL);
-        }
         let FdResponse::Done = self.fd_request(FdOperation::CloseRange {
             first: GuestFd(first),
             last: GuestFd(last),
             cloexec: flags.contains(CloseRangeFlags::CLOEXEC),
+            unshare: flags.contains(CloseRangeFlags::UNSHARE),
         })?
         else {
             return Err(Errno::EIO);
@@ -1980,7 +1980,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let path = self.lookup_path_at(litebox_common_linux::AT_FDCWD, pathname)?;
         Ok(self.global.litebox.chdir(
             &self.fs_context(),
-            self.pending_fd_child(),
+            self.io_target(),
             path.anchor(self),
             &path.path,
         )?)
@@ -2145,7 +2145,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
     ) -> Result<TerminalResponse, Errno> {
         self.global
             .litebox
-            .fd_terminal(self.pending_fd_child(), fd, &self.wait_cx(), operation)
+            .fd_terminal(self.io_target(), fd, &self.wait_cx(), operation)
             .map_err(|error| match error {
                 FdIoError::File(error) => TerminalControlError::from(error).into(),
                 error => fd_io_errno(error),
@@ -2231,7 +2231,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         match arg {
             IoctlArg::TIOCGPGRP(ptr) | IoctlArg::TIOCGSID(ptr) => {
                 let foreground = litebox
-                    .get_foreground_group(self.pending_fd_child(), file)
+                    .get_foreground_group(self.io_target(), file)
                     .map_err(process_error)?;
                 let id = if matches!(arg, IoctlArg::TIOCGPGRP(_)) {
                     foreground.process_group.0
@@ -2250,7 +2250,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 }
                 litebox
                     .set_foreground_group(
-                        self.pending_fd_child(),
+                        self.io_target(),
                         file,
                         ProcessGroupId(process_group.cast_unsigned()),
                     )
@@ -2260,7 +2260,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             // matters when the broker denies the request anyway.
             IoctlArg::TIOCSCTTY(_) => {
                 litebox
-                    .set_controlling_terminal(self.pending_fd_child(), file)
+                    .set_controlling_terminal(self.io_target(), file)
                     .map_err(process_error)?;
             }
             _ => unreachable!("non-job-control ioctl"),
@@ -2434,7 +2434,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             .global
             .litebox
             .fd_epoll_wait(
-                self.pending_fd_child(),
+                self.io_target(),
                 epfd,
                 &self.wait_cx().with_timeout(timeout),
                 maxevents,
@@ -2810,10 +2810,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 .ok_or(Errno::EFAULT)?;
             offset += chunk;
         }
-        let (first, entries) =
-            self.global
-                .litebox
-                .fd_directory(self.pending_fd_child(), fd, budget)?;
+        let (first, entries) = self
+            .global
+            .litebox
+            .fd_directory(self.io_target(), fd, budget)?;
         let mut nbytes = 0;
         for (index, entry) in entries.into_iter().enumerate() {
             let len = budget

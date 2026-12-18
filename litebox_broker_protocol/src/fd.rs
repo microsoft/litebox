@@ -30,7 +30,32 @@ use crate::unix_socket::{
 };
 use crate::vsock_socket::{CreateVsockSocketRequest, VsockAddress};
 use crate::wire::{Decoder, Encoder, Wire, WireError};
-use crate::{ObjectHandle, ProcessId};
+use crate::{ObjectHandle, ProcessId, ThreadId};
+
+wire_enum! {
+    /// Selects the caller's fd table and working directory within its association.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub enum IoTarget {
+        /// The initial thread.
+        #[default]
+        Caller,
+        /// A thread of the calling process, in its own PID namespace.
+        Thread(ThreadId),
+        /// A pending vfork child, by its PID in the caller's namespace.
+        PendingChild(ProcessId),
+    }
+}
+
+impl IoTarget {
+    /// Returns the pending child, if selected.
+    #[must_use]
+    pub const fn pending_child(self) -> Option<ProcessId> {
+        match self {
+            Self::PendingChild(pid) => Some(pid),
+            _ => None,
+        }
+    }
+}
 
 /// Guest file descriptor number in a process's descriptor table.
 ///
@@ -542,7 +567,7 @@ wire_enum! {
         Create { object: FdCreate, cloexec: bool },
         Close(GuestFd),
         Rollback { first: GuestFd, second: Option<GuestFd>, installed: u64 },
-        CloseRange { first: GuestFd, last: GuestFd, cloexec: bool },
+        CloseRange { first: GuestFd, last: GuestFd, cloexec: bool, unshare: bool },
         Duplicate { fd: GuestFd, target: DupTarget, cloexec: bool },
         GetCloexec(GuestFd),
         SetCloexec { fd: GuestFd, cloexec: bool },
@@ -591,10 +616,10 @@ wire_enum! {
 }
 
 wire_struct! {
-    /// A vfork child specifies its pending process instead of the caller's table.
+    /// An operation on the selected task's descriptor table.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct FdRequest {
-        pub pending_child: Option<ProcessId>,
+        pub io: IoTarget,
         pub operation: FdOperation,
     }
 }

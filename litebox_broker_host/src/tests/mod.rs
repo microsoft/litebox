@@ -52,6 +52,7 @@ fn test_broker() -> (TestBroker, Arc<ManualTimerProvider>) {
                 Arc::new(TestRandomProvider),
             )
         })
+        .mount("/proc", litebox_broker_core::fs::procfs::ProcFs::new)
         .build()
         .unwrap();
     let timer_provider = Arc::new(ManualTimerProvider::default());

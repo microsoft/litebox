@@ -40,7 +40,13 @@ use crate::tests::TestPlatform;
 ///
 /// Panics if a broker core already exists in this process. `cargo nextest`, the supported runner,
 /// gives each test its own process.
-pub(crate) fn litebox(platform: &'static TestPlatform) -> (litebox::LiteBox<TestPlatform>, usize) {
+pub(crate) fn litebox(
+    platform: &'static TestPlatform,
+) -> (
+    litebox::LiteBox<TestPlatform>,
+    usize,
+    litebox::thread::Thread,
+) {
     connect(platform, test_broker())
 }
 
@@ -59,7 +65,11 @@ fn test_broker() -> TestBroker {
 /// Panics if a broker core already exists in this process.
 pub(crate) fn litebox_with_random(
     platform: &'static TestPlatform,
-) -> (litebox::LiteBox<TestPlatform>, usize) {
+) -> (
+    litebox::LiteBox<TestPlatform>,
+    usize,
+    litebox::thread::Thread,
+) {
     let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
         ObjectRights::all(),
     ))
@@ -89,7 +99,11 @@ impl RandomProvider for FixedRandomProvider {
 pub(crate) fn litebox_with_broker_files(
     platform: &'static TestPlatform,
     entries: Vec<(String, InitialNode)>,
-) -> (litebox::LiteBox<TestPlatform>, usize) {
+) -> (
+    litebox::LiteBox<TestPlatform>,
+    usize,
+    litebox::thread::Thread,
+) {
     litebox_with_broker_files_and_stdio(platform, entries, Arc::new(UnsupportedStdioProvider))
 }
 
@@ -98,7 +112,11 @@ pub(crate) fn litebox_with_broker_files_and_stdio(
     platform: &'static TestPlatform,
     entries: Vec<(String, InitialNode)>,
     stdio: Arc<dyn StdioProvider>,
-) -> (litebox::LiteBox<TestPlatform>, usize) {
+) -> (
+    litebox::LiteBox<TestPlatform>,
+    usize,
+    litebox::thread::Thread,
+) {
     let fs = litebox_broker_core::fs::composer::Composer::<TestPlatform>::builder()
         .mount("/", |allocator| {
             litebox_broker_core::fs::in_mem::InMem::<TestPlatform>::new_initialized(
@@ -127,7 +145,11 @@ pub(crate) fn litebox_with_broker_files_and_stdio(
 fn connect(
     platform: &'static TestPlatform,
     broker: TestBroker,
-) -> (litebox::LiteBox<TestPlatform>, usize) {
+) -> (
+    litebox::LiteBox<TestPlatform>,
+    usize,
+    litebox::thread::Thread,
+) {
     connect_with_channel(platform, broker, |channel| channel)
 }
 
@@ -140,7 +162,11 @@ fn connect(
 pub(super) fn litebox_with_channel<Channel>(
     platform: &'static TestPlatform,
     wrap_channel: impl FnOnce(InProcessBrokerChannel<HeapSharedMemory>) -> Channel,
-) -> (litebox::LiteBox<TestPlatform>, usize)
+) -> (
+    litebox::LiteBox<TestPlatform>,
+    usize,
+    litebox::thread::Thread,
+)
 where
     Channel: LocalCallChannel<Error = BrokerHostError<Infallible>> + Send + Sync + 'static,
 {
@@ -151,7 +177,11 @@ fn connect_with_channel<Channel>(
     platform: &'static TestPlatform,
     broker: TestBroker,
     wrap_channel: impl FnOnce(InProcessBrokerChannel<HeapSharedMemory>) -> Channel,
-) -> (litebox::LiteBox<TestPlatform>, usize)
+) -> (
+    litebox::LiteBox<TestPlatform>,
+    usize,
+    litebox::thread::Thread,
+)
 where
     Channel: LocalCallChannel<Error = BrokerHostError<Infallible>> + Send + Sync + 'static,
 {
@@ -168,8 +198,8 @@ where
         Ok((wrap_channel(setup.activate()?), memory, ()))
     })
     .unwrap();
-    let process_id = broker_local.process_id().0 as usize;
-    let litebox = litebox::LiteBox::new_with_broker_local(platform, broker_local);
+    let (litebox, process_id, initial_thread) =
+        litebox::LiteBox::new_process_with_broker_local(platform, broker_local);
     readiness.attach(litebox.broker_notification_dispatcher());
-    (litebox, process_id)
+    (litebox, process_id.0 as usize, initial_thread)
 }

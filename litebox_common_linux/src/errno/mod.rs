@@ -152,6 +152,7 @@ impl From<litebox::process::ProcessError> for Errno {
             litebox::process::ProcessError::Busy
             | litebox::process::ProcessError::ResourceExhausted => Errno::EAGAIN,
             litebox::process::ProcessError::OutOfMemory => Errno::ENOMEM,
+            litebox::process::ProcessError::InvalidArgument => Errno::EINVAL,
             litebox::process::ProcessError::ServiceFailed
             | litebox::process::ProcessError::InvalidChild => Errno::EIO,
             litebox::process::ProcessError::NoSuchProcess
@@ -769,6 +770,7 @@ mod tests {
             (ProcessError::Busy, Errno::EAGAIN),
             (ProcessError::ResourceExhausted, Errno::EAGAIN),
             (ProcessError::OutOfMemory, Errno::ENOMEM),
+            (ProcessError::InvalidArgument, Errno::EINVAL),
             (ProcessError::ServiceFailed, Errno::EIO),
             (ProcessError::InvalidChild, Errno::EIO),
             (ProcessError::NoSuchProcess, Errno::ESRCH),

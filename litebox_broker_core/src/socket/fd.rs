@@ -22,7 +22,7 @@ use super::{
     take_socket_error, transport_bind, transport_listen, write_socket,
 };
 use crate::{
-    BrokerError, BrokerProcess, Result, fd::OpenFile, object::ObjectRights,
+    BrokerError, BrokerProcess, BrokerTask, Result, fd::OpenFile, object::ObjectRights,
     readiness::ReadinessSink,
 };
 
@@ -56,11 +56,11 @@ pub(crate) enum InetTransfer {
     },
 }
 
-impl BrokerProcess {
+impl BrokerTask<'_> {
     /// Accepts one pending TCP connection and installs its descriptor in the selected table.
     pub(crate) fn accept_inet_fd(
         &self,
-        caller: &Self,
+        caller: &BrokerProcess,
         file: OpenFile,
         flags: FileOpenFlags,
         cloexec: bool,

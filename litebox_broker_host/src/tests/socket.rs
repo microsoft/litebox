@@ -220,7 +220,7 @@ fn fd_socket_io_uses_association_shared_buffers() {
         handle_request(
             &process,
             BrokerOperation::Fd(FdRequest {
-                pending_child: None,
+                io: litebox_broker_protocol::fd::IoTarget::Caller,
                 operation,
             }),
             &buffers,

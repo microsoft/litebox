@@ -58,7 +58,7 @@ use crate::object::{ObjectEntry, ObjectRights, StatusFlags};
 use crate::readiness::{ReadinessRegistration, ReadinessSink, ReadinessWatchers};
 use crate::socket::SocketOptions;
 use crate::transfer::{append_to_queue, copy_from_queue, take_from_queue};
-use crate::{BrokerCoreLimits, BrokerError, BrokerProcess, Result};
+use crate::{BrokerCoreLimits, BrokerError, BrokerProcess, BrokerTask, Result};
 
 /// Guest-visible result of a Unix socket operation.
 type UnixSocketResult<T> = core::result::Result<T, UnixSocketError>;
@@ -164,7 +164,7 @@ pub(crate) enum UnixOperation {
     },
 }
 
-impl BrokerProcess {
+impl BrokerTask<'_> {
     /// Accepts on the retained listener and installs the connection in this table.
     pub(crate) fn accept_unix_fd(
         &self,
@@ -614,7 +614,7 @@ fn bounded_count(count: usize) -> u32 {
 /// Binding to a path creates a file there with `mode` as `user`, which fails
 /// with [`UnixSocketError::AddressInUse`] if the path already exists.
 fn bind(
-    process: &BrokerProcess,
+    process: &BrokerTask<'_>,
     socket: &Arc<Socket>,
     address: UnixSocketName,
     user: FileUser,
@@ -646,9 +646,7 @@ fn bind(
         if path.starts_with('/') {
             PathAnchor::None
         } else {
-            PathAnchor::Cwd {
-                pending_child: None,
-            }
+            PathAnchor::Cwd(process.selector())
         },
         path,
         user,
@@ -717,7 +715,7 @@ fn listen(socket: &Arc<Socket>, backlog: u32) -> UnixSocketResult<()> {
 /// listening socket there, failing with [`BrokerError::WouldBlock`] while its
 /// backlog is full. A datagram socket sets its default destination.
 fn connect(
-    process: &BrokerProcess,
+    process: &BrokerTask<'_>,
     lease: &Lease,
     address: &UnixSocketName,
     user: FileUser,
@@ -805,7 +803,7 @@ fn accept(
 /// The sent data carries the objects in `carrying`, which keeps those not
 /// yet sent.
 fn send(
-    process: &BrokerProcess,
+    process: &BrokerTask<'_>,
     lease: &Lease,
     address: Option<&UnixSocketName>,
     carrying: &mut Carrying,
@@ -938,7 +936,7 @@ fn creation_rights(
 /// permission on its path first, as Linux does, unless the backend checks
 /// permissions itself. The path's node is returned open, as by [`lookup`].
 fn find_bound(
-    process: &BrokerProcess,
+    process: &BrokerTask<'_>,
     sockets: &UnixSockets,
     address: &UnixSocketName,
     user: FileUser,
@@ -982,7 +980,7 @@ type PathNode = (File, FileStatus);
 /// A path resolves to its node, which is returned open, with its status, so
 /// callers keep its key from naming another node while they use it.
 fn lookup(
-    process: &BrokerProcess,
+    process: &BrokerTask<'_>,
     address: &UnixSocketName,
     user: FileUser,
     socket_type: SocketType,
@@ -1002,9 +1000,7 @@ fn lookup(
         if path.starts_with('/') {
             PathAnchor::None
         } else {
-            PathAnchor::Cwd {
-                pending_child: None,
-            }
+            PathAnchor::Cwd(process.selector())
         },
         path,
         user,
@@ -1257,7 +1253,7 @@ impl Carrying {
     /// [`UnixSocketError::Unsupported`] if one is a Unix socket, or with
     /// [`UnixSocketError::TooManyReferences`] if that exceeds the references
     /// in flight `process` may send.
-    fn new(process: &BrokerProcess, fds: &[GuestFd]) -> Result<UnixSocketResult<Self>> {
+    fn new(process: &BrokerTask<'_>, fds: &[GuestFd]) -> Result<UnixSocketResult<Self>> {
         let mut carrying = Self::default();
         carrying
             .objects
@@ -1358,7 +1354,7 @@ impl Delivery {
     /// installed, Linux discards the rest and reports truncation.
     fn install(
         self,
-        process: &BrokerProcess,
+        process: &BrokerTask<'_>,
         options: ReceiveOptions,
         allowed: ObjectRights,
         readiness: &Arc<dyn ReadinessSink>,

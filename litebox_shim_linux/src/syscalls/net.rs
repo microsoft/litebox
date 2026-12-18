@@ -590,7 +590,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             .global
             .litebox
             .fd_socket_control(
-                self.pending_fd_child(),
+                self.io_target(),
                 fd,
                 &self.wait_cx(),
                 bytes,
@@ -804,7 +804,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             more: false,
         };
         let result = self.global.litebox.fd_socket_send(
-            self.pending_fd_child(),
+            self.io_target(),
             fd,
             &self.wait_cx(),
             buf,
@@ -1027,13 +1027,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         match self
             .global
             .litebox
-            .fd_socket_receive(
-                self.pending_fd_child(),
-                fd,
-                &self.wait_cx(),
-                &mut output,
-                request,
-            )
+            .fd_socket_receive(self.io_target(), fd, &self.wait_cx(), &mut output, request)
             .map_err(socket_io_errno)?
         {
             SocketReceived::Bytes {

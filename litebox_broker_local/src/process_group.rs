@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-use litebox_broker_protocol::fd::GuestFd;
+use litebox_broker_protocol::fd::{GuestFd, IoTarget};
 use litebox_broker_protocol::message::{
     BrokerOperation, BrokerResult, ProcessGroupRequest, ProcessGroupResponse,
 };
@@ -61,12 +61,10 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
     /// response that does not match the issued process group request.
     pub fn get_foreground_group(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         fd: GuestFd,
     ) -> Result<ProcessGroupResult<ProcessGroupMembership>, Channel::Error> {
-        match self
-            .request_process_group(ProcessGroupRequest::GetForegroundGroup { pending_child, fd })?
-        {
+        match self.request_process_group(ProcessGroupRequest::GetForegroundGroup { io, fd })? {
             ProcessGroupResponse::GetForegroundGroup(membership) => Ok(Ok(membership)),
             ProcessGroupResponse::Failed(error) => Ok(Err(error)),
             response => panic!("broker returned unexpected process group response: {response:?}"),
@@ -82,12 +80,12 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
     /// response that does not match the issued process group request.
     pub fn set_foreground_group(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         fd: GuestFd,
         process_group: ProcessGroupId,
     ) -> Result<ProcessGroupResult<()>, Channel::Error> {
         let request = ProcessGroupRequest::SetForegroundGroup(SetForegroundGroupRequest {
-            pending_child,
+            io,
             fd,
             process_group,
         });
@@ -108,13 +106,11 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
     /// response that does not match the issued process group request.
     pub fn set_controlling_terminal(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         fd: GuestFd,
     ) -> Result<ProcessGroupResult<()>, Channel::Error> {
-        let request = ProcessGroupRequest::SetControllingTerminal(SetControllingTerminalRequest {
-            pending_child,
-            fd,
-        });
+        let request =
+            ProcessGroupRequest::SetControllingTerminal(SetControllingTerminalRequest { io, fd });
         match self.request_process_group(request)? {
             ProcessGroupResponse::SetControllingTerminal => Ok(Ok(())),
             ProcessGroupResponse::Failed(error) => Ok(Err(error)),

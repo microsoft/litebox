@@ -126,7 +126,7 @@ mod tests {
             let request = BrokerRequest {
                 request_id: RequestId(1),
                 operation: BrokerOperation::Fd(FdRequest {
-                    pending_child: None,
+                    io: crate::fd::IoTarget::Caller,
                     operation,
                 }),
             };

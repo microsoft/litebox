@@ -3,18 +3,18 @@
 
 use alloc::vec::Vec;
 
+use litebox_broker_protocol::ObjectHandle;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::FdPeer;
 use litebox_broker_protocol::fd::{
     FdCreate, FdIoMode, FdIoTarget, FdOperation, FdPollEvent, FdRequest, FdResponse,
-    FdSocketOperation, GuestFd, ReceivedFd,
+    FdSocketOperation, GuestFd, IoTarget, ReceivedFd,
 };
 use litebox_broker_protocol::fs::OpenFileRequest;
 use litebox_broker_protocol::message::{BrokerOperation, BrokerResult};
 use litebox_broker_protocol::readiness_queue::{READY_EVENT_SIZE, ReadyEvent};
 use litebox_broker_protocol::shared_buffer::{SHARED_BUFFER_SLOT_SIZE, SharedBufferSequence};
 use litebox_broker_protocol::unix_socket::UNIX_SOCKET_NAME_SLOT;
-use litebox_broker_protocol::{ObjectHandle, ProcessId};
 use litebox_broker_transport::channel::LocalCallChannel;
 
 use crate::{BrokerLocal, BrokerLocalError, Result};
@@ -34,7 +34,7 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
     /// Samples all requested descriptors, overwriting `events` with the installed ones.
     pub fn poll_fds(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         nfds: u32,
         buffer: SharedBufferSequence,
         bitmap: &[u8],
@@ -44,7 +44,7 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
             .map_err(|_| BrokerLocalError::Broker(ErrorCode::InvalidArgument))?;
         self.write_shared_buffer_at(buffer, 0, bitmap);
         let FdResponse::Polled(count) = self.fd_request(FdRequest {
-            pending_child,
+            io,
             operation: FdOperation::Poll {
                 nfds,
                 bitmap_len,
@@ -76,14 +76,14 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
     /// Takes ready events or returns the queue's identity for an interruptible local wait.
     pub fn fd_epoll_take(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         queue: GuestFd,
         expected: Option<ObjectHandle>,
         buffer: SharedBufferSequence,
         events: &mut [ReadyEvent],
     ) -> Result<(ObjectHandle, usize), Channel::Error> {
         let FdResponse::EpollReady { object, count } = self.fd_request(FdRequest {
-            pending_child,
+            io,
             operation: FdOperation::EpollTake {
                 queue,
                 expected,
@@ -113,7 +113,7 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
     /// Attempts fd I/O, staging write data or copying back any bytes read.
     pub fn fd_io(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         file: FdIoTarget,
         buffer: SharedBufferSequence,
         transfer: FdIoMode,
@@ -128,7 +128,7 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
             self.write_shared_buffer(buffer, bytes);
         }
         let response = self.fd_request(FdRequest {
-            pending_child,
+            io,
             operation: FdOperation::Io {
                 file,
                 buffer,
@@ -186,7 +186,7 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
     /// Stages socket data, names and descriptor records for one I/O attempt.
     pub fn fd_socket_io(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         operation: FdOperation,
         bytes: &mut [u8],
     ) -> Result<FdResponse, Channel::Error> {
@@ -221,10 +221,7 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         if input {
             self.write_shared_buffer(buffer, bytes);
         }
-        let response = self.fd_request(FdRequest {
-            pending_child,
-            operation,
-        })?;
+        let response = self.fd_request(FdRequest { io, operation })?;
         let error = BrokerLocalError::Broker(ErrorCode::Internal);
         match response {
             FdResponse::Io(received)
@@ -291,14 +288,14 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
     /// Stages an open path and asks the broker to open and install it.
     pub fn open_fd(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         request: OpenFileRequest,
         path: &str,
         cloexec: bool,
     ) -> Result<FdResponse, Channel::Error> {
         self.write_file_buffer(request.path, path.as_bytes(), SHARED_BUFFER_SLOT_SIZE)?;
         self.fd_request(FdRequest {
-            pending_child,
+            io,
             operation: FdOperation::Create {
                 object: FdCreate::Open(request),
                 cloexec,

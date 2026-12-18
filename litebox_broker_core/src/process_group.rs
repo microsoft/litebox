@@ -415,7 +415,7 @@ fn set_controlling_terminal(
 }
 
 fn fd_terminal(
-    process: &BrokerProcess,
+    process: &crate::BrokerTask<'_>,
     fd: GuestFd,
 ) -> Result<Option<(Arc<dyn TerminalEndpoint>, bool)>> {
     match process.fd_file(fd)? {
@@ -426,7 +426,7 @@ fn fd_terminal(
 
 /// Acquires the terminal opened at `fd` for the calling session.
 pub fn fd_set_controlling_terminal(
-    process: &BrokerProcess,
+    process: &crate::BrokerTask<'_>,
     fd: GuestFd,
 ) -> Result<ProcessGroupResult<()>> {
     let Some((terminal, readable)) = fd_terminal(process, fd)? else {
@@ -585,7 +585,7 @@ fn get_foreground_group(
 
 /// Reads foreground group membership using the terminal descriptor at `fd`.
 pub fn fd_get_foreground_group(
-    process: &BrokerProcess,
+    process: &crate::BrokerTask<'_>,
     fd: GuestFd,
 ) -> Result<ProcessGroupResult<ProcessGroupMembership>> {
     Ok(foreground_group(
@@ -650,7 +650,7 @@ fn set_foreground_group(
 
 /// Changes foreground group membership using the terminal descriptor at `fd`.
 pub fn fd_set_foreground_group(
-    process: &BrokerProcess,
+    process: &crate::BrokerTask<'_>,
     fd: GuestFd,
     process_group: ProcessGroupId,
 ) -> Result<ProcessGroupResult<()>> {

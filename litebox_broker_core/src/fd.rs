@@ -5,8 +5,11 @@
 
 mod socket;
 
-use alloc::{sync::Arc, vec::Vec};
-use core::sync::atomic::Ordering;
+use alloc::{
+    sync::{Arc, Weak},
+    vec::Vec,
+};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use hashbrown::hash_map::Entry;
 use litebox_broker_protocol::fd::{
@@ -27,7 +30,7 @@ use spin::{Mutex, RwLock};
 
 use crate::object::{self, ObjectEntry, ObjectRights};
 use crate::readiness::{ReadinessRegistration, ReadinessSink};
-use crate::{BrokerError, BrokerProcess, Result};
+use crate::{BrokerCore, BrokerError, BrokerProcess, Result, process::BrokerTask};
 
 /// A fresh `Slot::id`, unique across the broker so that any procfs mount can use it.
 fn fresh_slot_id(process: &BrokerProcess) -> u64 {
@@ -38,12 +41,12 @@ fn fresh_slot_id(process: &BrokerProcess) -> u64 {
 }
 
 /// One descriptor number in a process's table: either an installed file or a reservation.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Slot {
     /// Descriptor number; `Table::slots` is kept sorted by it.
     number: GuestFd,
     /// `None` while the number is only reserved by a `PendingFds`.
-    file: Option<(ObjectHandle, FdKind)>,
+    file: Option<(Arc<FdReference>, FdKind)>,
     /// Close-on-exec flag (`FD_CLOEXEC`).
     cloexec: bool,
     /// Copyout rollback token, shared by slots installed in the same request. Zero marks
@@ -54,7 +57,24 @@ struct Slot {
     id: u64,
 }
 
-/// A process's descriptor table.
+/// A reference owned by descriptor slots, not by an association.
+pub(crate) struct FdReference {
+    pub(crate) handle: ObjectHandle,
+    pub(crate) core: Weak<BrokerCore>,
+    pub(crate) charged: Arc<AtomicUsize>,
+}
+
+impl Drop for FdReference {
+    fn drop(&mut self) {
+        if let Some(core) = self.core.upgrade() {
+            let reference = core.references.write().remove(&self.handle);
+            drop(reference);
+        }
+        self.charged.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// A descriptor table shared by one or more tasks.
 ///
 /// Entries are sparse so that dup2 to a large fd costs a single slot. A reservation
 /// counts for allocation but is invisible to all other operations, including fork.
@@ -66,12 +86,13 @@ pub(crate) struct FdTable(Mutex<Table>);
 struct Table {
     /// Installed and reserved descriptors, sorted by number.
     slots: Vec<Slot>,
-    /// Set when the process retires; refuses new reservations and pending installs.
-    closed: bool,
-    /// Last issued retry ID. Starts at 0; IDs are never reused within this table.
+}
+
+/// Outstanding I/O belongs to the calling task, not to the shared descriptor table.
+#[derive(Default)]
+pub(crate) struct FdRetries {
     next_retry: u64,
-    /// Open files retained between I/O attempts, keyed by retry ID until retried or canceled.
-    blocked: Vec<(u64, OpenFile)>,
+    blocked: Vec<(ThreadId, u64, OpenFile)>,
 }
 
 pub(crate) struct OpenFile {
@@ -98,18 +119,23 @@ impl OpenFile {
     }
 }
 
-impl Table {
-    fn take_retry(&mut self, retry: u64) -> Result<OpenFile> {
-        // TODO: Reserve the slot across the retry so another operation cannot take it
-        // before `retain_io` if the file blocks again.
-        let index = self
-            .blocked
+impl FdRetries {
+    fn index(&self, thread: ThreadId, retry: u64) -> Result<usize> {
+        self.blocked
             .iter()
-            .position(|(id, _)| *id == retry)
-            .ok_or(BrokerError::UnknownObject)?;
-        Ok(self.blocked.swap_remove(index).1)
+            .position(|(owner, id, _)| (*owner, *id) == (thread, retry))
+            .ok_or(BrokerError::UnknownObject)
     }
 
+    pub(crate) fn remove_thread(&mut self, thread: ThreadId) -> Vec<OpenFile> {
+        self.blocked
+            .extract_if(.., |(owner, _, _)| *owner == thread)
+            .map(|(_, _, file)| file)
+            .collect()
+    }
+}
+
+impl Table {
     fn index(&self, number: GuestFd) -> core::result::Result<usize, usize> {
         self.slots.binary_search_by_key(&number, |slot| slot.number)
     }
@@ -135,18 +161,9 @@ impl Table {
     }
 
     fn reserve(&mut self, count: usize) -> Result<()> {
-        if self.closed {
-            return Err(BrokerError::PeerClosed);
-        }
         self.slots
             .try_reserve(count)
             .map_err(|_| BrokerError::OutOfMemory)
-    }
-
-    fn references(&self, handle: ObjectHandle) -> bool {
-        self.slots
-            .iter()
-            .any(|slot| slot.file.is_some_and(|(key, _)| key == handle))
     }
 }
 
@@ -162,13 +179,14 @@ pub struct PendingFds<const N: usize> {
 }
 
 pub(crate) struct PendingOpen {
+    target: crate::process::ProcessKey,
     reservation: PendingFds<1>,
     pipe: Arc<crate::pipe::PipeObject>,
 }
 
 impl PendingOpen {
     pub(crate) fn targets(&self, process: &BrokerProcess) -> bool {
-        Arc::ptr_eq(&self.reservation.table, &process.files)
+        self.target == process.key()
     }
 
     pub(crate) fn cancel(self) {
@@ -192,15 +210,16 @@ impl PendingFds<1> {
     fn install_file(
         self,
         caller: &BrokerProcess,
-        target: &BrokerProcess,
+        target: &BrokerTask<'_>,
         handle: ObjectHandle,
         readiness: &Arc<dyn ReadinessSink>,
     ) -> Result<FdResponse> {
-        let ([first], _) = self.install(caller, target, [(handle, FdKind::File)], readiness)?;
+        let ([first], installed) =
+            self.install(caller, target, [(handle, FdKind::File)], readiness)?;
         Ok(FdResponse::Installed {
             first,
             second: None,
-            installed: 0,
+            installed,
             peer: None,
         })
     }
@@ -232,23 +251,26 @@ impl<const N: usize> PendingFds<N> {
             }
             return Err(error);
         }
-        let mut table = self.table.0.lock();
-        let mark = if table.closed {
-            Err(BrokerError::PeerClosed)
-        } else {
-            target.mark_fd_handles(&handles)
-        };
-        if let Err(error) = mark {
-            drop(table);
-            for handle in handles {
-                let _ = target.close_object_reference(handle);
+        let references = match target.take_fd_handles(handles) {
+            Ok(references) => references,
+            Err(error) => {
+                for handle in handles {
+                    let _ = target.close_object_reference(handle);
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
+        };
+        let mut table = self.table.0.lock();
         let installed = fresh_slot_id(target);
-        for (i, (number, object)) in self.numbers.into_iter().zip(objects).enumerate() {
+        for (i, ((number, (_, kind)), reference)) in self
+            .numbers
+            .into_iter()
+            .zip(objects)
+            .zip(references)
+            .enumerate()
+        {
             let index = table.index(number).expect("reservation disappeared");
-            table.slots[index].file = Some(object);
+            table.slots[index].file = Some((reference, kind));
             table.slots[index].installed = installed;
             table.slots[index].id = if i == 0 {
                 installed
@@ -266,7 +288,7 @@ impl BrokerProcess {
     /// endpoint must rendezvous with a peer first.
     pub fn install_open_file(
         &self,
-        target: &BrokerProcess,
+        target: &BrokerTask<'_>,
         handle: ObjectHandle,
         pending: PendingFds<1>,
         readiness: &Arc<dyn ReadinessSink>,
@@ -290,6 +312,7 @@ impl BrokerProcess {
             opens.insert(
                 handle,
                 PendingOpen {
+                    target: target.key(),
                     reservation: pending,
                     pipe,
                 },
@@ -302,7 +325,7 @@ impl BrokerProcess {
     /// Retries a pending open, canceling it only if still pending on the final attempt.
     pub fn resume_open(
         &self,
-        target: &BrokerProcess,
+        target: &BrokerTask<'_>,
         handle: ObjectHandle,
         final_attempt: bool,
         readiness: &Arc<dyn ReadinessSink>,
@@ -312,7 +335,9 @@ impl BrokerProcess {
             let Entry::Occupied(entry) = opens.entry(handle) else {
                 return Err(BrokerError::UnknownObject);
             };
-            if !entry.get().targets(target) {
+            if !entry.get().targets(target)
+                || !Arc::ptr_eq(&entry.get().reservation.table, &target.files)
+            {
                 return Err(BrokerError::UnknownObject);
             }
             let met_peer = entry.get().pipe.resume_open(final_attempt);
@@ -339,7 +364,9 @@ impl BrokerProcess {
             _ => None,
         })
     }
+}
 
+impl BrokerTask<'_> {
     fn fd_limit(&self) -> Result<u64> {
         Ok(self
             .get_resource_limit(self.id(), ResourceKind::OpenFiles)?
@@ -382,7 +409,8 @@ impl BrokerProcess {
         let table = self.files.0.lock();
         table.slots[table.installed(number)?]
             .file
-            .map(|(handle, _)| handle)
+            .as_ref()
+            .map(|(reference, _)| reference.handle)
             .ok_or(BrokerError::Internal)
     }
 
@@ -392,8 +420,17 @@ impl BrokerProcess {
         let table = self.files.0.lock();
         table.slots[table.installed(number)?]
             .file
-            .map(|(_, kind)| kind)
+            .as_ref()
+            .map(|(_, kind)| *kind)
             .ok_or(BrokerError::Internal)
+    }
+
+    pub(crate) fn watch_files(&self, sink: &Arc<dyn ReadinessSink>) -> Result<()> {
+        let table = self.files.0.lock();
+        for (reference, _) in table.slots.iter().filter_map(|slot| slot.file.as_ref()) {
+            self.watch_fd(reference.handle, sink)?;
+        }
+        Ok(())
     }
 
     /// Installed descriptor numbers with their slot ids.
@@ -412,39 +449,54 @@ impl BrokerProcess {
         Ok(table.slots[table.installed(number)?].id)
     }
 
-    /// Copies installed descriptors and duplicates each unique object handle into `child`.
-    pub(crate) fn copy_fds_to(&self, child: &Self) -> Result<()> {
-        let table = self.files.0.lock();
-        let mut slots = Vec::new();
-        slots
-            .try_reserve_exact(table.slots.len())
-            .map_err(|_| BrokerError::OutOfMemory)?;
-        slots.extend(
-            table
-                .slots
-                .iter()
-                .filter(|slot| slot.file.is_some())
-                .copied(),
-        );
-        let mut handles = Vec::new();
-        handles
-            .try_reserve_exact(slots.len())
-            .map_err(|_| BrokerError::OutOfMemory)?;
-        handles.extend(slots.iter().map(|slot| slot.file.unwrap().0));
-        handles.sort_unstable_by_key(|handle| handle.0);
-        handles.dedup();
-        let duplicates = self.duplicate_object_references_to(&handles, child)?;
-        child.mark_fd_handles(&duplicates)?;
+    /// Copies installed slots, not in-flight reservations or I/O retries. For a new process,
+    /// give its references distinct handles so vfork access can be revoked at handoff.
+    pub(crate) fn copy_files(&self, child: Option<&BrokerProcess>) -> Result<Arc<FdTable>> {
+        let mut slots = {
+            let table = self.files.0.lock();
+            let mut slots = Vec::new();
+            slots
+                .try_reserve_exact(table.slots.len())
+                .map_err(|_| BrokerError::OutOfMemory)?;
+            slots.extend(
+                table
+                    .slots
+                    .iter()
+                    .filter(|slot| slot.file.is_some())
+                    .cloned(),
+            );
+            slots
+        };
+        let mut duplicates = hashbrown::HashMap::new();
+        if child.is_some() {
+            duplicates
+                .try_reserve(slots.len())
+                .map_err(|_| BrokerError::OutOfMemory)?;
+        }
         for slot in &mut slots {
-            let (handle, _) = slot.file.as_mut().unwrap();
-            *handle = duplicates[handles
-                .binary_search_by_key(&handle.0, |key| key.0)
-                .unwrap()];
+            if let Some(child) = child {
+                let (reference, _) = slot.file.as_mut().unwrap();
+                let duplicate = match duplicates.entry(reference.handle) {
+                    hashbrown::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    hashbrown::hash_map::Entry::Vacant(entry) => {
+                        let (object, rights) = {
+                            let references = self.core.references.read();
+                            let original = references
+                                .get(&reference.handle)
+                                .ok_or(BrokerError::Internal)?;
+                            (Arc::clone(&original.object), original.rights)
+                        };
+                        let handle = child.duplicate_open_reference(object, rights)?;
+                        let [duplicate] = child.take_fd_handles([handle])?;
+                        entry.insert(duplicate)
+                    }
+                };
+                *reference = Arc::clone(duplicate);
+            }
             slot.installed = 0;
             slot.id = fresh_slot_id(self);
         }
-        child.files.0.lock().slots = slots;
-        Ok(())
+        Ok(Arc::new(FdTable(Mutex::new(Table { slots }))))
     }
 
     /// Installs a duplicate or atomically replaces the requested descriptor.
@@ -454,7 +506,7 @@ impl BrokerProcess {
         if matches!(target, DupTarget::Exact { number, distinct: true } if fd == number) {
             return Err(BrokerError::InvalidArgument);
         }
-        let source = table.slots[table.installed(fd)?];
+        let source = &table.slots[table.installed(fd)?];
         let (number, index, replace) = match target {
             DupTarget::Exact { number, .. } => {
                 if number == fd {
@@ -486,26 +538,20 @@ impl BrokerProcess {
         };
         let slot = Slot {
             number,
-            file: source.file,
+            file: source.file.clone(),
             cloexec,
             installed: 0,
             id: fresh_slot_id(self),
         };
         let released = if replace {
-            let old = core::mem::replace(&mut table.slots[index], slot)
-                .file
-                .ok_or(BrokerError::Internal)?
-                .0;
-            (!table.references(old)).then_some(old)
+            Some(core::mem::replace(&mut table.slots[index], slot))
         } else {
             table.reserve(1)?;
             table.slots.insert(index, slot);
             None
         };
         drop(table);
-        if let Some(handle) = released {
-            self.close_fd_handle(handle);
-        }
+        drop(released);
         Ok(number)
     }
 
@@ -515,12 +561,9 @@ impl BrokerProcess {
     pub fn close_fd(&self, number: GuestFd) -> Result<()> {
         let mut table = self.files.0.lock();
         let i = table.installed(number)?;
-        let (handle, _) = table.slots.remove(i).file.ok_or(BrokerError::Internal)?;
-        let release = !table.references(handle);
+        let released = table.slots.remove(i);
         drop(table);
-        if release {
-            self.close_fd_handle(handle);
-        }
+        drop(released);
         Ok(())
     }
 
@@ -535,24 +578,12 @@ impl BrokerProcess {
             return Err(BrokerError::InvalidArgument);
         }
         let mut table = self.files.0.lock();
-        let [first, second] = [Some(first), second].map(|number| {
+        let released = [Some(first), second].map(|number| {
             let i = table.installed(number?).ok()?;
-            if table.slots[i].installed == installed {
-                table.slots.remove(i).file.map(|(handle, _)| handle)
-            } else {
-                None
-            }
+            (table.slots[i].installed == installed).then(|| table.slots.remove(i))
         });
-        let release =
-            [first, second].map(|handle| handle.filter(|&handle| !table.references(handle)));
         drop(table);
-        for (i, handle) in release.into_iter().enumerate() {
-            if let Some(handle) = handle
-                && (i == 0 || first != Some(handle))
-            {
-                self.close_fd_handle(handle);
-            }
-        }
+        drop(released);
         Ok(())
     }
 
@@ -591,35 +622,24 @@ impl BrokerProcess {
         dropped
             .try_reserve_exact(table.slots.iter().filter(|slot| selected(slot)).count())
             .map_err(|_| BrokerError::OutOfMemory)?;
-        dropped.extend(
-            table
-                .slots
-                .extract_if(.., |slot| selected(slot))
-                .filter_map(|slot| slot.file.map(|(handle, _)| handle)),
-        );
-        dropped.sort_unstable_by_key(|handle| handle.0);
-        dropped.dedup();
-        dropped.retain(|&handle| !table.references(handle));
+        dropped.extend(table.slots.extract_if(.., |slot| selected(slot)));
         drop(table);
-        for handle in dropped {
-            self.close_fd_handle(handle);
-        }
+        drop(dropped);
         Ok(())
     }
 
-    pub(crate) fn retire_fds(&self) {
-        let mut table = self.files.0.lock();
-        table.closed = true;
-        // An in-flight create retains its reservation until it sees the closed table.
-        table.slots.retain(|slot| slot.file.is_none());
-        table.slots.shrink_to_fit();
-        let blocked = core::mem::take(&mut table.blocked);
-        drop(table);
-        drop(blocked);
-    }
-
     fn open_fd_locked(&self, table: &Table, fd: GuestFd) -> Result<OpenFile> {
-        let (identity, _) = table.slots[table.installed(fd)?].file.unwrap();
+        let identity = table.slots[table.installed(fd)?]
+            .file
+            .as_ref()
+            .unwrap()
+            .0
+            .handle;
+        let readiness = self
+            .readiness
+            .map(|sink| self.watch_fd(identity, sink))
+            .transpose()?
+            .flatten();
         let references = self.core.references.read();
         let reference = references
             .get(&identity)
@@ -632,7 +652,7 @@ impl BrokerProcess {
             read_progress: false,
             pipe_write_remaining: None,
             unix_send: None,
-            _readiness: reference.readiness.clone(),
+            _readiness: readiness.or_else(|| reference.readiness.clone()),
         })
     }
 
@@ -677,35 +697,39 @@ impl BrokerProcess {
     }
 
     pub(crate) fn io_target(&self, target: FdIoTarget) -> Result<OpenFile> {
-        let mut table = self.files.0.lock();
         let (fd, offset) = match target {
             FdIoTarget::Number { fd, offset } => (fd, offset),
-            FdIoTarget::Retry(retry) => return table.take_retry(retry),
+            FdIoTarget::Retry(retry) => return self.take_retry(retry),
         };
-        let mut file = self.open_fd_locked(&table, fd)?;
+        let mut file = self.open_fd_locked(&self.files.0.lock(), fd)?;
         file.offset = offset;
         Ok(file)
     }
 
     pub(crate) fn retain_io(&self, file: OpenFile) -> Result<u64> {
-        let mut table = self.files.0.lock();
-        if table.closed {
-            return Err(BrokerError::PeerClosed);
-        }
-        if table.blocked.len() >= self.core.limits.max_references_per_process {
+        let mut retries = self.fd_retries.lock();
+        if retries.blocked.len() >= self.core.limits.max_references_per_process {
             return Err(BrokerError::ResourceExhausted);
         }
-        table
+        retries
             .blocked
             .try_reserve(1)
             .map_err(|_| BrokerError::OutOfMemory)?;
-        let retry = table
+        let retry = retries
             .next_retry
             .checked_add(1)
             .ok_or(BrokerError::ResourceExhausted)?;
-        table.next_retry = retry;
-        table.blocked.push((retry, file));
+        retries.next_retry = retry;
+        retries.blocked.push((self.thread, retry, file));
         Ok(retry)
+    }
+
+    fn take_retry(&self, retry: u64) -> Result<OpenFile> {
+        // TODO: Reserve the slot across the retry so another operation cannot take it
+        // before `retain_io` if the file blocks again.
+        let mut retries = self.fd_retries.lock();
+        let index = retries.index(self.thread, retry)?;
+        Ok(retries.blocked.swap_remove(index).2)
     }
 
     /// Attempts fd I/O or resumes I/O on the retained open file.
@@ -997,7 +1021,7 @@ impl BrokerProcess {
 
     /// Releases an interrupted fd I/O operation.
     pub fn cancel_fd_io(&self, retry: u64) -> Result<()> {
-        let file = self.files.0.lock().take_retry(retry)?;
+        let file = self.take_retry(retry)?;
         drop(file);
         Ok(())
     }
@@ -1042,7 +1066,7 @@ impl BrokerProcess {
     /// Opens and installs a pidfd in this table.
     pub fn create_pidfd(
         &self,
-        caller: &Self,
+        caller: &BrokerProcess,
         request: OpenProcessHandleRequest,
         cloexec: bool,
         readiness: &Arc<dyn ReadinessSink>,
@@ -1069,13 +1093,13 @@ impl BrokerProcess {
     /// Collects a child's exit by pidfd, retaining the pidfd across blocking attempts.
     pub fn fd_pidfd_wait(
         &self,
-        caller: &Self,
+        caller: &BrokerProcess,
         target: PidfdWaitTarget,
         nohang: bool,
     ) -> Result<FdResponse> {
         let file = match target {
             PidfdWaitTarget::Number(fd) => self.open_fd_locked(&self.files.0.lock(), fd)?,
-            PidfdWaitTarget::Retry(retry) => self.files.0.lock().take_retry(retry)?,
+            PidfdWaitTarget::Retry(retry) => self.take_retry(retry)?,
         };
         file.require(ObjectRights::WAIT)?;
         let (child, nonblocking) = {
@@ -1308,12 +1332,8 @@ impl BrokerProcess {
         let mask = match (target, operation) {
             (FdIoTarget::Retry(retry), SignalMaskOperation::Query) => {
                 let object = {
-                    let table = self.files.0.lock();
-                    let (_, file) = table
-                        .blocked
-                        .iter()
-                        .find(|(id, _)| *id == retry)
-                        .ok_or(BrokerError::UnknownObject)?;
+                    let retries = self.fd_retries.lock();
+                    let (_, _, file) = &retries.blocked[retries.index(self.thread, retry)?];
                     file.require(ObjectRights::WAIT)?;
                     Arc::clone(&file.object)
                 };
@@ -1419,7 +1439,7 @@ mod tests {
 
     fn pending_fifo_open(
         process: &BrokerProcess,
-        target: &BrokerProcess,
+        target: &BrokerTask<'_>,
         access: FileAccessMode,
         readiness: &Arc<dyn ReadinessSink>,
     ) -> ObjectHandle {
@@ -1443,12 +1463,13 @@ mod tests {
                 ResourceLimit::new(1, 1).unwrap(),
             )
             .unwrap();
-        let reader = pending_fifo_open(&process, &process, FileAccessMode::ReadOnly, &readiness);
+        let task = process.initial_task().unwrap();
+        let reader = pending_fifo_open(&process, &task, FileAccessMode::ReadOnly, &readiness);
         let _held = process.fifo_endpoint(reader).unwrap().unwrap();
         process.close_object_reference(reader).unwrap();
-        let _next = process.reserve_fds::<1>(false).unwrap();
+        let _next = task.reserve_fds::<1>(false).unwrap();
         assert_eq!(
-            process.resume_open(&process, reader, false, &readiness),
+            process.resume_open(&task, reader, false, &readiness),
             Err(BrokerError::UnknownObject)
         );
         assert_eq!(
@@ -1475,14 +1496,17 @@ mod tests {
                 .unwrap()
                 .process_id;
             let reader = process
-                .with_fd_target(Some(child), |target| {
-                    Ok::<_, BrokerError>(pending_fifo_open(
-                        &process,
-                        target,
-                        FileAccessMode::ReadOnly,
-                        &readiness,
-                    ))
-                })
+                .with_fd_target(
+                    litebox_broker_protocol::fd::IoTarget::PendingChild(child),
+                    |target| {
+                        Ok::<_, BrokerError>(pending_fifo_open(
+                            &process,
+                            &target,
+                            FileAccessMode::ReadOnly,
+                            &readiness,
+                        ))
+                    },
+                )
                 .unwrap();
             assert!(matches!(
                 process.take_child_process(child),
@@ -1492,7 +1516,8 @@ mod tests {
                 process.take_child_process_with_connection::<()>(child),
                 Err(BrokerError::WouldBlock)
             ));
-            let other = pending_fifo_open(&process, &process, FileAccessMode::ReadOnly, &readiness);
+            let task = process.initial_task().unwrap();
+            let other = pending_fifo_open(&process, &task, FileAccessMode::ReadOnly, &readiness);
             if cancel {
                 process.cancel_child_process(child).unwrap();
             } else {
@@ -1505,7 +1530,7 @@ mod tests {
                 Err(BrokerError::UnknownObject)
             );
             assert_eq!(
-                process.resume_open(&process, other, true, &readiness),
+                process.resume_open(&task, other, true, &readiness),
                 Ok(FdResponse::Done)
             );
             assert_eq!(
@@ -1525,17 +1550,18 @@ mod tests {
         let process = fifo_process();
         let sink = Arc::new(TestReadinessSink::default());
         let readiness: Arc<dyn ReadinessSink> = sink.clone();
+        let task = process.initial_task().unwrap();
         let open = |access, flags| open_fifo(&process, access, flags, &readiness);
         let writer = || open(FileAccessMode::WriteOnly, FileOpenFlags::NONBLOCKING);
         let resume = |handle, final_attempt| {
             process
-                .resume_open(&process, handle, final_attempt, &readiness)
+                .resume_open(&task, handle, final_attempt, &readiness)
                 .unwrap()
         };
         let pending_open = |access| {
-            let handle = pending_fifo_open(&process, &process, access, &readiness);
+            let handle = pending_fifo_open(&process, &task, access, &readiness);
             assert_eq!(resume(handle, false), FdResponse::OpenPending(handle));
-            assert_eq!(process.open_fds(), []);
+            assert_eq!(task.open_fds(), []);
             handle
         };
 
@@ -1565,7 +1591,7 @@ mod tests {
             };
             assert_eq!(first, GuestFd(0));
             assert_eq!(process.fd_handle(first).unwrap(), reader);
-            process.close_fd(first).unwrap();
+            task.close_fd(first).unwrap();
         }
 
         let reader = open(FileAccessMode::ReadOnly, FileOpenFlags::NONE).unwrap();

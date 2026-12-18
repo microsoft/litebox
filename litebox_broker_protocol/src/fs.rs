@@ -10,10 +10,10 @@ use core::num::NonZeroU64;
 use bitflags::bitflags;
 use thiserror::Error;
 
-use crate::fd::GuestFd;
+use crate::ObjectHandle;
+use crate::fd::{GuestFd, IoTarget};
 use crate::shared_buffer::{SHARED_BUFFER_SLOT_SIZE, SharedBufferSequence};
 use crate::wire::{Decoder, Encoder, Wire, WireError};
-use crate::{ObjectHandle, ProcessId};
 
 /// Maximum number of shared-buffer slots used by one file read or write.
 pub const MAX_FILE_TRANSFER_SLOT_COUNT: u32 = 16;
@@ -461,17 +461,12 @@ wire_enum! {
         None,
         /// A live directory reference owned by the caller.
         Object(ObjectHandle),
-        /// The caller's or its pending child's working directory.
-        Cwd {
-            /// Selects the pending child instead of the caller.
-            pending_child: Option<ProcessId>,
-        },
-        /// A directory descriptor in the caller's table.
-        Fd(GuestFd),
-        /// A directory descriptor in the pending child's table.
-        PendingFd { child: ProcessId, fd: GuestFd },
-        /// An absolute path whose process-relative entries use the pending child.
-        PendingRoot(ProcessId),
+        /// The selected task's working directory.
+        Cwd(IoTarget),
+        /// A directory descriptor in the selected task's table.
+        Fd { io: IoTarget, fd: GuestFd },
+        /// An absolute path whose process-relative entries use the selected task.
+        Root(IoTarget),
     }
 }
 

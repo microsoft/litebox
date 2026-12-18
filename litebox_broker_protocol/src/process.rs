@@ -9,7 +9,7 @@ use crate::process_group::ProcessGroupMembership;
 use crate::shared_buffer::{
     MAX_SHARED_BUFFER_SEQUENCE_SLOTS, SHARED_BUFFER_SLOT_SIZE, SharedBufferSequence,
 };
-use crate::{ProcessGroupId, ProcessId, ThreadId};
+use crate::{ProcessGroupId, ProcessId, ThreadId, fd::IoTarget};
 
 /// Maximum size of one process bootstrap carried through the broker.
 pub const MAX_PROCESS_BOOTSTRAP_SIZE: u32 = 64 * 1024;
@@ -51,7 +51,50 @@ wire_struct! {
         pub copy_host_names: bool,
         /// Give the target a private copy of its mount view.
         pub copy_mount_view: bool,
+        /// The task whose descriptor table or filesystem state is to be detached.
+        pub io: IoTarget,
+        /// Give the task a private descriptor table.
+        pub unshare_files: bool,
+        /// Give the task a private working directory.
+        pub unshare_fs: bool,
     }
+}
+
+impl Default for CreateNamespacesRequest {
+    fn default() -> Self {
+        Self {
+            process_id: ProcessId(0),
+            children_pid_namespace: None,
+            new_segment_namespace: false,
+            copy_host_names: false,
+            copy_mount_view: false,
+            io: IoTarget::Caller,
+            unshare_files: false,
+            unshare_fs: false,
+        }
+    }
+}
+
+wire_struct! {
+    /// Which of the creating task's I/O state a new task shares, rather than copies.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct CloneIo {
+        /// Selects the creating thread.
+        pub source: IoTarget,
+        /// Share descriptor numbers and descriptor-local flags.
+        pub share_files: bool,
+        /// Share the working directory.
+        pub share_fs: bool,
+    }
+}
+
+impl CloneIo {
+    /// Share all I/O state with the initial thread.
+    pub const SHARE: Self = Self {
+        source: IoTarget::Caller,
+        share_files: true,
+        share_fs: true,
+    };
 }
 
 wire_struct! {
@@ -109,6 +152,8 @@ wire_struct! {
         pub inherit_segment_attachments: bool,
         /// Whether to publish the pending child's readiness to the caller during vfork.
         pub vfork: bool,
+        /// Which state the child shares with its creator.
+        pub io: CloneIo,
     }
 }
 

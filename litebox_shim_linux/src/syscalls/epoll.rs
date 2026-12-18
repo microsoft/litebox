@@ -171,7 +171,7 @@ impl PollSet {
         loop {
             let sequence = wait.begin_scan();
             task.global.litebox.poll_fds(
-                task.pending_fd_child(),
+                task.io_target(),
                 nfds,
                 &self.bitmap,
                 self.distinct,

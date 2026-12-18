@@ -7,14 +7,16 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use litebox_broker_protocol::ObjectHandle;
 use litebox_broker_protocol::error::ErrorCode;
-use litebox_broker_protocol::fd::{FdFileOperation, FdOperation, FdRequest, FdResponse, GuestFd};
+use litebox_broker_protocol::fd::{
+    FdFileOperation, FdOperation, FdRequest, FdResponse, GuestFd, IoTarget,
+};
 use litebox_broker_protocol::fs::{
     DirectoryRecordBudget, FileAccessMode, FileDirectoryEntry, FileError, FileMode as Mode,
     FileOpenFlags, FileSeekWhence as SeekWhence, FileStatus, FileStatusFlags, FileType,
     FileUser as UserInfo, MAX_FILE_TRANSFER_SIZE, MountOperation, PathAnchor, SetFileTimes,
 };
-use litebox_broker_protocol::{ObjectHandle, ProcessId};
 
 use litebox_platform::time::TimeProvider;
 
@@ -75,15 +77,9 @@ pub enum DirectoryAnchor<'a, Platform: sync::RawSyncPrimitivesProvider + TimePro
     /// No directory; the path must be absolute.
     None,
     /// The broker-owned working directory.
-    Cwd {
-        /// Use the caller's pending child instead of the caller.
-        pending_child: Option<ProcessId>,
-    },
-    /// A guest directory descriptor, optionally in the pending child's table.
-    Fd {
-        fd: GuestFd,
-        pending_child: Option<ProcessId>,
-    },
+    Cwd(IoTarget),
+    /// A guest directory descriptor in the selected task's table.
+    Fd { fd: GuestFd, io: IoTarget },
     /// An open directory owned by this connection.
     Object(&'a File<Platform>),
 }
@@ -108,23 +104,14 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
         let dir = dir.into();
         if path.starts_with('/') {
             return Ok(match dir {
-                DirectoryAnchor::Cwd {
-                    pending_child: Some(child),
-                } => PathAnchor::PendingRoot(child),
+                DirectoryAnchor::Cwd(io @ IoTarget::PendingChild(_)) => PathAnchor::Root(io),
                 _ => PathAnchor::None,
             });
         }
         match dir {
             DirectoryAnchor::None => Err(FileError::InvalidPathname),
-            DirectoryAnchor::Cwd { pending_child } => Ok(PathAnchor::Cwd { pending_child }),
-            DirectoryAnchor::Fd {
-                fd,
-                pending_child: None,
-            } => Ok(PathAnchor::Fd(fd)),
-            DirectoryAnchor::Fd {
-                fd,
-                pending_child: Some(child),
-            } => Ok(PathAnchor::PendingFd { child, fd }),
+            DirectoryAnchor::Cwd(io) => Ok(PathAnchor::Cwd(io)),
+            DirectoryAnchor::Fd { fd, io } => Ok(PathAnchor::Fd { fd, io }),
             DirectoryAnchor::Object(file) if Arc::ptr_eq(broker, &file.broker) => {
                 Ok(PathAnchor::Object(file.handle()))
             }
@@ -136,21 +123,21 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
     pub fn chdir<'a>(
         &self,
         context: &Context,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         dir: impl Into<DirectoryAnchor<'a, Platform>>,
         path: &str,
     ) -> Result<(), OpenError> {
         let broker = self.broker_control().ok_or(OpenError::Io)?;
         let dir = Self::path_anchor(&broker, dir, path)?;
         Ok(broker
-            .chdir(pending_child, dir, path, context.acting_user())
+            .chdir(io, dir, path, context.acting_user())
             .map_err(|_| OpenError::Io)??)
     }
 
     /// Returns the current path of the broker-owned working directory.
-    pub fn getcwd(&self, pending_child: Option<ProcessId>) -> Result<String, FilePathError> {
+    pub fn getcwd(&self, io: IoTarget) -> Result<String, FilePathError> {
         let broker = self.broker_control().ok_or(FilePathError::Io)?;
-        Ok(broker.getcwd(pending_child)??)
+        Ok(broker.getcwd(io)??)
     }
 
     /// Updates a path's timestamps without opening a reference on this connection.
@@ -207,7 +194,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
     #[allow(clippy::too_many_arguments)]
     pub fn open_fd(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         context: &Context,
         dir: DirectoryAnchor<'_, Platform>,
         path: &str,
@@ -222,7 +209,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
             Err(error) => return Ok(Err(error.into())),
         };
         match broker.open_fd(
-            pending_child,
+            io,
             dir,
             path,
             context.acting_user(),
@@ -239,14 +226,14 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
     /// Reads one batch at the descriptor's shared directory cursor.
     pub fn fd_directory(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         fd: GuestFd,
         budget: DirectoryRecordBudget,
     ) -> Result<(u64, Vec<FileDirectoryEntry>), ReadDirError> {
         let broker = self.broker_control().ok_or(ReadDirError::Io)?;
         let (response, entries) =
             broker
-                .fd_directory(pending_child, fd, budget)?
+                .fd_directory(io, fd, budget)?
                 .map_err(|error| match error {
                     FileError::InvalidArgument => ReadDirError::BufferTooSmall,
                     error => error.into(),
@@ -257,7 +244,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
     /// Delivers the host object for a descriptor's shared mapping.
     pub fn fd_shared_object<Provider, const ALIGN: usize>(
         &self,
-        pending_child: Option<ProcessId>,
+        io: IoTarget,
         fd: GuestFd,
         platform: &Provider,
         end: u64,
@@ -268,7 +255,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
     {
         let broker = self.broker_control().ok_or(SharedObjectError::Io)?;
         let response = broker.fd_request(FdRequest {
-            pending_child,
+            io,
             operation: FdOperation::File {
                 fd,
                 operation: FdFileOperation::MapShared { end, write },
@@ -714,10 +701,14 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> File<Platform> {
     /// Records this open regular file as the file of the program image the calling process runs,
     /// which its procfs `exe` link then names. Processes it creates later inherit it.
     /// If `close_on_exec` is true, also closes descriptors marked close-on-exec.
-    pub fn set_process_executable(&self, close_on_exec: bool) -> Result<(), OpenError> {
+    pub fn set_process_executable(
+        &self,
+        close_on_exec: bool,
+        io: IoTarget,
+    ) -> Result<(), OpenError> {
         Ok(self
             .broker
-            .set_process_executable(self.handle, close_on_exec)
+            .set_process_executable(self.handle, close_on_exec, io)
             .map_err(|_| OpenError::Io)??)
     }
 

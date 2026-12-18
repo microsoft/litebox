@@ -19,7 +19,7 @@ use super::{
     listen_socket, receive_socket, send_socket, shutdown_socket, socket_name, vsock_from_object,
 };
 use crate::{
-    BrokerError, BrokerProcess, Result,
+    BrokerError, BrokerProcess, BrokerTask, Result,
     fd::OpenFile,
     object::{ObjectRights, ProvidedReadiness},
     readiness::ReadinessSink,
@@ -45,11 +45,11 @@ pub(crate) enum VsockOperation {
     Probe { nonblocking: bool },
 }
 
-impl BrokerProcess {
+impl BrokerTask<'_> {
     /// Accepts on the selected descriptor table, installing the new socket in that table.
     pub(crate) fn accept_vsock_fd(
         &self,
-        caller: &Self,
+        caller: &BrokerProcess,
         file: OpenFile,
         flags: FileOpenFlags,
         cloexec: bool,
