@@ -41,7 +41,7 @@ pub(crate) fn kthreads(devices: &Devices) {
     devices.arm(None);
     let spin = Arc::new(AtomicBool::new(true));
     let stack = Stack::allocate().expect("a kernel thread stack");
-    let thread = Kthread::new(stack, {
+    let mut thread = Kthread::new(stack, {
         let spin = spin.clone();
         Box::new(move || {
             while spin.load(Ordering::Relaxed) {
@@ -49,15 +49,19 @@ pub(crate) fn kthreads(devices: &Devices) {
             }
         })
     });
-    cpu::acknowledge();
+    // A device or wake interrupt can also preempt an expired slice. Resume
+    // the same run until the timer itself has interrupted it.
     let fired = devices.timer_fired();
-    let Ran::Preempted(thread) = thread.run(Some(now)).0 else {
-        panic!("a run past its slice end is preempted");
-    };
-    assert!(
-        devices.timer_fired() > fired,
-        "the timer interrupts a run past its slice end"
-    );
+    loop {
+        cpu::acknowledge();
+        let Ran::Preempted(preempted) = thread.run(Some(now)).0 else {
+            panic!("a run past its slice end is preempted");
+        };
+        thread = preempted;
+        if devices.timer_fired() != fired {
+            break;
+        }
+    }
     spin.store(false, Ordering::Relaxed);
     finished(step(thread));
     let deferred = Arc::new(AtomicBool::new(false));
