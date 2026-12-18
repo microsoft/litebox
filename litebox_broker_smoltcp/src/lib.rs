@@ -441,8 +441,8 @@ impl Stack {
                 raw::PacketBuffer::new(vec![raw::PacketMetadata::EMPTY; packets], vec![0; payload])
             };
             raw::Socket::new(
-                IpVersion::Ipv4,
-                IpProtocol::Icmp,
+                Some(IpVersion::Ipv4),
+                Some(IpProtocol::Icmp),
                 buffer(ICMP_PACKETS, ICMP_PAYLOAD),
                 buffer(1, 0),
             )
