@@ -78,6 +78,10 @@ use socket_pair::SocketPair;
 pub trait Network: Sync {
     fn mac(&self) -> [u8; 6];
 
+    /// The largest IP packet a frame carries, e.g., 1500; at least 68 bytes,
+    /// IPv4's minimum.
+    fn mtu(&self) -> usize;
+
     /// The next frame's length, its bytes copied into `frame` (truncated);
     /// `None` if none is waiting.
     fn receive(&self, frame: &mut [u8]) -> Option<usize>;
@@ -85,20 +89,14 @@ pub trait Network: Sync {
     /// Whether [`Self::transmit`] would take a frame now.
     fn can_transmit(&self) -> bool;
 
-    /// Sends `frame`, at most 1514 bytes (a 1500-byte IP packet and its
-    /// Ethernet header); false if the device had no room for it.
+    /// Sends `frame`, an Ethernet header and at most [`Self::mtu`] bytes;
+    /// false if the device had no room for it.
     fn transmit(&self, frame: &[u8]) -> bool;
 
     /// Whether the device wakes the broker as a frame arrives (e.g., by an
     /// interrupt, or a readable file descriptor); else the stack polls it.
     fn interrupts(&self) -> bool;
 }
-
-/// The longest frame sent: a 1500-byte IP packet and its Ethernet header.
-const ETHERNET_MTU: usize = 1514;
-
-/// The longest frame received: [`ETHERNET_MTU`] and a VLAN tag.
-const MAX_FRAME_SIZE: usize = 1518;
 
 /// The external network's prefix length.
 const PREFIX_LENGTH: u8 = 24;
@@ -157,7 +155,7 @@ impl SmoltcpSocketProvider {
     /// (see `Tcp::release_queued`). Time is `timers`' clock. Sockets reach
     /// beyond the guest through `network`, if any. `random` (e.g., a
     /// CSPRNG) seeds the stack (e.g., for TCP initial sequence numbers), and
-    /// gives fragmented packets their identifications.
+    /// gives packets their identifications.
     pub fn new(
         max_sockets: usize,
         max_sockets_per_process: usize,

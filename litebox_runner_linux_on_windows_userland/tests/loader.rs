@@ -224,7 +224,7 @@ fn test_tcp_with_windows_broker() {
 
 /// Runs `udp_broker`, a UDP client of a server on the host gateway, through the broker's Windows
 /// sockets: unconnected and connected transfers, truncation, vectored and faulting receives,
-/// empty and maximum datagrams, ICMP errors, shutdown, and policy denials.
+/// empty, maximum and nearly maximum datagrams, ICMP errors, shutdown, and policy denials.
 ///
 /// Built from `litebox_runner_linux_userland/tests/udp_broker.c`.
 #[test]
@@ -262,6 +262,13 @@ fn test_udp_with_windows_broker() {
         assert!(maximum.iter().all(|byte| *byte == 0x5a));
         assert_eq!(source, client);
         server.send_to(b"maximum-reply", client).unwrap();
+        // The largest that a link of passt's MTU carries unfragmented, and a reply as large.
+        let (received, source) = server.recv_from(&mut maximum).unwrap();
+        assert_eq!(received, 65_492);
+        assert!(maximum[..received].iter().all(|byte| *byte == 0xa5));
+        assert_eq!(source, client);
+        maximum[..received].fill(0x5a);
+        server.send_to(&maximum[..received], client).unwrap();
 
         let (received, source) = server.recv_from(&mut packet).unwrap();
         assert_eq!(&packet[..received], b"preserved");

@@ -48,6 +48,11 @@ use std::thread;
 
 use super::*;
 
+/// The test link's MTU, and the longest frames it sends and receives.
+const MTU: usize = 1500;
+const ETHERNET_MTU: usize = ETHERNET_HEADER_LEN + MTU;
+const MAX_FRAME_SIZE: usize = ETHERNET_MTU + 4;
+
 /// How long a test waits for what must happen, so a regression fails it
 /// instead of hanging it.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -110,11 +115,19 @@ struct Wire {
     budget: Mutex<Option<usize>>,
     /// The identification of the host's next fragmented packet.
     host_ident: core::sync::atomic::AtomicU16,
+    /// The link's MTU is passt's, [`LARGE_MTU`], not [`MTU`].
+    large: bool,
 }
+
+const LARGE_MTU: usize = 65520;
 
 impl Network for Wire {
     fn mac(&self) -> [u8; 6] {
         [0x02, 0, 0, 0, 0, 0x15]
+    }
+
+    fn mtu(&self) -> usize {
+        if self.large { LARGE_MTU } else { MTU }
     }
 
     fn receive(&self, frame: &mut [u8]) -> Option<usize> {
@@ -129,7 +142,7 @@ impl Network for Wire {
     }
 
     fn transmit(&self, frame: &[u8]) -> bool {
-        assert!(frame.len() <= ETHERNET_MTU);
+        assert!(frame.len() <= ETHERNET_HEADER_LEN + self.mtu());
         if let Some(frames) = &mut *self.budget.lock() {
             *frames -= 1;
         }
@@ -1426,12 +1439,12 @@ fn received_syns_offer_no_segments_longer_than_a_frame_carries() {
     };
     for (mss, clamped) in [(8960, 1460), (1460, 1460), (536, 536)] {
         let mut packet = syn(mss, false);
-        device::clamp_mss(&mut packet, true);
+        device::clamp_mss(&mut packet, true, MTU);
         assert_eq!(offered(&packet), Some(clamped));
     }
     let mut packet = syn(8960, true);
     let before = packet.clone();
-    device::clamp_mss(&mut packet, true);
+    device::clamp_mss(&mut packet, true, MTU);
     assert_eq!(packet, before);
 }
 
@@ -3848,4 +3861,122 @@ fn a_udp_socket_takes_datagrams_from_its_most_recent_destinations() {
         );
     }
     assert_eq!(receive().map(|_| ()), Err(BrokerError::WouldBlock));
+}
+
+/// A link with a larger MTU carries packets up to it whole, both ways; one byte more is
+/// fragmented.
+#[test]
+fn a_larger_mtu_carries_packets_up_to_it_whole() {
+    let wire: &'static Wire = Box::leak(Box::new(Wire {
+        large: true,
+        ..Wire::default()
+    }));
+    let test = Test::new(Some(wire));
+    let process = test.process();
+    let socket = test.socket(&process, SocketType::Datagram);
+    let bound = address([0, 0, 0, 0], 5000);
+    assert_eq!(
+        core_socket::bind(&process, socket, bound),
+        Ok(SocketOutcome::Completed(bound))
+    );
+    let server = SocketAddrV4::new(HOST_GATEWAY_IPV4_ADDRESS, 53);
+    let largest = LARGE_MTU - IPV4_HEADER_LEN - UDP_HEADER_LEN;
+    // The guest's ARP request goes first.
+    wire.to_guest.lock().push_back(arp_request(wire));
+    test.provider.poll();
+    wire.to_host.lock().clear();
+    for (len, frames) in [(largest, 1), (largest + 1, 2)] {
+        let data = vec![7; len];
+        assert_eq!(
+            core_socket::send_to(&process, socket, &data, SendFlags::NONE, Some(server)),
+            Ok(SocketOutcome::Completed(len))
+        );
+        test.provider.poll();
+        let sent: Vec<usize> = wire
+            .to_host
+            .lock()
+            .drain(..)
+            .map(|frame| frame.len())
+            .collect();
+        assert_eq!(sent.len(), frames, "{len}: {sent:?}");
+        assert!(
+            sent.iter()
+                .all(|&frame| frame <= ETHERNET_HEADER_LEN + LARGE_MTU)
+        );
+    }
+    let data = vec![7; largest];
+    let guest = SocketAddrV4::new(GUEST_IPV4_ADDRESS, 5000);
+    wire.to_guest
+        .lock()
+        .push_back(udp_frame(wire, server, guest, &data));
+    test.provider.poll();
+    let SocketOutcome::Completed(datagram) =
+        receive_data_from(&process, socket, data.len(), ReceiveFromFlags::NONE).unwrap()
+    else {
+        panic!("receive failed");
+    };
+    assert_eq!(datagram.data, data);
+}
+
+/// The host's ARP request for the guest, which tells the guest the host's MAC.
+fn arp_request(wire: &Wire) -> Vec<u8> {
+    use smoltcp::wire::{ArpOperation, ArpPacket, ArpRepr, EthernetFrame, EthernetProtocol};
+    let host = EthernetAddress([0x02, 0, 0, 0, 0, 0x01]);
+    let arp = ArpRepr::EthernetIpv4 {
+        operation: ArpOperation::Request,
+        source_hardware_addr: host,
+        source_protocol_addr: HOST_GATEWAY_IPV4_ADDRESS,
+        target_hardware_addr: EthernetAddress([0; 6]),
+        target_protocol_addr: GUEST_IPV4_ADDRESS,
+    };
+    let mut frame = vec![0; ETHERNET_HEADER_LEN + arp.buffer_len()];
+    let mut ethernet = EthernetFrame::new_unchecked(&mut frame);
+    ethernet.set_src_addr(host);
+    ethernet.set_dst_addr(EthernetAddress(wire.mac()));
+    ethernet.set_ethertype(EthernetProtocol::Arp);
+    arp.emit(&mut ArpPacket::new_unchecked(ethernet.payload_mut()));
+    frame
+}
+
+/// Without path MTU discovery, what leaves a link with a larger MTU whole may be fragmented by a
+/// router onto a smaller one, as what leaves one of 1,500 bytes is fragmented by the device:
+/// none goes with Don't Fragment, and each has an identification of its own.
+#[test]
+fn a_router_onto_a_smaller_link_may_fragment_what_leaves_whole() {
+    use smoltcp::wire::{EthernetFrame, Ipv4Packet};
+    let wire: &'static Wire = Box::leak(Box::new(Wire {
+        large: true,
+        ..Wire::default()
+    }));
+    let test = Test::new(Some(wire));
+    let process = test.process();
+    let socket = test.socket(&process, SocketType::Datagram);
+    wire.to_guest.lock().push_back(arp_request(wire));
+    test.provider.poll();
+    wire.to_host.lock().clear();
+    // Beyond the gateway, past a link of 1,500 bytes.
+    let remote = address([192, 0, 2, 1], 53);
+    for _ in 0..2 {
+        assert_eq!(
+            core_socket::send_to(&process, socket, &[7; 2000], SendFlags::NONE, Some(remote)),
+            Ok(SocketOutcome::Completed(2000))
+        );
+    }
+    test.provider.poll();
+    let idents: Vec<u16> = (wire.to_host.lock().iter())
+        .map(|frame| {
+            let ethernet = EthernetFrame::new_checked(&frame[..]).unwrap();
+            let ip = Ipv4Packet::new_checked(ethernet.payload()).unwrap();
+            assert_eq!(
+                usize::from(ip.total_len()),
+                IPV4_HEADER_LEN + UDP_HEADER_LEN + 2000
+            );
+            assert!(!ip.dont_frag() && ip.verify_checksum());
+            ip.ident()
+        })
+        .collect();
+    assert!(
+        matches!(idents[..], [first, second] if first != second),
+        "{idents:?}"
+    );
 }

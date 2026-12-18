@@ -21,6 +21,8 @@
 
 enum {
     MAX_UDP_PAYLOAD = 65507,
+    // The largest that a link of passt's MTU (65,520 bytes) carries unfragmented.
+    UNFRAGMENTED_UDP_PAYLOAD = 65492,
 };
 
 static volatile sig_atomic_t sigpipe_count;
@@ -277,6 +279,15 @@ int main(int argc, char **argv) {
     retract_readable(fd);
     assert(send(fd, maximum, MAX_UDP_PAYLOAD + 1, 0) == -1);
     assert(errno == EMSGSIZE);
+    memset(maximum, 0xa5, UNFRAGMENTED_UDP_PAYLOAD);
+    assert(send(fd, maximum, UNFRAGMENTED_UDP_PAYLOAD, 0) == UNFRAGMENTED_UDP_PAYLOAD);
+    wait_readable(fd);
+    memset(maximum, 0, UNFRAGMENTED_UDP_PAYLOAD);
+    assert(recv(fd, maximum, MAX_UDP_PAYLOAD + 1, 0) == UNFRAGMENTED_UDP_PAYLOAD);
+    for (size_t i = 0; i < UNFRAGMENTED_UDP_PAYLOAD; i++) {
+        assert(maximum[i] == 0x5a);
+    }
+    retract_readable(fd);
     free(maximum);
 
     struct sockaddr_in denied = {
