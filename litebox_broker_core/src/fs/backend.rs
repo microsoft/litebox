@@ -324,7 +324,8 @@ pub trait Backend: Send + Sync + Any {
 
     /// Whom `flock`s on `h` contend with, if not the holders of its (device, inode) pair: those
     /// of the same key, which the backend makes unique, e.g., with the address of what it shares
-    /// with backends of other devices that reach the same files.
+    /// with backends of other devices that reach the same files. It names a Unix socket bound at
+    /// `h` too.
     #[expect(unused_variables, reason = "default body, non-underscored param names")]
     fn lock_key(&self, h: HandleRef<'_>) -> Option<(usize, u64)> {
         None

@@ -625,6 +625,28 @@ fn path_connections_require_write_permission() {
 }
 
 #[test]
+fn path_connections_check_the_path_first() {
+    let fixture = Fixture::new();
+    let other = FileUser {
+        user: 1000,
+        group: 1000,
+    };
+    let client = fixture.create(SocketType::Stream);
+    // As Linux, whatever holds the name: a socket of another type, or none.
+    let datagram = fixture.create(SocketType::Datagram);
+    assert_eq!(fixture.bind(datagram, &path("/datagram")), Ok(()));
+    let closed = fixture.listener(&path("/closed"), 1);
+    fixture.close(closed);
+    for name in ["/datagram", "/closed"] {
+        assert_eq!(
+            connect(&fixture.process, client, &path(name), other).unwrap(),
+            Err(UnixSocketError::File(FileError::AccessNotAllowed)),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn path_lookups_require_the_callers_file_rights() {
     // Write rights cover creating a path name, but looking one up needs the
     // rights of a path-only open.

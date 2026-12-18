@@ -76,6 +76,16 @@ impl File {
         self.state.handle_status(Caller::new(process))
     }
 
+    pub(crate) fn lock_key(&self) -> Option<(usize, u64)> {
+        self.state.lock_key()
+    }
+
+    /// Whether the backend checks the file's permissions itself, as it does a host file's, with
+    /// its own credentials, not the guest's.
+    pub(crate) fn permissions_by_backend(&self) -> bool {
+        self.state.permissions_by_backend()
+    }
+
     pub(crate) fn path(&self, process: &BrokerProcess) -> ServiceResult<String> {
         self.state.handle_path(Caller::new(process))
     }
@@ -296,6 +306,12 @@ trait OpenFile: Send + Sync {
         output: &mut dyn ReadBuffer,
         mode: DirectoryReadMode,
     ) -> ServiceResult<ReadDirectoryResponse>;
+    fn lock_key(&self) -> Option<(usize, u64)> {
+        None
+    }
+    fn permissions_by_backend(&self) -> bool {
+        false
+    }
     fn handle_status(&self, caller: Caller<'_>) -> ServiceResult<FileStatus>;
     fn handle_path(&self, caller: Caller<'_>) -> ServiceResult<String>;
     fn get_status_flags(&self) -> FileStatusFlags;
@@ -1368,6 +1384,14 @@ where
             first_index,
             next_index: if cursor { None } else { next_index },
         }))
+    }
+
+    fn lock_key(&self) -> Option<(usize, u64)> {
+        self.resolver.lock_key(&self.entry.read())
+    }
+
+    fn permissions_by_backend(&self) -> bool {
+        self.entry.read().permissions_by_backend()
     }
 
     fn handle_status(&self, caller: Caller<'_>) -> ServiceResult<FileStatus> {
