@@ -686,6 +686,9 @@ where
         let NinePFileHandle { fid, qid_path } = file.into_typed::<Self>();
 
         if !flags.contains(OFlags::PATH) {
+            // TODO: A 9P qid cannot distinguish FIFOs from regular files. Opening a
+            // host FIFO here can block diod until a peer opens the other end.
+            //
             // An `O_PATH` handle addresses the file without opening it server-side.
             //
             // The file exists (it is what stopped the walk), so the creation flags say nothing
@@ -853,7 +856,8 @@ where
         let (qid, fid) = self.client.create(
             fid,
             name,
-            fcall::LOpenFlags::O_RDWR,
+            // Do not open an existing object that appeared after the walk.
+            fcall::LOpenFlags::O_RDWR | fcall::LOpenFlags::O_EXCL,
             metadata.mode.bits().into(),
             metadata.owner.group,
         )?;

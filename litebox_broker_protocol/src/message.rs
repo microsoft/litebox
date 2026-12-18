@@ -5,8 +5,8 @@ use crate::error::ErrorCode;
 use crate::fd::{FdCreate, FdFileOperation, FdOperation, FdRequest, FdResponse, GuestFd};
 use crate::fs::{
     ChmodFileRequest, ChownFileRequest, FileError, FilePathResponse, FileStatus, FileStatusFlags,
-    FileUser, HandleFilePathRequest, HandleFileStatusRequest, MkdirFileRequest, MountFileRequest,
-    OpenFileRequest, OpenFileResponse, PathAnchor, PathFileStatusRequest, ReadDirectoryRequest,
+    FileUser, HandleFilePathRequest, HandleFileStatusRequest, MountFileRequest, OpenFileRequest,
+    OpenFileResponse, PathAnchor, PathFileStatusRequest, ReadDirectoryRequest,
     ReadDirectoryResponse, ReadFileRequest, ReadFileResponse, ReadLinkFileRequest,
     RenameFileRequest, RmdirFileRequest, SeekFileRequest, SeekFileResponse, SetStatusFlagsRequest,
     SetTimesFileRequest, SymlinkFileRequest, UnlinkFileRequest, WriteFileRequest,
@@ -118,7 +118,7 @@ impl BrokerOperation {
                 | FileRequest::Chown(ChownFileRequest { path: buffer, .. })
                 | FileRequest::Unlink(UnlinkFileRequest { path: buffer, .. })
                 | FileRequest::Rename(RenameFileRequest { paths: buffer, .. })
-                | FileRequest::Mkdir(MkdirFileRequest { path: buffer, .. })
+                | FileRequest::CreateNode { path: buffer, .. }
                 | FileRequest::Mount(MountFileRequest { paths: buffer, .. })
                 | FileRequest::Chdir { path: buffer, .. }
                 | FileRequest::SetPathTimes { path: buffer, .. }
@@ -660,8 +660,6 @@ wire_enum! {
         Chown(ChownFileRequest),
         /// Remove a file by path.
         Unlink(UnlinkFileRequest),
-        /// Create a directory by path.
-        Mkdir(MkdirFileRequest),
         /// Remove a directory by path.
         Rmdir(RmdirFileRequest),
         /// Read a symbolic link's target by path.
@@ -702,6 +700,14 @@ wire_enum! {
             user: FileUser,
             follow: bool,
         },
+        /// Create a directory, or a non-directory node without opening it, by path.
+        CreateNode {
+            dir: PathAnchor,
+            path: SharedBufferSequence,
+            user: FileUser,
+            mode: crate::fs::FileMode,
+            file_type: crate::fs::FileType,
+        },
     }
 }
 
@@ -733,8 +739,6 @@ wire_enum! {
         Chown,
         /// File removal completed.
         Unlink,
-        /// Directory creation completed.
-        Mkdir,
         /// Directory removal completed.
         Rmdir,
         /// Symbolic-link target response.
@@ -753,6 +757,8 @@ wire_enum! {
         GetCwd(FilePathResponse),
         /// Executable recorded.
         SetProcessExecutable,
+        /// Node or directory creation completed.
+        CreateNode,
     }
 }
 

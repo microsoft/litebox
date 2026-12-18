@@ -322,21 +322,28 @@ pub enum RenameError {
     PathError(#[from] PathError),
 }
 
-/// Possible errors from [`crate::LiteBox::mkdir_file`].
+/// Possible errors from [`crate::LiteBox::mkdir_file`] and [`crate::LiteBox::create_node_file`].
 #[non_exhaustive]
 #[derive(Error, Debug)]
-pub enum MkdirError {
+pub enum CreateNodeError {
     #[error("the parent directory does not allow write permission")]
     NoWritePerms,
+    #[error("no space is left for a new object")]
+    NoSpace,
     #[error("pathname already exists, not necessarily a directory")]
     AlreadyExists,
     #[error("the named file resides on a read-only filesystem")]
     ReadOnlyFileSystem,
+    #[error("the filesystem cannot create this type of node")]
+    NotSupported,
     #[error("I/O error")]
     Io,
     #[error(transparent)]
     PathError(#[from] PathError),
 }
+
+/// Directory-specific name for [`CreateNodeError`] retained for existing callers.
+pub type MkdirError = CreateNodeError;
 
 /// Possible errors from [`crate::LiteBox::rmdir_file`].
 #[non_exhaustive]

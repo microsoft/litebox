@@ -9,9 +9,9 @@ use litebox_broker_protocol::fd::{FdFileOperation, FdOperation, FdRequest, FdRes
 use litebox_broker_protocol::fs::{
     ChmodFileRequest, ChownFileRequest, DirectoryPayloadError, DirectoryRecordBudget,
     DirectoryTransferError, FileAccessMode, FileDirectoryEntry, FileError, FileMode, FileOpenFlags,
-    FilePathResponse, FileSeekWhence, FileStatus, FileUser, HandleFilePathRequest,
-    HandleFileStatusRequest, MAX_FILE_TRANSFER_SIZE, MkdirFileRequest, MountFileRequest,
-    MountOperation, OpenFileRequest, PathAnchor, PathFileStatusRequest, ReadDirectoryRequest,
+    FilePathResponse, FileSeekWhence, FileStatus, FileType, FileUser, HandleFilePathRequest,
+    HandleFileStatusRequest, MAX_FILE_TRANSFER_SIZE, MountFileRequest, MountOperation,
+    OpenFileRequest, PathAnchor, PathFileStatusRequest, ReadDirectoryRequest,
     ReadDirectoryResponse, ReadFileRequest, ReadLinkFileRequest, RenameFileRequest,
     RmdirFileRequest, SeekFileRequest, SetFileTimes, SetTimesFileRequest, SymlinkFileRequest,
     UnlinkFileRequest, WriteFileRequest, try_decode_directory_entries,
@@ -460,30 +460,34 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         }
     }
 
-    /// Creates a directory at an optionally anchored path.
+    /// Creates a node with the specified type, at an optionally anchored path.
     ///
     /// # Panics
     ///
     /// Panics if the buffer sequence is inconsistent or the broker returns
     /// a response for another file operation.
-    pub fn mkdir_file(
+    pub fn create_node_file(
         &self,
         path_buffer: SharedBufferSequence,
         dir: PathAnchor,
         path: &str,
         user: FileUser,
         mode: FileMode,
+        file_type: FileType,
     ) -> Result<FileOperationResult<()>, Channel::Error> {
         self.write_file_buffer(path_buffer, path.as_bytes(), SHARED_BUFFER_SLOT_SIZE)?;
-        match self.request_file(FileRequest::Mkdir(MkdirFileRequest {
+        match self.request_file(FileRequest::CreateNode {
             dir,
             path: path_buffer,
             user,
             mode,
-        }))? {
-            FileResponse::Mkdir => Ok(Ok(())),
+            file_type,
+        })? {
+            FileResponse::CreateNode => Ok(Ok(())),
             FileResponse::Failed(error) => Ok(Err(error)),
-            response => panic!("broker returned unexpected file mkdir response: {response:?}"),
+            response => {
+                panic!("broker returned unexpected file create-node response: {response:?}")
+            }
         }
     }
 

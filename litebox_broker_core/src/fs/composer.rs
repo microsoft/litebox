@@ -814,6 +814,27 @@ impl<Platform: RawSyncPrimitivesProvider> Composer<Platform> {
         MountRelation::of(self.initialized_mounts().map(|(_, mount)| mount), path)
     }
 
+    fn creation_parent<'a, E>(
+        &self,
+        dir: ResolvedDir<'a>,
+        name: &str,
+        read_only: E,
+    ) -> Result<(usize, ResolvedDir<'a>, Vec<String>), E> {
+        let ComposerWalkingDirHandleInner::Mounted {
+            path,
+            mount_index,
+            target,
+        } = dir.into_typed::<Self>().inner
+        else {
+            return Err(read_only);
+        };
+        let ResolvedTarget::Dir(parent) = target else {
+            unreachable!()
+        };
+        let child_path = self.checked_child_path(path, name, read_only)?;
+        Ok((mount_index, parent, child_path))
+    }
+
     /// This function exists primarily to simplify + mark implementations of mutating operations
     /// where the mutation semantics of exact mount points have not been fully figured out. This is
     /// equivalnet to `Ok(path + [name])`, but errors out if anything is either a mount point or an
@@ -1604,6 +1625,11 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
         self.backend(h.mount_index).readiness_source(&h.handle)
     }
 
+    fn fifo(&self, h: &FileHandle) -> Option<Arc<crate::pipe::Fifo>> {
+        let h = h.get_typed::<Self>();
+        self.backend(h.mount_index).fifo(&h.handle)
+    }
+
     fn resolved_status(
         &self,
         caller: Caller<'_>,
@@ -1634,28 +1660,15 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
         name: &str,
         metadata: CreationMetadata,
     ) -> Result<FileHandle, OpenError> {
-        let dir = dir.into_typed::<Self>();
-        match dir.inner {
-            ComposerWalkingDirHandleInner::Virtual { .. } => Err(OpenError::ReadOnlyFileSystem),
-            ComposerWalkingDirHandleInner::Mounted {
-                path,
-                mount_index,
-                target,
-            } => {
-                let ResolvedTarget::Dir(handle) = target else {
-                    unreachable!()
-                };
-                self.checked_child_path(path, name, OpenError::ReadOnlyFileSystem)?;
-                self.backend(mount_index)
-                    .create_file_at(handle, name, metadata)
-                    .map(|handle| {
-                        FileHandle::from_typed::<Self>(ComposerFileHandle {
-                            mount_index,
-                            handle,
-                        })
-                    })
-            }
-        }
+        let (mount_index, parent, _) =
+            self.creation_parent(dir, name, OpenError::ReadOnlyFileSystem)?;
+        let handle = self
+            .backend(mount_index)
+            .create_file_at(parent, name, metadata)?;
+        Ok(FileHandle::from_typed::<Self>(ComposerFileHandle {
+            mount_index,
+            handle,
+        }))
     }
 
     fn symlink_at(
@@ -1665,22 +1678,21 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
         target: &str,
         metadata: CreationMetadata,
     ) -> Result<(), SymlinkError> {
-        let dir = dir.into_typed::<Self>();
-        match dir.inner {
-            ComposerWalkingDirHandleInner::Virtual { .. } => Err(SymlinkError::ReadOnlyFileSystem),
-            ComposerWalkingDirHandleInner::Mounted {
-                path,
-                mount_index,
-                target: parent,
-            } => {
-                let ResolvedTarget::Dir(handle) = parent else {
-                    unreachable!()
-                };
-                self.checked_child_path(path, name, SymlinkError::ReadOnlyFileSystem)?;
-                self.backend(mount_index)
-                    .symlink_at(handle, name, target, metadata)
-            }
-        }
+        let (mount_index, parent, _) =
+            self.creation_parent(dir, name, SymlinkError::ReadOnlyFileSystem)?;
+        self.backend(mount_index)
+            .symlink_at(parent, name, target, metadata)
+    }
+
+    fn mkfifo_at(
+        &self,
+        dir: ResolvedDir<'_>,
+        name: &str,
+        metadata: CreationMetadata,
+    ) -> Result<(), MkdirError> {
+        let (mount_index, parent, _) =
+            self.creation_parent(dir, name, MkdirError::ReadOnlyFileSystem)?;
+        self.backend(mount_index).mkfifo_at(parent, name, metadata)
     }
 
     fn mkdir_at(
@@ -1689,32 +1701,17 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
         name: &str,
         metadata: CreationMetadata,
     ) -> Result<DirHandle, MkdirError> {
-        let dir = dir.into_typed::<Self>();
-        match dir.inner {
-            ComposerWalkingDirHandleInner::Virtual { .. } => Err(MkdirError::ReadOnlyFileSystem),
-            ComposerWalkingDirHandleInner::Mounted {
+        let (mount_index, parent, path) =
+            self.creation_parent(dir, name, MkdirError::ReadOnlyFileSystem)?;
+        let handle = self.backend(mount_index).mkdir_at(parent, name, metadata)?;
+        Ok(DirHandle::from_typed::<Self>(
+            ComposerDirHandleInner::Mounted {
                 path,
                 mount_index,
-                target,
-            } => {
-                let ResolvedTarget::Dir(handle) = target else {
-                    unreachable!()
-                };
-                let path = self.checked_child_path(path, name, MkdirError::ReadOnlyFileSystem)?;
-                self.backend(mount_index)
-                    .mkdir_at(handle, name, metadata)
-                    .map(|handle| {
-                        DirHandle::from_typed::<Self>(
-                            ComposerDirHandleInner::Mounted {
-                                path,
-                                mount_index,
-                                handle,
-                            }
-                            .into(),
-                        )
-                    })
+                handle,
             }
-        }
+            .into(),
+        ))
     }
 
     fn unlink_at(&self, dir: ResolvedDir<'_>, name: &str) -> Result<(), UnlinkError> {

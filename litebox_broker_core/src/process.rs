@@ -311,6 +311,8 @@ pub struct BrokerProcess {
     // shim clients borrow them and never issue Drop RPCs.
     pending_fd_access: Option<(ProcessKey, Arc<AtomicBool>)>,
     pending_fd_calls: AtomicUsize,
+    /// Blocking opens awaiting a peer, keyed by the caller's object handle.
+    pub(crate) pending_opens: Mutex<HashMap<ObjectHandle, crate::fd::PendingOpen>>,
     /// Authoritative broker threads owned by this process, by their IDs in its
     /// namespace; each is counted in the core's active thread count.
     ///
@@ -778,6 +780,7 @@ impl BrokerProcess {
             pending_fd_access: creator
                 .map(|creator| (creator.key, Arc::new(AtomicBool::new(true)))),
             pending_fd_calls: AtomicUsize::new(0),
+            pending_opens: Mutex::new(HashMap::new()),
             threads: Mutex::new(HashMap::new()),
             ended_thread_ids: Mutex::new(Vec::new()),
             reserved_pipe_capacity: Arc::new(AtomicUsize::new(0)),
@@ -1357,11 +1360,8 @@ impl BrokerProcess {
         child_process_id: ProcessId,
     ) -> Result<ChildWithConnection<Connection>> {
         let mut state = self.state.lock();
-        let index = self.pending_child_index(&state, child_process_id)?;
+        let index = self.startable_child_index(&state, child_process_id)?;
         let pending = &mut state.pending_children[index];
-        if pending.process.pending_fd_calls.load(Ordering::Acquire) != 0 {
-            return Err(BrokerError::WouldBlock);
-        }
         let connection = match pending
             .connection
             .take()
@@ -1381,7 +1381,16 @@ impl BrokerProcess {
     /// Takes the pending child selected by `child_process_id`.
     fn take_pending_child(&self, child_process_id: ProcessId) -> Result<PendingChild> {
         let state = self.state.lock();
-        let index = self.pending_child_index(&state, child_process_id)?;
+        let index = self.startable_child_index(&state, child_process_id)?;
+        Ok(Self::remove_pending_child(state, index))
+    }
+
+    fn idle_child_index(
+        &self,
+        state: &BrokerProcessState,
+        child_process_id: ProcessId,
+    ) -> Result<usize> {
+        let index = self.pending_child_index(state, child_process_id)?;
         if state.pending_children[index]
             .process
             .pending_fd_calls
@@ -1390,7 +1399,54 @@ impl BrokerProcess {
         {
             return Err(BrokerError::WouldBlock);
         }
-        Ok(Self::remove_pending_child(state, index))
+        Ok(index)
+    }
+
+    fn startable_child_index(
+        &self,
+        state: &BrokerProcessState,
+        child_process_id: ProcessId,
+    ) -> Result<usize> {
+        let index = self.idle_child_index(state, child_process_id)?;
+        let child = &state.pending_children[index].process;
+        if self
+            .pending_opens
+            .lock()
+            .values()
+            .any(|open| open.targets(child))
+        {
+            return Err(BrokerError::WouldBlock);
+        }
+        Ok(index)
+    }
+
+    fn take_child_for_exit(&self, child_process_id: ProcessId) -> Result<Arc<BrokerProcess>> {
+        let state = self.state.lock();
+        let index = self.idle_child_index(&state, child_process_id)?;
+        let child = &state.pending_children[index].process;
+        // The state lock excludes new child requests until removal. Close the
+        // handles afterwards, outside both locks.
+        let mut handles = Vec::new();
+        for (&handle, open) in self.pending_opens.lock().iter() {
+            if open.targets(child) {
+                handles
+                    .try_reserve(1)
+                    .map_err(|_| BrokerError::OutOfMemory)?;
+                handles.push(handle);
+            }
+        }
+        let child = Self::remove_pending_child(state, index).process;
+        for handle in handles {
+            match self.close_object_reference(handle) {
+                // A direct close may have won the race.
+                Ok(()) | Err(BrokerError::UnknownObject) => {}
+                Err(error) => {
+                    child.discard(error);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(child)
     }
 
     fn remove_pending_child(
@@ -1535,7 +1591,7 @@ impl BrokerProcess {
         child_process_id: ProcessId,
         exit_status: ProcessExitStatus,
     ) -> Result<()> {
-        let child = self.take_child_process(child_process_id)?;
+        let child = self.take_child_for_exit(child_process_id)?;
         // The child never had a runner, so its teardown is fully accounted.
         child.retire(true);
         let release_thread_ids = {
@@ -1557,7 +1613,7 @@ impl BrokerProcess {
     /// had never been created, except that this process learns it was
     /// removed.
     pub fn cancel_child_process(&self, child_process_id: ProcessId) -> Result<()> {
-        self.take_child_process(child_process_id)?
+        self.take_child_for_exit(child_process_id)?
             .discard(BrokerError::PeerClosed);
         Ok(())
     }
@@ -3402,6 +3458,10 @@ impl BrokerProcess {
     /// lock, so an object may safely release platform resources.
     pub fn close_object_reference(&self, handle: ObjectHandle) -> Result<()> {
         let reference = self.remove_object_reference(handle, false)?;
+        let pending = self.pending_opens.lock().remove(&handle);
+        if let Some(open) = pending {
+            open.cancel();
+        }
         drop(reference);
         Ok(())
     }
@@ -3527,6 +3587,8 @@ impl BrokerProcess {
         self.segments.lock().close(self);
         self.revoke_pending_fd_access();
         self.retire_fds();
+        let pending_opens = core::mem::take(&mut *self.pending_opens.lock());
+        drop(pending_opens);
         let mut invariant_fault = self.references.lock().pending_handles != 0;
         loop {
             let Some(handle) = self.references.lock().handles.pop() else {
@@ -4113,12 +4175,26 @@ mod tests {
             .unwrap();
         let child = parent.take_child_process(child_id).unwrap();
         child.complete_start().unwrap();
-        fs::mkdir(&parent, None, "/container", ROOT, FileMode::RWXU)
-            .unwrap()
-            .unwrap();
-        fs::mkdir(&parent, None, "/container/data", ROOT, FileMode::RWXU)
-            .unwrap()
-            .unwrap();
+        fs::create_node(
+            &parent,
+            None,
+            "/container",
+            ROOT,
+            FileMode::RWXU,
+            FileType::Directory,
+        )
+        .unwrap()
+        .unwrap();
+        fs::create_node(
+            &parent,
+            None,
+            "/container/data",
+            ROOT,
+            FileMode::RWXU,
+            FileType::Directory,
+        )
+        .unwrap()
+        .unwrap();
         fs::mount_in_mem(&child, "/container/data", ROOT)
             .unwrap()
             .unwrap();
@@ -4166,9 +4242,16 @@ mod tests {
         let child = parent.take_child_process(child_id).unwrap();
         child.complete_start().unwrap();
         for dir in ["/shared", "/private"] {
-            fs::mkdir(&parent, None, dir, ROOT, FileMode::RWXU)
-                .unwrap()
-                .unwrap();
+            fs::create_node(
+                &parent,
+                None,
+                dir,
+                ROOT,
+                FileMode::RWXU,
+                FileType::Directory,
+            )
+            .unwrap()
+            .unwrap();
         }
         fs::mount_in_mem(&parent, "/shared", ROOT).unwrap().unwrap();
         child
@@ -4185,12 +4268,26 @@ mod tests {
             child.pid_namespace()
         ));
         fs::mount_in_mem(&child, "/private", ROOT).unwrap().unwrap();
-        fs::mkdir(&child, None, "/private/child", ROOT, FileMode::RWXU)
-            .unwrap()
-            .unwrap();
-        fs::mkdir(&parent, None, "/shared/parent", ROOT, FileMode::RWXU)
-            .unwrap()
-            .unwrap();
+        fs::create_node(
+            &child,
+            None,
+            "/private/child",
+            ROOT,
+            FileMode::RWXU,
+            FileType::Directory,
+        )
+        .unwrap()
+        .unwrap();
+        fs::create_node(
+            &parent,
+            None,
+            "/shared/parent",
+            ROOT,
+            FileMode::RWXU,
+            FileType::Directory,
+        )
+        .unwrap()
+        .unwrap();
         // The copy keeps the earlier mount shared, and the later one only in the child's view.
         assert!(
             fs::path_status(&child, None, "/shared/parent", ROOT, true)

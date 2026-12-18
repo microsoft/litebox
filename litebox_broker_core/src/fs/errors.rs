@@ -121,6 +121,8 @@ pub enum TruncateError {
     NotOpenForWriting,
     #[error("file descriptor points to a terminal device")]
     IsTerminalDevice,
+    #[error("only a regular file can be truncated")]
+    NotRegularFile,
     #[error("the file cannot shrink while it is mapped")]
     Busy,
     #[error("no space is left in the file storage")]
@@ -295,19 +297,48 @@ pub enum RenameError {
     PathError(#[from] PathError),
 }
 
-/// Possible errors from [`super::resolver::Resolver::mkdir`]
+/// Possible errors from [`super::resolver::Resolver::mkdir`] and
+/// [`super::resolver::Resolver::create_node`]
 #[derive(Error, Debug)]
 pub enum MkdirError {
     #[error("the parent directory does not allow write permission")]
     NoWritePerms,
+    #[error("no space is left for a new object")]
+    NoSpace,
     #[error("pathname already exists, not necessarily a directory")]
     AlreadyExists,
     #[error("the named file resides on a read-only filesystem")]
     ReadOnlyFileSystem,
     #[error("I/O error")]
     Io,
+    #[error("the requested node type cannot be created")]
+    NotSupported,
     #[error(transparent)]
     PathError(#[from] PathError),
+}
+
+/// Maps a node creation failure from an open-style backend call.
+pub(super) fn open_to_mkdir_error(error: OpenError) -> MkdirError {
+    match error {
+        OpenError::PathError(error) => MkdirError::PathError(error),
+        OpenError::AlreadyExists => MkdirError::AlreadyExists,
+        OpenError::ReadOnlyFileSystem => MkdirError::ReadOnlyFileSystem,
+        OpenError::AccessNotAllowed | OpenError::NoWritePerms => MkdirError::NoWritePerms,
+        OpenError::NoSpace => MkdirError::NoSpace,
+        _ => MkdirError::Io,
+    }
+}
+
+#[test]
+fn regular_node_creation_preserves_backend_failures() {
+    assert!(matches!(
+        open_to_mkdir_error(OpenError::AccessNotAllowed),
+        MkdirError::NoWritePerms
+    ));
+    assert!(matches!(
+        open_to_mkdir_error(OpenError::NoSpace),
+        MkdirError::NoSpace
+    ));
 }
 
 /// Possible errors from [`super::resolver::Resolver::rmdir`]

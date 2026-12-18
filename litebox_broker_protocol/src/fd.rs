@@ -67,6 +67,11 @@ pub enum FdKind {
 /// Maximum length of a non-file descriptor I/O transfer buffer.
 pub const MAX_FD_IO_SIZE: u32 = SHARED_BUFFER_SLOT_SIZE;
 
+/// Default buffer capacity shared by named and anonymous byte pipes.
+pub const DEFAULT_PIPE_CAPACITY: usize = 64 * 1024;
+/// Writes up to this size are atomic in a default byte pipe.
+pub const DEFAULT_PIPE_ATOMIC_WRITE_SIZE: usize = 4096;
+
 /// Maximum byte size of a poll request or reply.
 #[expect(
     clippy::cast_possible_truncation,
@@ -579,6 +584,9 @@ wire_enum! {
         /// Takes events without waiting. A retry must still address the original queue.
         EpollTake { queue: GuestFd, expected: Option<ObjectHandle>, buffer: SharedBufferSequence },
         Socket { socket: SocketTarget, operation: FdSocketOperation },
+        /// Install if a peer has opened. Otherwise stay pending unless `final_attempt`,
+        /// which cancels the open and returns `FdResponse::Done`.
+        ResumeOpen { object: ObjectHandle, final_attempt: bool },
     }
 }
 
@@ -677,5 +685,7 @@ wire_enum! {
         FileRead { count: u32, object: ObjectHandle, more: bool },
         /// The broker consumed only a prefix of a staged filesystem write window.
         WriteRemainder { retry: u64, transferred: u32 },
+        /// The descriptor is reserved but not installed.
+        OpenPending(ObjectHandle),
     }
 }

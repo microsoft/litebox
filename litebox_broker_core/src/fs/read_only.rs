@@ -238,6 +238,10 @@ impl<B: Backend> Backend for ReadOnly<B> {
         self.inner.readiness_source(h)
     }
 
+    fn fifo(&self, h: &FileHandle) -> Option<Arc<crate::pipe::Fifo>> {
+        self.inner.fifo(h)
+    }
+
     fn create_file_at(
         &self,
         _parent: ResolvedDir<'_>,
@@ -255,6 +259,15 @@ impl<B: Backend> Backend for ReadOnly<B> {
         _metadata: CreationMetadata,
     ) -> Result<(), SymlinkError> {
         Err(SymlinkError::ReadOnlyFileSystem)
+    }
+
+    fn mkfifo_at(
+        &self,
+        _parent: ResolvedDir<'_>,
+        _name: &str,
+        _metadata: CreationMetadata,
+    ) -> Result<(), MkdirError> {
+        Err(MkdirError::ReadOnlyFileSystem)
     }
 
     fn mkdir_at(

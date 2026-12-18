@@ -19,13 +19,14 @@ use litebox::{
 };
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
-    DupTarget, EpollControl, FdCreate, FdFileOperation, FdIoMode, FdOperation, FdPeer, FdRequest,
-    FdResponse, FileAttributeOperation, FileTarget, GuestFd,
+    DEFAULT_PIPE_ATOMIC_WRITE_SIZE, DEFAULT_PIPE_CAPACITY, DupTarget, EpollControl, FdCreate,
+    FdFileOperation, FdIoMode, FdOperation, FdPeer, FdRequest, FdResponse, FileAttributeOperation,
+    FileTarget, GuestFd,
 };
 use litebox_broker_protocol::fs::{
     DirectoryRecordBudget, FileAccessMode, FileError, FileLockOperation, FileMode as Mode,
     FileOpenFlags, FileSeekWhence as SeekWhence, FileStatus, FileStatusFlags, FileTimeUpdate,
-    FileTimestamp, FileUser, MountOperation, SetFileTimes,
+    FileTimestamp, FileType, FileUser, MountOperation, SetFileTimes,
 };
 use litebox_broker_protocol::readiness_queue::ReadinessQueueError;
 use litebox_broker_protocol::terminal::{
@@ -443,56 +444,20 @@ impl<Platform: ShimPlatform> Task<Platform> {
         }
     }
 
-    pub(super) fn do_open(
-        &self,
-        path: &str,
-        flags: OFlags,
-        mode: Mode,
-    ) -> Result<litebox::fs::File<Platform>, Errno> {
-        self.do_openat(litebox_common_linux::AT_FDCWD, path, flags, mode)
-    }
-
-    fn open_from(
-        &self,
-        dir: DirectoryAnchor<'_, Platform>,
-        path: &str,
-        flags: OFlags,
-        mode: Mode,
-    ) -> Result<litebox::fs::File<Platform>, Errno> {
-        let mode = mode & !self.get_umask();
-        let context = self.fs_context();
-        // The broker opens on behalf of a `vfork` child's parent, so the open must not give the
-        // parent's session a controlling terminal. The child can still acquire one with
-        // `TIOCSCTTY`.
-        let flags = if self.vfork.borrow().is_some() {
-            flags | OFlags::NOCTTY
-        } else {
-            flags
-        };
-        let (access, open_flags) = file_open_options(flags - OFlags::CLOEXEC)?;
-        Ok(self
-            .global
-            .litebox
-            .open_file(&context, dir, path, access, open_flags, mode)?)
-    }
-
-    fn do_openat(
-        &self,
-        dirfd: i32,
-        pathname: &str,
-        flags: OFlags,
-        mode: Mode,
-    ) -> Result<litebox::fs::File<Platform>, Errno> {
-        let path = self.lookup_path_at(dirfd, pathname)?;
-        self.open_from(path.anchor(self), &path.path, flags, mode)
-    }
-
-    /// Opens the executable without allocating a guest descriptor.
+    /// Opens a regular executable or interpreter without allocating a guest descriptor.
     pub(crate) fn open_program_file(
         &self,
         path: &str,
     ) -> Result<litebox::fs::File<Platform>, Errno> {
-        self.do_open(path, OFlags::RDONLY | OFlags::NOCTTY, Mode::empty())
+        let path = self.lookup_path_at(litebox_common_linux::AT_FDCWD, path)?;
+        Ok(self.global.litebox.open_file(
+            &self.fs_context(),
+            path.anchor(self),
+            &path.path,
+            FileAccessMode::ReadOnly,
+            FileOpenFlags::REGULAR | FileOpenFlags::NO_CONTROLLING_TERMINAL,
+            Mode::empty(),
+        )?)
     }
 
     /// Handle syscall `umask`
@@ -548,6 +513,17 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 flags.contains(OFlags::CLOEXEC),
             )
             .map_err(|error| fd_errno(error, Errno::ENOBUFS))??;
+        let response = if let FdResponse::OpenPending(object) = response {
+            self.global
+                .litebox
+                .fd_resume_open(pending_child, object, &self.wait_cx())
+                .map_err(|error| match error {
+                    FdIoError::Broker(error) => fd_errno(error, Errno::ENOBUFS),
+                    error => fd_io_errno(error),
+                })?
+        } else {
+            response
+        };
         Ok(installed_fds(response)?.0.0)
     }
 
@@ -898,24 +874,24 @@ impl<Platform: ShimPlatform> Task<Platform> {
         } else {
             InodeType::try_from(file_type).map_err(|_| Errno::EINVAL)?
         };
-        match file_type {
-            InodeType::File => {
-                let mode = Mode::from_u32_bits_truncate(mode_and_type & !FILE_TYPE_MASK);
-                drop(self.do_openat(
-                    dirfd,
-                    pathname,
-                    OFlags::CREAT | OFlags::EXCL | OFlags::WRONLY,
-                    mode,
-                )?);
+        let node_type = match file_type {
+            InodeType::File => FileType::RegularFile,
+            InodeType::NamedPipe => FileType::Fifo,
+            // TODO: Socket, block and char files are not supported
+            InodeType::Socket | InodeType::BlockDevice | InodeType::CharDevice | InodeType::Dir => {
+                return Err(Errno::EPERM);
             }
-            // TODO: Named pipe, socket, block and char files are not supported
-            InodeType::NamedPipe
-            | InodeType::Socket
-            | InodeType::BlockDevice
-            | InodeType::CharDevice
-            | InodeType::Dir => return Err(Errno::EPERM),
             InodeType::SymLink | InodeType::Anonymous => return Err(Errno::EINVAL),
-        }
+        };
+        let mode = Mode::from_u32_bits_truncate(mode_and_type & !FILE_TYPE_MASK);
+        let lookup = self.lookup_path_at(dirfd, pathname)?;
+        self.global.litebox.create_node_file(
+            &self.fs_context(),
+            lookup.anchor(self),
+            &lookup.path,
+            mode & !self.get_umask(),
+            node_type,
+        )?;
         Ok(())
     }
 
@@ -2130,8 +2106,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
             return Err(Errno::EOPNOTSUPP);
         }
         let object = FdCreate::Pipe {
-            capacity: 64 * 1024,
-            atomic_write_size: 4096,
+            capacity: DEFAULT_PIPE_CAPACITY as u64,
+            atomic_write_size: DEFAULT_PIPE_ATOMIC_WRITE_SIZE as u64,
             flags: status_flags_change(OFlags::NONBLOCK, flags).1,
         };
         self.create_fd_pair(
@@ -3022,8 +2998,7 @@ mod tests {
                     InodeType::File as u32 | u32::from((Mode::RUSR | Mode::WUSR).bits()),
                     0,
                 ),
-                Ok(()),
-                "transient broker handles must be closed after creating {path}"
+                Ok(())
             );
             assert!(task.sys_stat(&path).is_ok());
         }

@@ -7,8 +7,8 @@ use litebox_broker_protocol::fd::{FdCreate, FdOperation, FdRequest, FdResponse};
 use litebox_broker_protocol::fs::{
     FileAccessMode, FileError, FileMode, FileOpenFlags, FilePathResponse, FileSeekWhence,
     FileStatusFlags, FileTimeUpdate, FileTimestamp, FileTimestamps, FileType,
-    HandleFilePathRequest, HandleFileStatusRequest, MkdirFileRequest, MountFileRequest,
-    MountOperation, OpenFileRequest, PathFileStatusRequest, ReadDirectoryRequest, ReadFileRequest,
+    HandleFilePathRequest, HandleFileStatusRequest, MountFileRequest, MountOperation,
+    OpenFileRequest, PathFileStatusRequest, ReadDirectoryRequest, ReadFileRequest,
     ReadFileResponse, SeekFileRequest, SeekFileResponse, SetFileTimes, SetStatusFlagsRequest,
     SetTimesFileRequest, WriteFileRequest, WriteFileResponse, decode_directory_entries,
 };
@@ -234,15 +234,16 @@ fn association_shared_buffer_sequence_mounts_tmpfs() {
     assert_eq!(
         handle_test_request_with_buffers(
             &process,
-            BrokerOperation::File(FileRequest::Mkdir(MkdirFileRequest {
+            BrokerOperation::File(FileRequest::CreateNode {
                 dir: litebox_broker_protocol::fs::PathAnchor::None,
                 path,
                 user: ROOT,
                 mode: FileMode::from_bits(0o755).unwrap(),
-            })),
+                file_type: litebox_broker_protocol::fs::FileType::Directory,
+            }),
             &shared_buffers,
         ),
-        BrokerResult::File(FileResponse::Mkdir)
+        BrokerResult::File(FileResponse::CreateNode)
     );
     for expected in [FileResponse::Mount, FileResponse::Failed(FileError::Busy)] {
         assert_eq!(

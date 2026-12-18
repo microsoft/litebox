@@ -11,8 +11,8 @@ use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{FdFileOperation, FdOperation, FdRequest, FdResponse, GuestFd};
 use litebox_broker_protocol::fs::{
     DirectoryRecordBudget, FileAccessMode, FileDirectoryEntry, FileError, FileMode as Mode,
-    FileOpenFlags, FileSeekWhence as SeekWhence, FileStatus, FileStatusFlags, FileUser as UserInfo,
-    MAX_FILE_TRANSFER_SIZE, MountOperation, PathAnchor, SetFileTimes,
+    FileOpenFlags, FileSeekWhence as SeekWhence, FileStatus, FileStatusFlags, FileType,
+    FileUser as UserInfo, MAX_FILE_TRANSFER_SIZE, MountOperation, PathAnchor, SetFileTimes,
 };
 use litebox_broker_protocol::{ObjectHandle, ProcessId};
 
@@ -27,10 +27,10 @@ use crate::{LiteBox, sync};
 use litebox_platform::buffer::{Buffer, ReadBuffer, WriteBuffer};
 
 use super::errors::{
-    ChmodError, ChownError, FilePathError, FileStatusError, LockError, MkdirError, OpenError,
-    PathError, ReadDirError, ReadError, RenameError, RmdirError, SeekError, SetTimesError,
-    SharedObjectError, StatusFlagsError, SymlinkError, SyncError, TerminalControlError,
-    TruncateError, UnlinkError, WalkError, WriteError,
+    ChmodError, ChownError, CreateNodeError, FilePathError, FileStatusError, LockError, MkdirError,
+    OpenError, PathError, ReadDirError, ReadError, RenameError, RmdirError, SeekError,
+    SetTimesError, SharedObjectError, StatusFlagsError, SymlinkError, SyncError,
+    TerminalControlError, TruncateError, UnlinkError, WalkError, WriteError,
 };
 
 /// A file's host shared object, as returned by [`LiteBox::fd_shared_object`].
@@ -409,12 +409,31 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
         path: &str,
         mode: Mode,
     ) -> Result<(), MkdirError> {
-        let broker = self.broker_control().ok_or(MkdirError::Io)?;
+        self.create_node_file(context, dir, path, mode, FileType::Directory)
+    }
+
+    /// Create a directory, or a non-directory node without opening it. See [`Self::open_file`]
+    /// for the rules on `dir`.
+    pub fn create_node_file<'a>(
+        &self,
+        context: &Context,
+        dir: impl Into<DirectoryAnchor<'a, Platform>>,
+        path: &str,
+        mode: Mode,
+        file_type: FileType,
+    ) -> Result<(), CreateNodeError> {
+        let broker = self.broker_control().ok_or(CreateNodeError::Io)?;
         let dir = Self::path_anchor(&broker, dir, path)?;
         broker
-            .mkdir_file(dir, path, context.acting_user(), mode & Mode::SUPPORTED)
-            .map_err(|_| MkdirError::Io)?
-            .map_err(MkdirError::from)
+            .create_node_file(
+                dir,
+                path,
+                context.acting_user(),
+                mode & Mode::SUPPORTED,
+                file_type,
+            )
+            .map_err(|_| CreateNodeError::Io)?
+            .map_err(CreateNodeError::from)
     }
 
     /// Mount at the absolute directory path `target`: a fresh in-memory filesystem, or the
@@ -1104,15 +1123,17 @@ impl From<FileError> for RenameError {
     }
 }
 
-impl From<FileError> for MkdirError {
+impl From<FileError> for CreateNodeError {
     fn from(error: FileError) -> Self {
         if let Some(error) = path_error(error) {
             return error.into();
         }
         match error {
-            FileError::NoWritePermissions => Self::NoWritePerms,
+            FileError::AccessNotAllowed | FileError::NoWritePermissions => Self::NoWritePerms,
+            FileError::NoSpace => Self::NoSpace,
             FileError::AlreadyExists => Self::AlreadyExists,
             FileError::ReadOnlyFs => Self::ReadOnlyFileSystem,
+            FileError::NotSupported => Self::NotSupported,
             _ => Self::Io,
         }
     }
