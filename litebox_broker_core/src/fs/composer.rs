@@ -945,6 +945,7 @@ impl<Platform: RawSyncPrimitivesProvider> Composer<Platform> {
             owner: UserInfo::ROOT,
             node_info,
             times: None,
+            link_count: 1,
             blksize: super::DEFAULT_DIRECTORY_SIZE,
         }
     }

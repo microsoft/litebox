@@ -18,9 +18,15 @@ int main(void) {
     errno = 0;
     TEST_ASSERT(stat("source", &st) == -1 && errno == ENOENT,
                 "old name should no longer exist");
-    create_test_file("target", 0600);
+    int replaced = open("target", O_CREAT | O_EXCL | O_RDONLY, 0600);
+    TEST_ASSERT(replaced >= 0, "create rename target");
     TEST_ASSERT(renameat(AT_FDCWD, "moved", AT_FDCWD, "target") == 0,
                 "renameat should replace an existing file");
+    TEST_ASSERT(fstat(replaced, &st) == 0 && st.st_nlink == 0,
+                "replaced file has no links even while open");
+    TEST_ASSERT(close(replaced) == 0, "close replaced file");
+    TEST_ASSERT(stat("target", &st) == 0 && st.st_nlink == 1,
+                "renamed file has one link");
     TEST_ASSERT(syscall(SYS_renameat2, AT_FDCWD, "target", AT_FDCWD, "final", 0) == 0,
                 "renameat2 with zero flags failed");
 
@@ -34,8 +40,10 @@ int main(void) {
                 "original file descriptor should remain usable");
     TEST_ASSERT(memcmp(buffer, "hello", sizeof(buffer)) == 0,
                 "original file descriptor contents changed");
-    TEST_ASSERT(close(renamed) == 0 && close(fd) == 0, "close files failed");
     TEST_ASSERT(unlink("final") == 0, "cleanup file failed");
+    TEST_ASSERT(fstat(fd, &st) == 0 && st.st_nlink == 0,
+                "unlinked file has no links even while open");
+    TEST_ASSERT(close(renamed) == 0 && close(fd) == 0, "close files failed");
 
     TEST_ASSERT(mkdir("directory", 0700) == 0, "mkdir failed");
     TEST_ASSERT(rename("directory", "renamed_directory") == 0, "rename directory failed");

@@ -4606,6 +4606,7 @@ mod overlay {
 
         // As with fstat on Linux, the held directory still describes itself once unlinked.
         let after = fs.handle_status(Caller::default(), &d).unwrap();
+        assert_eq!(after.link_count, 0);
         assert_eq!(after.node_info, before.node_info);
         assert_eq!(after.file_type, FileType::Directory);
         // A new directory taking the name must not be confused with the held one.

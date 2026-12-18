@@ -460,7 +460,7 @@ fn status_from_metadata(
     node_info: NodeInfo,
 ) -> std::io::Result<FileStatus> {
     let file_type = host_file_type(metadata)?;
-    let (mode, owner, blksize) = {
+    let (mode, owner, blksize, link_count) = {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt as _;
@@ -472,6 +472,7 @@ fn status_from_metadata(
                 Mode::from_u32_bits_truncate(metadata.mode()),
                 owner,
                 metadata.blksize(),
+                metadata.nlink(),
             )
         }
         #[cfg(windows)]
@@ -495,7 +496,7 @@ fn status_from_metadata(
             litebox_util_log::debug!(
                 "reporting a 4096-byte block size because Windows reports none"
             );
-            (mode, UserInfo::ROOT, 4096)
+            (mode, UserInfo::ROOT, 4096, 1)
         }
     };
     Ok(FileStatus {
@@ -504,6 +505,7 @@ fn status_from_metadata(
         size: metadata.len(),
         owner,
         node_info,
+        link_count,
         blksize,
         times: Some(timestamps_from_metadata(metadata)?),
     })

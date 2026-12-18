@@ -396,6 +396,7 @@ impl super::backend::Backend for TarRo {
                     owner: file.owner,
                     times: file.times,
                     node_info: file.node_info,
+                    link_count: 1,
                     blksize: BLOCK_SIZE,
                 })
             }
@@ -408,6 +409,7 @@ impl super::backend::Backend for TarRo {
                     owner: dir.owner.unwrap_or(DEFAULT_DIRECTORY_OWNER),
                     times: dir.times,
                     node_info: dir.node_info,
+                    link_count: 2 + dir.subdirs,
                     blksize: BLOCK_SIZE,
                 })
             }
@@ -566,6 +568,7 @@ struct IndexedDir {
     archived: bool,
     node_info: NodeInfo,
     children: HashMap<String, IndexedChild>,
+    subdirs: u64,
 }
 
 impl IndexedDir {
@@ -582,6 +585,7 @@ impl IndexedDir {
             archived: false,
             node_info: inode_allocator.next(),
             children: HashMap::new(),
+            subdirs: 0,
         }
     }
 }
@@ -752,6 +756,7 @@ impl TarIndex {
                     self.dirs[dir]
                         .children
                         .insert((*component).into(), IndexedChild::Dir(child));
+                    self.dirs[dir].subdirs += 1;
                     child
                 }
             };

@@ -1152,6 +1152,7 @@ fn rgetattr_to_file_status(
                 rdev: NonZeroU64::new(attr.stat.rdev),
             },
             times,
+            link_count: attr.stat.nlink,
             blksize: attr.stat.blksize,
         })
     } else {
@@ -1189,6 +1190,11 @@ fn rgetattr_to_file_status(
                 },
             },
             times,
+            link_count: if attr.valid.contains(fcall::GetattrMask::NLINK) {
+                attr.stat.nlink
+            } else {
+                1
+            },
             blksize: if attr.valid.contains(fcall::GetattrMask::BLOCKS) {
                 attr.stat.blksize
             } else {

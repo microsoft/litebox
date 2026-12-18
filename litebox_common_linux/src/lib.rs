@@ -618,6 +618,7 @@ impl TryFrom<FileStatus> for FileStat {
             size,
             owner: FileUser { user, group },
             node_info: FileNodeInfo { dev, ino, rdev },
+            link_count,
             blksize: block_size,
             times,
         } = value;
@@ -631,7 +632,10 @@ impl TryFrom<FileStatus> for FileStat {
         Ok(Self {
             st_dev: dev,
             st_ino: ino,
-            st_nlink: 1,
+            #[cfg(target_arch = "x86_64")]
+            st_nlink: link_count,
+            #[cfg(not(target_arch = "x86_64"))]
+            st_nlink: u32::try_from(link_count).map_err(|_| errno::Errno::EOVERFLOW)?,
             st_mode: (u32::from(mode.bits()) | InodeType::from(file_type) as u32).trunc(),
             st_uid: user,
             st_gid: group,
@@ -768,6 +772,7 @@ impl TryFrom<FileStatus> for Statx {
             size,
             owner: FileUser { user, group },
             node_info: FileNodeInfo { dev, ino, rdev },
+            link_count,
             blksize: block_size,
             times,
         } = value;
@@ -775,7 +780,7 @@ impl TryFrom<FileStatus> for Statx {
         let mut statx = Self {
             stx_mask: StatxMask::STATX_BASIC_FILLED.bits(),
             stx_blksize: u32::try_from(block_size).map_err(|_| errno::Errno::EOVERFLOW)?,
-            stx_nlink: 1,
+            stx_nlink: u32::try_from(link_count).map_err(|_| errno::Errno::EOVERFLOW)?,
             stx_uid: user,
             stx_gid: group,
             stx_mode: (u32::from(mode.bits()) | InodeType::from(file_type) as u32).trunc(),

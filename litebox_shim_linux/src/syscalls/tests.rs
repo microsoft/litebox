@@ -1001,10 +1001,21 @@ fn test_unlinkat() {
             Mode::RUSR | Mode::WUSR,
         )
         .expect("Failed to create test file for unlink");
-    task.sys_close(i32::try_from(fd).unwrap())
-        .expect("Failed to close test file");
+    let fd = i32::try_from(fd).unwrap();
+    assert_eq!({ task.sys_stat(file_path).unwrap().st_nlink }, 1);
     task.sys_unlinkat(0, file_path, AtFlags::empty())
         .expect("unlinkat should succeed on regular file");
+    assert_eq!({ task.sys_fstat(fd).unwrap().st_nlink }, 0);
+    let statx = task
+        .sys_statx(
+            fd,
+            "",
+            AtFlags::AT_EMPTY_PATH,
+            litebox_common_linux::StatxMask::STATX_NLINK,
+        )
+        .unwrap();
+    assert_eq!(statx.stx_nlink, 0);
+    task.sys_close(fd).expect("Failed to close test file");
     assert_eq!(
         task.sys_stat(file_path),
         Err(Errno::ENOENT),

@@ -262,6 +262,7 @@ impl ProcFs {
             owner: UserInfo::ROOT,
             node_info,
             times: None,
+            link_count: 1,
             blksize: DEFAULT_DIRECTORY_SIZE,
         })
     }
@@ -300,6 +301,7 @@ impl ProcFs {
             owner: UserInfo::ROOT,
             node_info,
             times: None,
+            link_count: 1,
             blksize: DEFAULT_DIRECTORY_SIZE,
         })
     }

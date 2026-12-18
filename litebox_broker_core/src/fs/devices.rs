@@ -117,6 +117,7 @@ impl Device {
                 owner: UserInfo::ROOT,
                 times: None,
                 node_info: devices.stdio_inode,
+                link_count: 1,
                 blksize: STDIO_BLOCK_SIZE,
             },
             Device::Tty => FileStatus {
@@ -126,6 +127,7 @@ impl Device {
                 owner: UserInfo::ROOT,
                 times: None,
                 node_info: devices.tty_inode,
+                link_count: 1,
                 blksize: STDIO_BLOCK_SIZE,
             },
             Device::Null => FileStatus {
@@ -135,6 +137,7 @@ impl Device {
                 owner: UserInfo::ROOT,
                 times: None,
                 node_info: devices.null_inode,
+                link_count: 1,
                 blksize: NULL_BLOCK_SIZE,
             },
             Device::URandom => FileStatus {
@@ -144,6 +147,7 @@ impl Device {
                 owner: UserInfo::ROOT,
                 times: None,
                 node_info: devices.urandom_inode,
+                link_count: 1,
                 blksize: URANDOM_BLOCK_SIZE,
             },
             Device::Ptmx => FileStatus {
@@ -153,6 +157,7 @@ impl Device {
                 owner: UserInfo::ROOT,
                 times: None,
                 node_info: devices.ptmx_inode,
+                link_count: 1,
                 blksize: STDIO_BLOCK_SIZE,
             },
         }
@@ -252,6 +257,7 @@ impl Devices {
                 ino: self.first_pts_ino + u64::from(index),
                 rdev: Some(pts_rdev(index)),
             },
+            link_count: 1,
             blksize: STDIO_BLOCK_SIZE,
         }
     }
@@ -697,6 +703,11 @@ impl Backend for Devices {
                 node_info: match h.get_typed::<Self>() {
                     DeviceDirHandle::Root => self.root_inode,
                     DeviceDirHandle::Pts => self.pts_inode,
+                },
+                link_count: match h.get_typed::<Self>() {
+                    // The root's only subdirectory, `pts`, adds a third link via `pts/..`.
+                    DeviceDirHandle::Root => 3,
+                    DeviceDirHandle::Pts => 2,
                 },
                 blksize: super::DEFAULT_DIRECTORY_SIZE,
             }),

@@ -164,6 +164,8 @@ wire_struct! {
         pub owner: FileUser,
         /// Device and inode identity.
         pub node_info: FileNodeInfo,
+        /// Hard links to this object, excluding references from open handles.
+        pub link_count: u64,
         /// Preferred fs I/O block size.
         pub blksize: u64,
         /// Timestamps, when the backing fs provides them.
