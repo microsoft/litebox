@@ -1744,6 +1744,26 @@ impl<Platform: ShimPlatform> Task<Platform> {
             SyscallRequest::GetRandom { buf, count, flags } => {
                 self.sys_getrandom(buf, count, flags)
             }
+            SyscallRequest::AddKey {
+                key_type,
+                description,
+                payload,
+                plen,
+                keyring,
+            } => self.sys_add_key(key_type, description, payload, plen, keyring),
+            SyscallRequest::RequestKey {
+                key_type,
+                description,
+                callout_info,
+                dest_keyring,
+            } => self.sys_request_key(key_type, description, callout_info, dest_keyring),
+            SyscallRequest::Keyctl {
+                operation,
+                arg2,
+                arg3,
+                arg4,
+                arg5,
+            } => self.sys_keyctl(operation, arg2, arg3, arg4, arg5),
             SyscallRequest::Wait4 {
                 pid,
                 wstatus,
