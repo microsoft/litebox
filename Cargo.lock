@@ -2079,6 +2079,7 @@ dependencies = [
  "oci-spec 0.9.0",
  "rustix 1.1.2",
  "serde_json",
+ "signal-hook",
  "socket2",
  "tar",
  "tar-core",
