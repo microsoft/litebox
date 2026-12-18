@@ -198,6 +198,7 @@ on_both_backends! {
     the_broker_group_dies_with_the_daemon,
     a_container_with_a_small_memory_limit_runs,
     the_guest_reaches_the_namespace_s_loopback_as_far_as_egress_rules_allow,
+    udp_datagrams_longer_than_a_frame_cross_whole,
     refused_or_unsupported_specs_and_annotations_fail_create;
     one vmm: execs_take_input_and_their_output_comes_before_their_exit,
     a_reader_of_the_output_may_start_after_the_exit,
@@ -2828,6 +2829,41 @@ fn serve_once(server: std::net::TcpListener) -> std::thread::JoinHandle<()> {
             .write_all(format!("{request}-pong").as_bytes())
             .unwrap();
     })
+}
+
+/// UDP datagrams longer than an Ethernet frame reach the namespace and come back.
+fn udp_datagrams_longer_than_a_frame_cross_whole(backend: Backend) {
+    let echo = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = echo.local_addr().unwrap().port();
+    // A burst of copies, more than the guest's device takes at once: some may be dropped, but none
+    // cut short.
+    let echo = std::thread::spawn(move || {
+        let mut buffer = vec![0; 65536];
+        let (size, from) = echo.recv_from(&mut buffer).unwrap();
+        for _ in 0..64 {
+            echo.send_to(&buffer[..size], from).unwrap();
+        }
+        size
+    });
+    let process = process(&["guest", "udp-size", &port.to_string(), "9000"]);
+    let mut shim = Shim::launch(backend, &process);
+    shim.configure(|spec| {
+        spec["annotations"] =
+            serde_json::json!({"io.litebox.egress.udp": format!("10.0.2.1/32:{port}")});
+    });
+    let pid = shim.create().unwrap();
+    shim.start("").unwrap();
+    assert_eq!(shim.wait(""), 0, "{}", shim.output("c.out"));
+    let output = shim.output("c.out");
+    let received: Vec<&str> = (output.lines())
+        .filter(|line| line.starts_with("udp="))
+        .collect();
+    assert!(
+        !received.is_empty() && received.iter().all(|line| *line == "udp=9000"),
+        "{output}"
+    );
+    assert_eq!(echo.join().unwrap(), 9000);
+    shim.finish(pid);
 }
 
 /// As 10.0.2.1: a TCP server, a closed port, which refuses the guest, and two UDP servers, which
