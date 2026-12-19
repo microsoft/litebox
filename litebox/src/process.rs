@@ -94,9 +94,8 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform> {
     /// [`ProcessError::Busy`] if this process already holds as
     /// many pending children as it may, and with
     /// [`ProcessError::ResourceExhausted`] at a process limit,
-    /// a namespace count or nesting limit, if a segment cannot count the
-    /// inherited attachments, or if no credential version remains for the
-    /// child's copy.
+    /// a namespace count or nesting limit, or if a segment cannot count the
+    /// inherited attachments.
     pub fn allocate_child_process(
         &self,
         request: AllocateChildRequest,

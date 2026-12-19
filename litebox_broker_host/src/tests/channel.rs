@@ -31,7 +31,7 @@ fn root_process_id(id: u32) -> ProcessId {
     ProcessId(id)
 }
 
-/// The presentation map descriptor of a test root, whose launch has none.
+/// The presentation map descriptor of a test root, whose security has none.
 fn empty_presentation() -> SharedBufferSequence {
     SharedBufferSequence::new(&[SharedBufferSlotIndex(1)], 0).unwrap()
 }
@@ -128,9 +128,9 @@ fn setup_associates_the_given_process() {
 }
 
 #[test]
-fn setup_delivers_the_launch_presentation() {
+fn setup_delivers_the_root_presentation() {
     let (mut broker, _) = test_broker();
-    broker.launch.presentation = std::vec![1, 2, 3];
+    broker.root_security.presentation = std::vec![1, 2, 3];
     let root = broker
         .create_process(CallerCredential::Unauthenticated)
         .unwrap();

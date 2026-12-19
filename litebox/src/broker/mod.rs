@@ -33,7 +33,7 @@ use litebox_broker_protocol::random::MAX_RANDOM_TRANSFER_SIZE;
 use litebox_broker_protocol::readiness::ReadinessFlags;
 use litebox_broker_protocol::readiness_queue::{READY_EVENT_SIZE, ReadyEvent};
 use litebox_broker_protocol::security::{
-    CommitRejection, CommitScope, Credential, CredentialRef, CredentialVersion, MAX_CREDENTIAL_SIZE,
+    CommitScope, Credential, CredentialRef, MAX_CREDENTIAL_SIZE, SecurityError,
 };
 use litebox_broker_protocol::segment::{
     AttachedSegment, GetSegmentRequest, ReleaseSegmentRequest, SegmentError, SegmentId,
@@ -318,18 +318,14 @@ pub(crate) trait BrokerControl: SegmentControl + KeyControl {
     fn read_credential(
         &self,
         holder: CredentialRef,
-    ) -> core::result::Result<(CredentialVersion, Credential), BrokerControlError>;
+    ) -> core::result::Result<Credential, BrokerControlError>;
 
     fn commit_credential(
         &self,
         holder: CredentialRef,
-        version: CredentialVersion,
         scope: CommitScope,
         credential: &Credential,
-    ) -> core::result::Result<
-        core::result::Result<CredentialVersion, CommitRejection>,
-        BrokerControlError,
-    >;
+    ) -> core::result::Result<core::result::Result<(), SecurityError>, BrokerControlError>;
 
     fn fill_random(
         &self,
@@ -1271,7 +1267,7 @@ where
     fn read_credential(
         &self,
         holder: CredentialRef,
-    ) -> core::result::Result<(CredentialVersion, Credential), BrokerControlError> {
+    ) -> core::result::Result<Credential, BrokerControlError> {
         let lease = self.acquire_shared_buffer(MAX_CREDENTIAL_SIZE as usize)?;
         self.request(|local| local.read_credential(holder, lease.sequence()))
     }
@@ -1279,17 +1275,11 @@ where
     fn commit_credential(
         &self,
         holder: CredentialRef,
-        version: CredentialVersion,
         scope: CommitScope,
         credential: &Credential,
-    ) -> core::result::Result<
-        core::result::Result<CredentialVersion, CommitRejection>,
-        BrokerControlError,
-    > {
+    ) -> core::result::Result<core::result::Result<(), SecurityError>, BrokerControlError> {
         let lease = self.acquire_shared_buffer(MAX_CREDENTIAL_SIZE as usize)?;
-        self.request(|local| {
-            local.commit_credential(holder, version, scope, credential, lease.sequence())
-        })
+        self.request(|local| local.commit_credential(holder, scope, credential, lease.sequence()))
     }
 
     fn fill_random(

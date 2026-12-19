@@ -8,8 +8,8 @@ use litebox_broker_protocol::message::{
     BrokerOperation, BrokerResult, CredentialRequest, CredentialResponse,
 };
 use litebox_broker_protocol::security::{
-    CommitCredentialRequest, CommitScope, Credential, CredentialRef, CredentialSnapshot,
-    MAX_CREDENTIAL_SIZE, ReadCredentialRequest, SecurityError,
+    CommitCredentialRequest, CommitScope, Credential, CredentialRef, MAX_CREDENTIAL_SIZE,
+    ReadCredentialRequest, SecurityError,
 };
 use litebox_broker_protocol::shared_buffer::SharedBufferSequence;
 use litebox_broker_transport::shared_memory::SharedBufferPool;
@@ -20,13 +20,13 @@ use crate::tests::{
 };
 use crate::{RequestFailure, handle_request};
 
-/// Returns the credential encoded at the start of `buffer`.
+/// Returns the credential encoded in the first `length` bytes of `buffer`.
 fn read_back(
     shared_buffers: &SharedBufferPool<TestSharedMemory>,
     buffer: SharedBufferSequence,
-    snapshot: CredentialSnapshot,
+    length: u32,
 ) -> Credential {
-    let mut bytes = vec![0; snapshot.length as usize];
+    let mut bytes = vec![0; length as usize];
     shared_buffers.read_sequence(buffer, 0, &mut bytes).unwrap();
     Credential::from_bytes(&bytes).unwrap()
 }
@@ -59,17 +59,16 @@ fn credential_requests_read_and_commit_through_the_shared_buffer() {
             &shared_buffers,
         )
     };
-    let commit = |version, length| {
+    let commit = |length| {
         request(CredentialRequest::Commit(CommitCredentialRequest {
             holder,
-            version,
             scope: CommitScope::Holder,
             length,
             buffer,
         }))
     };
 
-    let BrokerResult::Credential(CredentialResponse::Read(read)) =
+    let BrokerResult::Credential(CredentialResponse::Read(length)) =
         request(CredentialRequest::Read(ReadCredentialRequest {
             holder,
             buffer,
@@ -77,76 +76,70 @@ fn credential_requests_read_and_commit_through_the_shared_buffer() {
     else {
         panic!("credential read failed");
     };
-    let launched = read_back(&shared_buffers, buffer, read);
-    assert_eq!(launched, broker.launch.clone().into_parts().0);
+    let initial = read_back(&shared_buffers, buffer, length);
+    assert_eq!(initial, broker.root_security.credential);
 
-    // The stale proposal below widens this one, which forbids elevation.
     let mut changed = Credential {
         native: vec![1],
-        ..launched.clone()
+        ..initial.clone()
     };
     changed.term.no_elevation = true;
     let length = stage(&shared_buffers, buffer, &changed);
-    let BrokerResult::Credential(CredentialResponse::Committed(committed)) =
-        commit(read.version, length)
-    else {
-        panic!("credential commit failed");
-    };
+    assert_eq!(
+        commit(length),
+        BrokerResult::Credential(CredentialResponse::Committed)
+    );
 
-    // A stale commit of a proposal valid on its own receives the current
-    // credential in its buffer, even though the change would widen the term.
-    let length = stage(&shared_buffers, buffer, &launched);
-    let BrokerResult::Credential(CredentialResponse::Conflict(current)) =
-        commit(read.version, length)
-    else {
-        panic!("stale credential commit did not conflict");
-    };
-    assert_eq!(current.version, committed);
-    assert_eq!(read_back(&shared_buffers, buffer, current), changed);
-
-    // The broker refuses a proposal invalid on its own, as a response,
-    // whatever its version.
+    // The broker refuses, as a response, a proposal that widens the
+    // credential the holder now has, though not the one read first, and one
+    // invalid on its own.
+    let length = stage(&shared_buffers, buffer, &initial);
+    assert_eq!(
+        commit(length),
+        BrokerResult::Credential(CredentialResponse::Refused(SecurityError::NotRestriction))
+    );
     let length = stage(
         &shared_buffers,
         buffer,
         &Credential {
-            slots: vec![],
+            subjects: vec![],
             ..changed.clone()
         },
     );
     assert_eq!(
-        commit(read.version, length),
-        BrokerResult::Credential(CredentialResponse::Refused(SecurityError::SlotCount))
+        commit(length),
+        BrokerResult::Credential(CredentialResponse::Refused(SecurityError::SubjectCount))
     );
 
     // A read or commit fits a buffer exactly the credential's size; a read
     // into a byte less fails.
-    let exact = single_slot_sequence(2, current.length);
+    let size = u32::try_from(changed.to_bytes().unwrap().len()).unwrap();
+    let exact = single_slot_sequence(2, size);
+    shared_buffers
+        .write_sequence(exact, 0, &vec![0; size as usize])
+        .unwrap();
     let read_into = |buffer| {
         request(CredentialRequest::Read(ReadCredentialRequest {
             holder,
             buffer,
         }))
     };
-    let BrokerResult::Credential(CredentialResponse::Read(read)) = read_into(exact) else {
-        panic!("exact-fit credential read failed");
-    };
-    assert_eq!(read_back(&shared_buffers, exact, read), changed);
-    let BrokerResult::Credential(CredentialResponse::Committed(version)) =
+    assert_eq!(
+        read_into(exact),
+        BrokerResult::Credential(CredentialResponse::Read(size))
+    );
+    assert_eq!(read_back(&shared_buffers, exact, size), changed);
+    assert_eq!(
         request(CredentialRequest::Commit(CommitCredentialRequest {
             holder,
-            version: read.version,
             scope: CommitScope::Holder,
-            length: read.length,
+            length: size,
             buffer: exact,
-        }))
-    else {
-        panic!("exact-fit credential commit failed");
-    };
-    // Even an unchanged credential commits at a new version.
-    assert_ne!(version, read.version);
+        })),
+        BrokerResult::Credential(CredentialResponse::Committed)
+    );
     assert_eq!(
-        read_into(single_slot_sequence(2, current.length - 1)),
+        read_into(single_slot_sequence(2, size - 1)),
         BrokerResult::Error(ErrorCode::ResourceExhausted)
     );
 }
@@ -161,13 +154,11 @@ fn malformed_credential_requests_abort() {
     let holder = CredentialRef::Thread(process.initial_thread_id());
     let shared_buffers = test_shared_buffers();
     let buffer = single_slot_sequence(2, 4096);
-    let version = process.read_credential(holder).unwrap().version;
     let commit = |length| {
         handle_request(
             &process,
             BrokerOperation::Credential(CredentialRequest::Commit(CommitCredentialRequest {
                 holder,
-                version,
                 scope: CommitScope::Shared,
                 length,
                 buffer,

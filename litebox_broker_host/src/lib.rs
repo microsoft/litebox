@@ -24,7 +24,6 @@ extern crate std;
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::any::Any;
 
-use litebox_broker_core::credential::{CommitError, HeldCredential};
 use litebox_broker_core::fs::FileResult;
 use litebox_broker_core::readiness::ReadinessSink;
 use litebox_broker_core::{
@@ -55,8 +54,8 @@ use litebox_broker_protocol::process::{
 };
 use litebox_broker_protocol::random::MAX_RANDOM_TRANSFER_SIZE;
 use litebox_broker_protocol::security::{
-    CommitCredentialRequest, Credential, CredentialCodecError, CredentialSnapshot,
-    MAX_CREDENTIAL_SIZE, ReadCredentialRequest,
+    CommitCredentialRequest, Credential, CredentialCodecError, MAX_CREDENTIAL_SIZE,
+    ReadCredentialRequest,
 };
 use litebox_broker_protocol::shared_buffer::{
     SHARED_BUFFER_LAYOUT, SHARED_BUFFER_SLOT_COUNT, SHARED_BUFFER_SLOT_SIZE, SharedBufferSequence,
@@ -275,8 +274,8 @@ where
         }
         None => None,
     };
-    // Launch validation bounds the presentation map, which every process of
-    // the launch receives in its own slot.
+    // Root security validation bounds the presentation map, which every
+    // process a root starts receives in its own slot.
     let presentation = process.presentation();
     let presentation_length = u32::try_from(presentation.len())
         .map_err(|_| BrokerHostError::Broker(ErrorCode::Internal))?;
@@ -674,12 +673,11 @@ fn handle_credential_request<Memory: SharedMemory>(
     match request {
         CredentialRequest::Read(ReadCredentialRequest { holder, buffer }) => {
             validate_shared_buffer(buffer, MAX_CREDENTIAL_SIZE)?;
-            let held = process.read_credential(holder)?;
-            write_credential(shared_buffers, buffer, &held).map(CredentialResponse::Read)
+            let credential = process.read_credential(holder)?;
+            write_credential(shared_buffers, buffer, &credential).map(CredentialResponse::Read)
         }
         CredentialRequest::Commit(CommitCredentialRequest {
             holder,
-            version,
             scope,
             length,
             buffer,
@@ -705,26 +703,24 @@ fn handle_credential_request<Memory: SharedMemory>(
                 Err(_) => return Err(RequestFailure::Abort(ErrorCode::MalformedRequest)),
             };
             drop(data);
-            match process.commit_credential(holder, version, scope, credential)? {
-                Ok(version) => Ok(CredentialResponse::Committed(version)),
-                Err(CommitError::Conflict(held)) => write_credential(shared_buffers, buffer, &held)
-                    .map(CredentialResponse::Conflict),
-                Err(CommitError::Refused(error)) => Ok(CredentialResponse::Refused(error)),
+            match process.commit_credential(holder, scope, credential)? {
+                Ok(()) => Ok(CredentialResponse::Committed),
+                Err(error) => Ok(CredentialResponse::Refused(error)),
             }
         }
     }
 }
 
-/// Writes `held`'s credential at the start of `buffer`, failing with `ResourceExhausted` if it
-/// does not fit.
+/// Writes `credential`'s encoding at the start of `buffer` and returns its length, failing with
+/// `ResourceExhausted` if it does not fit.
 fn write_credential<Memory: SharedMemory>(
     shared_buffers: &SharedBufferPool<Memory>,
     buffer: SharedBufferSequence,
-    held: &HeldCredential,
-) -> RequestResult<CredentialSnapshot> {
+    credential: &Credential,
+) -> RequestResult<u32> {
     // The broker holds only valid credentials, which encode within
     // `MAX_CREDENTIAL_SIZE`.
-    let bytes = held.credential.to_bytes().map_err(|error| match error {
+    let bytes = credential.to_bytes().map_err(|error| match error {
         CredentialCodecError::OutOfMemory => RequestFailure::Respond(ErrorCode::OutOfMemory),
         _ => RequestFailure::Abort(ErrorCode::Internal),
     })?;
@@ -736,10 +732,7 @@ fn write_credential<Memory: SharedMemory>(
     shared_buffers
         .write_sequence(buffer, 0, &bytes)
         .map_err(shared_buffer_access_failure)?;
-    Ok(CredentialSnapshot {
-        version: held.version,
-        length,
-    })
+    Ok(length)
 }
 
 fn handle_process_request<Memory: SharedMemory>(

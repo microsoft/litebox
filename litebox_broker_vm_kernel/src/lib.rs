@@ -147,7 +147,7 @@ use litebox_broker_protocol::process::ProcessStartupData;
 use litebox_broker_protocol::process::{
     CpuTime, PidNamespaceOptions, ProcessExitStatus, ResourceKind, ResourceLimit,
 };
-use litebox_broker_protocol::security::Launch;
+use litebox_broker_protocol::security::RootSecurity;
 use litebox_broker_protocol::shared_buffer::{SHARED_BUFFER_LAYOUT, SHARED_BUFFER_POOL_SIZE};
 use litebox_broker_protocol::wire::{self, WireError};
 use litebox_broker_transport::channel::{
@@ -231,9 +231,9 @@ pub struct Config {
     /// The wall clock, which runners also get.
     pub wall_clock: litebox_common_vm_abi::WallClock,
     pub events: &'static dyn Events,
-    /// The launch every root process starts with: its credential and presentation map, which
+    /// The security every root process starts with: its credential and presentation map, which
     /// the kernel's host front end builds from its trusted channel (e.g., its command line).
-    pub root_launch: Launch,
+    pub root_security: RootSecurity,
 }
 
 /// Batches of frames the source thread frees between polls.
@@ -249,8 +249,8 @@ struct BrokerState {
     fs: Arc<dyn FileService>,
     /// Their job.
     job: Arc<Job>,
-    /// See [`Config::root_launch`].
-    root_launch: Launch,
+    /// See [`Config::root_security`].
+    root_security: RootSecurity,
     platform: &'static VmKernel,
     stdio: Arc<ConsoleStdio>,
     timers: Arc<KernelTimers>,
@@ -353,7 +353,7 @@ impl Broker {
             pid_namespace,
             fs,
             job,
-            root_launch: config.root_launch,
+            root_security: config.root_security,
             platform: config.platform,
             stdio,
             timers,
@@ -1265,7 +1265,7 @@ impl BrokerState {
             &self.job,
             default_host_names(),
             None,
-            self.root_launch.clone(),
+            self.root_security.clone(),
         )
     }
 }

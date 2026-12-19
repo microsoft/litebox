@@ -2185,7 +2185,6 @@ fn test_broker_with_policy(
         )),
         key_bytes: Arc::default(),
         system_keys: spin::Once::new(),
-        next_credential_version: core::sync::atomic::AtomicU64::new(1),
         next_pid_namespace_id: core::sync::atomic::AtomicU64::new(1),
         next_procfs_id: core::sync::atomic::AtomicU64::new(1),
         pid_namespaces: Arc::new(AtomicUsize::new(0)),
@@ -2215,7 +2214,7 @@ fn test_broker_with_policy(
         fs: Arc::new(crate::fs::UnsupportedFileService),
         job: crate::job::Job::new(None),
         host_names: litebox_broker_protocol::process::HostNames::default(),
-        launch: crate::test_support::test_launch(),
+        root_security: crate::test_support::test_root_security(),
     }
 }
 

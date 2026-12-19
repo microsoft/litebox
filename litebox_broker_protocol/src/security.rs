@@ -20,7 +20,6 @@ mod term;
 #[cfg(test)]
 mod tests;
 
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use bitflags::bitflags;
@@ -34,11 +33,12 @@ use crate::{ProcessId, ThreadId};
 
 /// Most principals a term's `binding` may hold (Linux `NGROUPS_MAX`).
 ///
-/// Loading a launch and every commit check the bound, and a term's release relies on it.
+/// A root's initial security and every commit check the bound, and a term's release relies on
+/// it.
 pub const MAX_BINDING: usize = 65_536;
 
-/// Most slots a credential holds, and so the most an [`ActAs`] can name.
-pub const MAX_SLOTS: usize = 8;
+/// Most subjects a credential holds, and so the most an [`ActAs`] can name.
+pub const MAX_SUBJECTS: usize = 8;
 
 /// Most bytes of a credential's [`Credential::native`] data.
 ///
@@ -46,7 +46,7 @@ pub const MAX_SLOTS: usize = 8;
 /// small fields, so a page bounds it while keeping every credential copy cheap.
 pub const MAX_NATIVE_SIZE: usize = 4096;
 
-/// Most bytes of a launch's [`Launch::presentation`] map.
+/// Most bytes of a root's [`RootSecurity::presentation`] map.
 ///
 /// The map tells a guest how to present its principals, such as which domains hold its user
 /// and group ids; a page leaves ample room while bounding what every process keeps a copy of.
@@ -63,11 +63,11 @@ pub const MAX_CREDENTIAL_SIZE: u32 =
 
 /// Most ids a credential's sets and lists hold in total, summed over every domain of each
 /// (an `AllBut` part's excluded ids included): room for [`MAX_BINDING`] in each of the term's
-/// three sets and its binding, and in each slot's two lists.
+/// three sets and its binding, and in each subject's two lists.
 ///
 /// The encoding stores a shared id list once, so its size does not bound the decoded value;
 /// this does, so that decoding a payload never expands it by more than a few megabytes.
-pub const MAX_CREDENTIAL_IDS: usize = (4 + 2 * MAX_SLOTS) * MAX_BINDING;
+pub const MAX_CREDENTIAL_IDS: usize = (4 + 2 * MAX_SUBJECTS) * MAX_BINDING;
 
 /// An opaque principal domain, registered by the deployment.
 ///
@@ -128,8 +128,8 @@ impl Principal {
 /// domain but some, as root's choices of owner and group do.
 ///
 /// Ids are grouped by domain, as in [`PrincipalSet`], so operations mixing lists and sets proceed
-/// one domain at a time, and the credential encoding stores each id list once however many slots
-/// share it.
+/// one domain at a time, and the credential encoding stores each id list once however many
+/// subjects share it.
 ///
 /// The list is kept canonical: domains ascend, and each domain has a non-empty, strictly
 /// ascending list of ids, so equal lists compare equal and their operations are linear merges.
@@ -233,7 +233,7 @@ bitflags! {
     }
 }
 
-/// One acting identity, held in a slot of a broker-held credential.
+/// One identity a broker-held credential acts as.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Subject {
     /// Default owner for new objects; the subject always holds it.
@@ -248,19 +248,19 @@ pub struct Subject {
     pub privileges: Privileges,
 }
 
-/// The bound on what a credential may become, which admits every slot of the credential.
+/// The bound on what a credential may become, which admits every subject of the credential.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Term {
-    /// Owner choices: each slot acts as one owner at a time.
+    /// Owner choices: each subject acts as one owner at a time.
     pub owners: PrincipalSet,
-    /// Group choices: each slot acts as one group at a time.
+    /// Group choices: each subject acts as one group at a time.
     pub groups: PrincipalSet,
     /// Memberships that may grant access.
     pub grantable: PrincipalSet,
-    /// Memberships no slot may drop, since deny entries may name them. A binding membership
+    /// Memberships no subject may drop, since deny entries may name them. A binding membership
     /// outside `grantable` is deny-only. Holds at most [`MAX_BINDING`] principals.
     pub binding: PrincipalList,
-    /// Privileges any slot may hold.
+    /// Privileges any subject may hold.
     pub privileges: Privileges,
     /// Forbids elevation at exec (Linux `no_new_privs`).
     pub no_elevation: bool,
@@ -269,8 +269,8 @@ pub struct Term {
 wire_enum! {
     /// A refused security-model value.
     ///
-    /// The broker refuses a launch or a credential commit with one of these; a refusal names
-    /// what the launch or commit asked for, not a transport or broker failure.
+    /// The broker refuses a root's initial security or a credential commit with one of these;
+    /// a refusal names what the root or commit asked for, not a transport or broker failure.
     #[derive(Clone, Copy, Debug, Error, PartialEq, Eq, Hash)]
     #[non_exhaustive]
     pub enum SecurityError {
@@ -280,14 +280,15 @@ wire_enum! {
         /// A term, subject or user names the reserved `UNMAPPED` domain.
         #[error("term, subject or user names the UNMAPPED domain")]
         NamesUnmapped,
-        /// A credential holds no slot, or more than [`MAX_SLOTS`].
-        #[error("credential holds no slot or more than MAX_SLOTS")]
-        SlotCount,
-        /// A credential's term does not admit one of its slots.
-        #[error("credential term does not admit a slot")]
+        /// A credential holds no subject, or more than [`MAX_SUBJECTS`]; or a root's initial
+        /// credential holds other than exactly one.
+        #[error("credential holds no subject, more than MAX_SUBJECTS, or a root's not exactly one")]
+        SubjectCount,
+        /// A credential's term does not admit one of its subjects.
+        #[error("credential term does not admit a subject")]
         NotAdmitted,
-        /// A slot of a credential with a user does not hold the user.
-        #[error("credential slot does not hold the user")]
+        /// A subject of a credential with a user does not hold the user.
+        #[error("credential subject does not hold the user")]
         UserNotHeld,
         /// A credential's term does not offer its user as an owner choice, or cannot grant it.
         #[error("credential term does not offer the user")]
@@ -301,8 +302,8 @@ wire_enum! {
         /// A credential's native data exceeds [`MAX_NATIVE_SIZE`].
         #[error("credential native data exceeds MAX_NATIVE_SIZE")]
         NativeTooLarge,
-        /// A launch's presentation map exceeds [`MAX_PRESENTATION_SIZE`].
-        #[error("launch presentation exceeds MAX_PRESENTATION_SIZE")]
+        /// A root's presentation map exceeds [`MAX_PRESENTATION_SIZE`].
+        #[error("root presentation exceeds MAX_PRESENTATION_SIZE")]
         PresentationTooLarge,
         /// A credential's encoding exceeds [`MAX_CREDENTIAL_SIZE`], or its sets and lists
         /// hold more than [`MAX_CREDENTIAL_IDS`] ids.
@@ -337,51 +338,39 @@ pub enum CredentialCodecError {
     OutOfMemory,
 }
 
-/// A broker-held credential: the slots a thread acts as and the term that bounds them.
+/// A broker-held credential: the subjects a thread acts as and the term that bounds them.
 ///
-/// A valid credential (see [`Credential::validate`]) holds between one and [`MAX_SLOTS`] slots,
-/// each of which its term admits.
+/// A valid credential (see [`Credential::validate`]) holds between one and [`MAX_SUBJECTS`]
+/// subjects, each of which its term admits.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Credential {
-    /// A principal fixed for the credential's life (an NT token's user), if any: every slot
+    /// A principal fixed for the credential's life (an NT token's user), if any: every subject
     /// holds it, and the term offers it as an owner and includes it in `grantable`.
     pub user: Option<Principal>,
     /// The bound on what the credential may become.
     pub term: Term,
-    /// The acting identities, by slot index.
-    pub slots: Vec<Subject>,
+    /// The identities the credential acts as, which requests name by index.
+    pub subjects: Vec<Subject>,
     /// Opaque guest data, at most [`MAX_NATIVE_SIZE`] bytes, that the broker stores and copies
     /// but never decides on.
     pub native: Vec<u8>,
 }
 
-/// A root process's initial credential and presentation map, which its host's trusted launch
-/// channel supplies.
+/// A root process's initial security: the credential its initial thread holds and the
+/// presentation map every process it starts receives. Its host's trusted launch channel
+/// supplies it.
 ///
-/// The root's initial thread holds a credential with this term, user and native data, and the
-/// subject as its only slot.
+/// A valid root security (see [`RootSecurity::validate`]) holds a valid credential with exactly
+/// one subject.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Launch {
-    /// The initial credential's term.
-    pub term: Term,
-    /// The initial credential's slot 0.
-    pub subject: Subject,
-    /// The initial credential's user.
-    pub user: Option<Principal>,
-    /// The initial credential's native data.
-    pub native: Vec<u8>,
+pub struct RootSecurity {
+    /// The credential the root's initial thread holds.
+    pub credential: Credential,
     /// Opaque bytes, at most [`MAX_PRESENTATION_SIZE`], that tell the guest how to present its
-    /// principals. The broker never interprets them: every process of the launch receives them
-    /// unchanged when it connects.
+    /// principals. The broker never interprets them: every process the root starts receives
+    /// them unchanged when it connects.
     pub presentation: Vec<u8>,
 }
-
-/// The version of one credential state.
-///
-/// The broker takes versions from one increasing counter, so a version never names two states:
-/// a commit names the version it read, and takes effect only if the holder still has it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CredentialVersion(pub u64);
 
 wire_enum! {
     /// Which holders a credential commit changes.
@@ -424,98 +413,71 @@ wire_struct! {
 }
 
 wire_struct! {
-    /// Request to replace a credential holder's credential, if it still has the version read.
+    /// Request to replace a credential holder's credential.
     ///
-    /// If the proposal is valid on its own but the holder has another version, the broker writes
-    /// the current credential's encoding at the start of the buffer instead, so a buffer of
-    /// [`MAX_CREDENTIAL_SIZE`] bytes always suffices.
+    /// The broker checks the new credential against the holder's credential when the commit
+    /// takes effect (see [`Credential::validate_change`]), not against one the caller read
+    /// earlier, so a caller that computes the new credential from a read serializes its own
+    /// changes to that credential.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct CommitCredentialRequest {
         /// The holder to change.
         pub holder: CredentialRef,
-        /// The version the change is based on.
-        pub version: CredentialVersion,
         /// Which holders the change applies to.
         pub scope: CommitScope,
         /// Byte length of the new credential's encoding at the start of the buffer.
         pub length: u32,
-        /// Holds the new credential, and receives the current one on a conflict.
+        /// Holds the new credential.
         pub buffer: SharedBufferSequence,
     }
 }
 
 wire_struct! {
-    /// A credential the broker wrote into a request's shared buffer.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct CredentialSnapshot {
-        /// The credential's version.
-        pub version: CredentialVersion,
-        /// Byte length of its encoding at the start of the buffer.
-        pub length: u32,
-    }
-}
-
-/// Why the broker did not commit a credential change.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CommitRejection {
-    /// The holder no longer has the version the commit named.
-    Conflict {
-        /// The holder's current version.
-        version: CredentialVersion,
-        /// The holder's current credential, for the caller to base a retry on. Boxed, so a
-        /// rejection, which callers pass up, stays small.
-        credential: Box<Credential>,
-    },
-    /// The model refuses the change.
-    Refused(SecurityError),
-}
-
-wire_struct! {
-    /// A non-empty set of credential slot indices, each below [`MAX_SLOTS`].
+    /// A non-empty set of credential subject indices, each below [`MAX_SUBJECTS`].
     ///
-    /// There is no default slot, so the set is never empty.
+    /// There is no default subject, so the set is never empty.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub struct SlotSet {
+    pub struct SubjectSet {
         bits: u8,
     }
     validate |value| value.bits != 0
 }
 
-const _: () = assert!(MAX_SLOTS <= u8::BITS as usize);
+const _: () = assert!(MAX_SUBJECTS <= u8::BITS as usize);
 
-impl SlotSet {
-    /// The set holding only `index`, if it is below [`MAX_SLOTS`].
+impl SubjectSet {
+    /// The set holding only `index`, if it is below [`MAX_SUBJECTS`].
     pub const fn single(index: usize) -> Option<Self> {
-        if index < MAX_SLOTS {
+        if index < MAX_SUBJECTS {
             Some(Self { bits: 1 << index })
         } else {
             None
         }
     }
 
-    /// The set whose bit `i` names slot `i`, if any bit is set.
+    /// The set whose bit `i` names subject `i`, if any bit is set.
     pub const fn from_bits(bits: u8) -> Option<Self> {
         if bits == 0 { None } else { Some(Self { bits }) }
     }
 
-    /// The bit mask, whose bit `i` names slot `i`.
+    /// The bit mask, whose bit `i` names subject `i`.
     pub const fn bits(self) -> u8 {
         self.bits
     }
 
-    /// Whether the set names slot `index`.
+    /// Whether the set names subject `index`.
     pub const fn contains(self, index: usize) -> bool {
-        index < MAX_SLOTS && self.bits & (1 << index) != 0
+        index < MAX_SUBJECTS && self.bits & (1 << index) != 0
     }
 
-    /// The named slot indices, ascending.
+    /// The named subject indices, ascending.
     pub fn iter(self) -> impl Iterator<Item = usize> {
-        (0..MAX_SLOTS).filter(move |&index| self.contains(index))
+        (0..MAX_SUBJECTS).filter(move |&index| self.contains(index))
     }
 }
 
 wire_struct! {
-    /// The credential and slots a request acts as.
+    /// The credential and subjects a request acts as.
     ///
     /// A request names a holder in its own process; it never supplies the subject it acts as, and
     /// nothing is acted as by default.
@@ -523,9 +485,9 @@ wire_struct! {
     pub struct ActAs {
         /// The credential holder.
         pub credential: CredentialRef,
-        /// The slots of that credential the request acts as; the request succeeds iff one of them
-        /// alone satisfies the whole operation.
-        pub slots: SlotSet,
+        /// The subjects of that credential the request acts as; the request succeeds iff one of
+        /// them alone satisfies the whole operation.
+        pub subjects: SubjectSet,
     }
 }
 

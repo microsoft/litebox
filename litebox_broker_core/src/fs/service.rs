@@ -3497,7 +3497,7 @@ mod tests {
                 &broker.job,
                 broker.host_names.clone(),
                 None,
-                broker.launch.clone(),
+                broker.root_security.clone(),
             )
             .unwrap();
         let user = FileUser::ROOT;
@@ -3664,7 +3664,7 @@ mod tests {
                     &broker.job,
                     broker.host_names.clone(),
                     None,
-                    broker.launch.clone(),
+                    broker.root_security.clone(),
                 )
                 .unwrap();
             let transferred = owner
@@ -3727,7 +3727,7 @@ mod tests {
                     &broker.job,
                     broker.host_names.clone(),
                     None,
-                    broker.launch.clone(),
+                    broker.root_security.clone(),
                 )
                 .unwrap()
         };
@@ -3819,7 +3819,7 @@ mod tests {
                     &broker.job,
                     broker.host_names.clone(),
                     None,
-                    broker.launch.clone(),
+                    broker.root_security.clone(),
                 )
                 .unwrap();
             process.complete_start().unwrap();
@@ -3958,7 +3958,7 @@ mod tests {
                 &broker.job,
                 broker.host_names.clone(),
                 None,
-                broker.launch.clone(),
+                broker.root_security.clone(),
             )
             .unwrap();
         let [

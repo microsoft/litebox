@@ -1,20 +1,20 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! Launches of POSIX guests: the initial credential and presentation map a host front end hands
-//! the broker for a guest's first process, which runs as POSIX ids.
+//! The root security of POSIX guests: the initial credential and presentation map a host front
+//! end hands the broker for a guest's first process, which runs as POSIX ids.
 //!
-//! Only trusted launch channels (host front ends) build launches. The broker never interprets the
-//! presentation map; POSIX shims can decode it with [`PosixDomains::decode`].
+//! Only trusted launch channels (host front ends) build root security. The broker never
+//! interprets the presentation map; POSIX shims can decode it with [`PosixDomains::decode`].
 
 use alloc::vec::Vec;
 
 use litebox_broker_protocol::security::{
-    DomainId, Launch, Principal, PrincipalList, PrincipalSet, Privileges, SecurityError, Subject,
-    Term,
+    Credential, DomainId, Principal, PrincipalList, PrincipalSet, Privileges, RootSecurity,
+    SecurityError, Subject, Term,
 };
 
-/// The POSIX guest whose encoding a launch follows.
+/// The POSIX guest whose encoding a root's security follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GuestFlavor {
     /// A Linux guest.
@@ -59,9 +59,9 @@ const PRESENTATION_VERSION: u8 = 1;
 const PRESENTATION_LEN: usize = 1 + 2 * size_of::<u32>();
 
 impl PosixDomains {
-    /// The user domain a launch uses unless its channel names another.
+    /// The user domain a root uses unless its launch channel names another.
     pub const DEFAULT_USER: DomainId = DomainId(1);
-    /// The group domain a launch uses unless its channel names another.
+    /// The group domain a root uses unless its launch channel names another.
     pub const DEFAULT_GROUP: DomainId = DomainId(2);
     /// The default user and group domains.
     pub const DEFAULT: Self = Self {
@@ -103,7 +103,7 @@ impl PosixDomains {
         Principal::new(self.group, gid)
     }
 
-    /// Encodes the domains as a launch's presentation map.
+    /// Encodes the domains as a root's presentation map.
     #[must_use]
     pub fn encode(self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(PRESENTATION_LEN);
@@ -147,61 +147,61 @@ pub enum PresentationError {
     Malformed,
 }
 
-/// The uid a launch runs as unless its channel names one.
+/// The uid a POSIX root runs as unless its launch channel names one.
 pub const DEFAULT_UID: u32 = 1000;
-/// The gid a launch runs as unless its channel names one.
+/// The gid a POSIX root runs as unless its launch channel names one.
 pub const DEFAULT_GID: u32 = 1000;
 
-/// The most distinct supplementary groups a launch holds, Linux's `NGROUPS_MAX`.
+/// The most distinct supplementary groups a POSIX root holds, Linux's `NGROUPS_MAX`.
 pub const MAX_GROUPS: usize = 65_536;
 
-/// Error building a POSIX launch.
+/// Error building a POSIX root's security.
 #[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
-pub enum PosixLaunchError {
+pub enum PosixRootSecurityError {
     /// The uid, the gid or a supplementary group is `u32::MAX`, `(uid_t)-1`, which names no one.
     #[error("the id {0} is reserved")]
     ReservedId(u32),
-    /// The launch has more than [`MAX_GROUPS`] distinct supplementary groups.
+    /// The root has more than [`MAX_GROUPS`] distinct supplementary groups.
     #[error("more than {MAX_GROUPS} supplementary groups")]
     TooManyGroups,
-    /// The broker's model refuses the launch.
+    /// The broker's model refuses the root's security.
     #[error(transparent)]
     Refused(#[from] SecurityError),
 }
 
-/// Builds the launch of a guest's first process, running as `uid` and `gid` with the
+/// Builds the security of a guest's first process, running as `uid` and `gid` with the
 /// supplementary groups `groups`, in any order and possibly repeated, as `flavor` encodes them in
 /// `domains`.
 ///
-/// The launch's subject has `uid` as its owner, `gid` as its group, and `groups` as its
+/// The credential's one subject has `uid` as its owner, `gid` as its group, and `groups` as its
 /// identities. Its term offers only `uid` as owner and `gid` as group, has `groups` as both its
 /// grantable and binding memberships, so the subject can drop no group, and holds no privileges.
 /// For uid 0, the subject holds the guest root's privileges (see
 /// [`GuestFlavor::root_privileges`]), and the term offers every id of each domain, lets it hold
-/// any group and drop every group, and holds root's privileges. The launch has no user and no
-/// native data; its presentation map encodes `domains`.
+/// any group and drop every group, and holds root's privileges. The credential has no user and
+/// no native data; the presentation map encodes `domains`.
 ///
 /// # Errors
 ///
-/// Returns [`PosixLaunchError::ReservedId`] if any id is `u32::MAX`,
-/// [`PosixLaunchError::TooManyGroups`] for more than [`MAX_GROUPS`] distinct groups, whatever the
-/// uid, and [`PosixLaunchError::Refused`] if the model refuses the launch.
-pub fn posix_launch(
+/// Returns [`PosixRootSecurityError::ReservedId`] if any id is `u32::MAX`,
+/// [`PosixRootSecurityError::TooManyGroups`] for more than [`MAX_GROUPS`] distinct groups,
+/// whatever the uid, and [`PosixRootSecurityError::Refused`] if the model refuses the result.
+pub fn posix_root_security(
     flavor: GuestFlavor,
     domains: PosixDomains,
     uid: u32,
     gid: u32,
     groups: &[u32],
-) -> Result<Launch, PosixLaunchError> {
+) -> Result<RootSecurity, PosixRootSecurityError> {
     if let Some(&id) = [uid, gid].iter().chain(groups).find(|&&id| id == u32::MAX) {
-        return Err(PosixLaunchError::ReservedId(id));
+        return Err(PosixRootSecurityError::ReservedId(id));
     }
     let groups: PrincipalList = groups
         .iter()
         .map(|&gid| domains.group_principal(gid))
         .collect();
     if groups.len() > MAX_GROUPS {
-        return Err(PosixLaunchError::TooManyGroups);
+        return Err(PosixRootSecurityError::TooManyGroups);
     }
     let root = uid == 0;
     let privileges = if root {
@@ -231,33 +231,35 @@ pub fn posix_launch(
             no_elevation: false,
         }
     };
-    let launch = Launch {
-        term,
-        subject: Subject {
-            owner: domains.user_principal(uid),
-            group: domains.group_principal(gid),
-            identities: groups,
-            deny_only: PrincipalList::new(),
-            privileges,
+    let security = RootSecurity {
+        credential: Credential {
+            user: None,
+            term,
+            subjects: alloc::vec![Subject {
+                owner: domains.user_principal(uid),
+                group: domains.group_principal(gid),
+                identities: groups,
+                deny_only: PrincipalList::new(),
+                privileges,
+            }],
+            native: Vec::new(),
         },
-        user: None,
-        native: Vec::new(),
         presentation: domains.encode(),
     };
-    launch.validate()?;
-    Ok(launch)
+    security.validate()?;
+    Ok(security)
 }
 
-/// The launch of a guest's first process whose channel names no ids: [`DEFAULT_UID`] and
-/// [`DEFAULT_GID`], with no supplementary groups, in the default domains.
+/// The security of a guest's first process whose launch channel names no ids: [`DEFAULT_UID`]
+/// and [`DEFAULT_GID`], with no supplementary groups, in the default domains.
 ///
 /// # Panics
 ///
-/// Never panics in practice: the default launch is valid.
+/// Never panics in practice: the default root security is valid.
 #[must_use]
-pub fn default_posix_launch(flavor: GuestFlavor) -> Launch {
-    posix_launch(flavor, PosixDomains::DEFAULT, DEFAULT_UID, DEFAULT_GID, &[])
-        .expect("the default POSIX launch is valid")
+pub fn default_posix_root_security(flavor: GuestFlavor) -> RootSecurity {
+    posix_root_security(flavor, PosixDomains::DEFAULT, DEFAULT_UID, DEFAULT_GID, &[])
+        .expect("the default POSIX root security is valid")
 }
 
 #[cfg(test)]
@@ -266,13 +268,22 @@ mod tests {
     use alloc::vec::Vec;
 
     use litebox_broker_protocol::security::{
-        DomainId, MAX_BINDING, PrincipalList, PrincipalSet, Privileges,
+        Credential, DomainId, MAX_BINDING, PrincipalList, PrincipalSet, Privileges,
     };
 
     use super::{
-        GuestFlavor, MAX_GROUPS, PosixDomains, PosixLaunchError, PresentationError,
-        default_posix_launch, posix_launch,
+        GuestFlavor, MAX_GROUPS, PosixDomains, PosixRootSecurityError, PresentationError,
+        default_posix_root_security, posix_root_security,
     };
+
+    /// The credential of a valid Linux root security, and its one subject.
+    fn linux_credential(domains: PosixDomains, uid: u32, gid: u32, groups: &[u32]) -> Credential {
+        let credential = posix_root_security(GuestFlavor::Linux, domains, uid, gid, groups)
+            .unwrap()
+            .credential;
+        assert_eq!(credential.subjects.len(), 1);
+        credential
+    }
 
     const DOMAINS: PosixDomains = PosixDomains::DEFAULT;
 
@@ -283,92 +294,98 @@ mod tests {
     #[test]
     fn non_root_term_offers_only_its_ids() {
         // Group 0 makes no root.
-        let launch = posix_launch(GuestFlavor::Linux, DOMAINS, 1000, 0, &[20, 10, 20]).unwrap();
+        let credential = linux_credential(DOMAINS, 1000, 0, &[20, 10, 20]);
+        let (term, subject) = (&credential.term, &credential.subjects[0]);
         let groups = group_list(&[10, 20]);
-        assert_eq!(launch.subject.owner, DOMAINS.user_principal(1000));
-        assert_eq!(launch.subject.group, DOMAINS.group_principal(0));
-        assert_eq!(launch.subject.identities, groups);
-        assert!(launch.subject.deny_only.is_empty());
-        assert_eq!(launch.subject.privileges, Privileges::empty());
+        assert_eq!(subject.owner, DOMAINS.user_principal(1000));
+        assert_eq!(subject.group, DOMAINS.group_principal(0));
+        assert_eq!(subject.identities, groups);
+        assert!(subject.deny_only.is_empty());
+        assert_eq!(subject.privileges, Privileges::empty());
         assert_eq!(
-            launch.term.owners,
+            term.owners,
             PrincipalSet::principal(DOMAINS.user_principal(1000))
         );
         assert_eq!(
-            launch.term.groups,
+            term.groups,
             PrincipalSet::principal(DOMAINS.group_principal(0))
         );
         assert_eq!(
-            launch.term.grantable,
+            term.grantable,
             PrincipalSet::listed(DOMAINS.group(), [10, 20])
         );
-        assert_eq!(launch.term.binding, groups);
-        assert_eq!(launch.term.privileges, Privileges::empty());
-        assert!(!launch.term.no_elevation);
-        assert_eq!(launch.user, None);
-        assert_eq!(launch.native, Vec::<u8>::new());
+        assert_eq!(term.binding, groups);
+        assert_eq!(term.privileges, Privileges::empty());
+        assert!(!term.no_elevation);
+        assert_eq!(credential.user, None);
+        assert_eq!(credential.native, Vec::<u8>::new());
     }
 
     #[test]
     fn root_term_offers_whole_domains_and_root_privileges() {
-        let launch = posix_launch(GuestFlavor::Linux, DOMAINS, 0, 5, &[4]).unwrap();
+        let credential = linux_credential(DOMAINS, 0, 5, &[4]);
+        let (term, subject) = (&credential.term, &credential.subjects[0]);
         let linux_root = GuestFlavor::Linux.root_privileges();
-        assert_eq!(launch.subject.owner, DOMAINS.user_principal(0));
-        assert_eq!(launch.subject.group, DOMAINS.group_principal(5));
-        assert_eq!(launch.subject.identities, group_list(&[4]));
-        assert_eq!(launch.subject.privileges, linux_root);
-        assert_eq!(launch.term.owners, PrincipalSet::all_of(DOMAINS.user()));
-        assert_eq!(launch.term.groups, PrincipalSet::all_of(DOMAINS.group()));
-        assert_eq!(launch.term.grantable, PrincipalSet::all_of(DOMAINS.group()));
-        assert!(launch.term.binding.is_empty());
-        assert_eq!(launch.term.privileges, linux_root);
-        assert!(!launch.term.no_elevation);
+        assert_eq!(subject.owner, DOMAINS.user_principal(0));
+        assert_eq!(subject.group, DOMAINS.group_principal(5));
+        assert_eq!(subject.identities, group_list(&[4]));
+        assert_eq!(subject.privileges, linux_root);
+        assert_eq!(term.owners, PrincipalSet::all_of(DOMAINS.user()));
+        assert_eq!(term.groups, PrincipalSet::all_of(DOMAINS.group()));
+        assert_eq!(term.grantable, PrincipalSet::all_of(DOMAINS.group()));
+        assert!(term.binding.is_empty());
+        assert_eq!(term.privileges, linux_root);
+        assert!(!term.no_elevation);
 
-        let macos = posix_launch(GuestFlavor::MacOs, DOMAINS, 0, 0, &[]).unwrap();
+        let macos = posix_root_security(GuestFlavor::MacOs, DOMAINS, 0, 0, &[])
+            .unwrap()
+            .credential;
         assert_eq!(macos.term.privileges, GuestFlavor::MacOs.root_privileges());
-        assert_eq!(macos.subject.privileges, macos.term.privileges);
+        assert_eq!(macos.subjects[0].privileges, macos.term.privileges);
         // Without uid 0 the flavors agree.
         assert_eq!(
-            default_posix_launch(GuestFlavor::MacOs),
-            default_posix_launch(GuestFlavor::Linux)
+            default_posix_root_security(GuestFlavor::MacOs),
+            default_posix_root_security(GuestFlavor::Linux)
         );
     }
 
     #[test]
-    fn launch_holds_up_to_max_binding_groups() {
+    fn root_security_holds_up_to_max_binding_groups() {
         let groups: Vec<u32> = (0..u32::try_from(MAX_BINDING).unwrap()).collect();
-        let launch = posix_launch(GuestFlavor::Linux, DOMAINS, 1000, 1000, &groups).unwrap();
-        assert_eq!(launch.term.binding.len(), MAX_BINDING);
+        let credential = linux_credential(DOMAINS, 1000, 1000, &groups);
+        assert_eq!(credential.term.binding.len(), MAX_BINDING);
 
         // Root binds no group, but holds no more groups than anyone else.
-        let root = posix_launch(GuestFlavor::Linux, DOMAINS, 0, 0, &groups).unwrap();
-        assert_eq!(root.subject.identities.len(), MAX_GROUPS);
+        let root = linux_credential(DOMAINS, 0, 0, &groups);
+        assert_eq!(root.subjects[0].identities.len(), MAX_GROUPS);
         // Repeats count once.
         let repeated: Vec<u32> = groups.iter().chain(&[0]).copied().collect();
-        assert!(posix_launch(GuestFlavor::Linux, DOMAINS, 1000, 1000, &repeated).is_ok());
+        assert!(posix_root_security(GuestFlavor::Linux, DOMAINS, 1000, 1000, &repeated).is_ok());
         let too_many: Vec<u32> = (0..=u32::try_from(MAX_GROUPS).unwrap()).collect();
         for uid in [1000, 0] {
             assert_eq!(
-                posix_launch(GuestFlavor::Linux, DOMAINS, uid, 1000, &too_many),
-                Err(PosixLaunchError::TooManyGroups)
+                posix_root_security(GuestFlavor::Linux, DOMAINS, uid, 1000, &too_many),
+                Err(PosixRootSecurityError::TooManyGroups)
             );
         }
     }
 
     #[test]
-    fn launch_refuses_the_reserved_id() {
+    fn root_security_refuses_the_reserved_id() {
         for (uid, gid, groups) in [
             (u32::MAX, 0, &[][..]),
             (0, u32::MAX, &[]),
             (1000, 1000, &[4, u32::MAX]),
         ] {
             assert_eq!(
-                posix_launch(GuestFlavor::Linux, DOMAINS, uid, gid, groups),
-                Err(PosixLaunchError::ReservedId(u32::MAX))
+                posix_root_security(GuestFlavor::Linux, DOMAINS, uid, gid, groups),
+                Err(PosixRootSecurityError::ReservedId(u32::MAX))
             );
         }
         let highest = u32::MAX - 1;
-        assert!(posix_launch(GuestFlavor::Linux, DOMAINS, highest, highest, &[highest]).is_ok());
+        assert!(
+            posix_root_security(GuestFlavor::Linux, DOMAINS, highest, highest, &[highest]).is_ok()
+        );
     }
 
     #[test]
@@ -377,14 +394,13 @@ mod tests {
         assert_eq!(PosixDomains::new(DomainId::UNMAPPED, DomainId(3)), None);
         assert_eq!(PosixDomains::new(DomainId(3), DomainId::UNMAPPED), None);
         let domains = PosixDomains::new(DomainId(7), DomainId(3)).unwrap();
-        let launch = posix_launch(GuestFlavor::Linux, domains, 5, 6, &[8]).unwrap();
-        assert_eq!(launch.subject.owner.domain, DomainId(7));
-        assert_eq!(launch.subject.group.domain, DomainId(3));
-        assert_eq!(launch.subject.identities.ids(DomainId(3)), [8]);
-        assert_eq!(PosixDomains::decode(&launch.presentation), Ok(domains));
-        let root = posix_launch(GuestFlavor::Linux, domains, 0, 0, &[])
-            .unwrap()
-            .term;
+        let security = posix_root_security(GuestFlavor::Linux, domains, 5, 6, &[8]).unwrap();
+        let subject = &security.credential.subjects[0];
+        assert_eq!(subject.owner.domain, DomainId(7));
+        assert_eq!(subject.group.domain, DomainId(3));
+        assert_eq!(subject.identities.ids(DomainId(3)), [8]);
+        assert_eq!(PosixDomains::decode(&security.presentation), Ok(domains));
+        let root = linux_credential(domains, 0, 0, &[]).term;
         assert_eq!(root.owners, PrincipalSet::all_of(DomainId(7)));
         assert_eq!(root.groups, PrincipalSet::all_of(DomainId(3)));
         assert_eq!(root.grantable, PrincipalSet::all_of(DomainId(3)));

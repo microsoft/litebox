@@ -4,139 +4,86 @@
 //! Broker-held credentials.
 //!
 //! Every broker thread holds a credential object. A new thread shares its creator's object, and
-//! a pending child's initial thread holds a copy, a new object with the same credential. Each
-//! object state has a [`CredentialVersion`] from one broker-wide counter, so a version never
-//! names two states: every new object and every change in place takes a fresh one. A commit
-//! names the version it read and takes effect only if the holder still has it.
+//! a pending child's initial thread holds a copy, a new object with the same credential. A
+//! commit is checked against the holder's credential under its object's lock, so no other
+//! change lands between the check and the commit.
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU64, Ordering};
 
-use litebox_broker_protocol::security::{Credential, CredentialVersion, SecurityError};
+use litebox_broker_protocol::security::{Credential, SecurityError};
 use spin::Mutex;
-
-use crate::{BrokerCore, BrokerError, Result};
-
-/// One state of a credential object: its version and the credential it holds.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HeldCredential {
-    /// The state's version.
-    pub version: CredentialVersion,
-    /// The credential.
-    pub credential: Arc<Credential>,
-}
-
-/// Why a credential commit did not take effect.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CommitError {
-    /// The holder no longer has the version the commit names; it holds this state instead.
-    Conflict(HeldCredential),
-    /// The broker refuses the new credential.
-    Refused(SecurityError),
-}
 
 /// A credential object, which one or more threads hold.
 ///
 /// No other lock is taken while its lock is held.
 pub(crate) struct CredentialObject {
-    state: Mutex<HeldCredential>,
+    credential: Mutex<Arc<Credential>>,
 }
 
 impl CredentialObject {
-    /// Creates an object holding `credential` at a fresh version.
-    pub(crate) fn new(core: &BrokerCore, credential: Arc<Credential>) -> Result<Arc<Self>> {
-        Ok(Self::with_state(HeldCredential {
-            version: core.allocate_credential_version()?,
-            credential,
-        }))
-    }
-
-    /// Creates an object in state `state`, whose version no other object has.
-    pub(crate) fn with_state(state: HeldCredential) -> Arc<Self> {
+    /// Creates an object holding `credential`.
+    pub(crate) fn new(credential: Arc<Credential>) -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(state),
+            credential: Mutex::new(credential),
         })
     }
 
-    /// Returns the object's current state.
-    pub(crate) fn held(&self) -> HeldCredential {
-        self.state.lock().clone()
+    /// Returns the credential the object holds.
+    pub(crate) fn credential(&self) -> Arc<Credential> {
+        Arc::clone(&self.credential.lock())
     }
 
-    /// Creates a new object holding this one's current credential at a fresh version.
-    pub(crate) fn copy(&self, core: &BrokerCore) -> Result<Arc<Self>> {
-        let credential = Arc::clone(&self.state.lock().credential);
-        Self::new(core, credential)
+    /// Creates a new object holding this one's current credential.
+    pub(crate) fn copy(&self) -> Arc<Self> {
+        Self::new(self.credential())
     }
 
-    /// Replaces this object's state with `next` if it still has version `expected`, and
-    /// otherwise returns its current state.
-    pub(crate) fn replace(
-        &self,
-        expected: CredentialVersion,
-        next: HeldCredential,
-    ) -> core::result::Result<(), HeldCredential> {
-        let mut state = self.state.lock();
-        if state.version != expected {
-            return Err(state.clone());
-        }
-        *state = next;
+    /// Replaces this object's credential with `next` if the broker accepts it as a change from
+    /// the current one (see [`Credential::validate_change`]).
+    pub(crate) fn replace(&self, next: Credential) -> Result<(), SecurityError> {
+        let mut current = self.credential.lock();
+        next.validate_change(&current)?;
+        *current = Arc::new(next);
         Ok(())
     }
 
-    /// Moves `slot` to a new object in state `next` if its current object still has version
-    /// `expected`, and otherwise returns that object's current state. The current object stays
-    /// locked until `slot` has moved, so no change in place lands between the check and the move.
-    pub(crate) fn move_slot(
-        slot: &mut Arc<Self>,
-        expected: CredentialVersion,
-        next: HeldCredential,
-    ) -> core::result::Result<(), HeldCredential> {
-        let object = Arc::clone(slot);
-        let state = object.state.lock();
-        if state.version != expected {
-            return Err(state.clone());
-        }
-        *slot = Self::with_state(next);
-        drop(state);
+    /// Points `held` at a new object holding `next` if the broker accepts it as a change from
+    /// the credential `held`'s current object holds (see [`Credential::validate_change`]). That
+    /// object stays locked until `held` points at the new one, so no change in place lands
+    /// between the check and the move.
+    pub(crate) fn repoint(held: &mut Arc<Self>, next: Credential) -> Result<(), SecurityError> {
+        let object = Arc::clone(held);
+        let current = object.credential.lock();
+        next.validate_change(&current)?;
+        *held = Self::new(Arc::new(next));
+        drop(current);
         Ok(())
     }
-}
-
-/// Takes the next credential version from `next`, the core's counter, which starts at 1.
-/// Fails rather than wrapping, so no version is ever reused.
-pub(crate) fn allocate_version(next: &AtomicU64) -> Result<CredentialVersion> {
-    next.try_update(Ordering::Relaxed, Ordering::Relaxed, |version| {
-        version.checked_add(1)
-    })
-    .map(CredentialVersion)
-    .map_err(|_| BrokerError::ResourceExhausted)
 }
 
 #[cfg(test)]
 mod tests {
     use alloc::sync::Arc;
     use alloc::vec;
-    use core::sync::atomic::{AtomicU64, Ordering};
+    use core::sync::atomic::Ordering;
 
     use litebox_broker_protocol::process::AllocateChildRequest;
     use litebox_broker_protocol::security::{
-        CommitScope, Credential, CredentialRef, CredentialVersion, DomainId, Launch, Principal,
-        PrincipalSet, SecurityError, Subject,
+        CommitScope, Credential, CredentialRef, DomainId, Principal, PrincipalSet, RootSecurity,
+        SecurityError, Subject,
     };
     use litebox_broker_protocol::{ProcessId, ThreadId};
 
-    use super::{CommitError, CredentialObject, HeldCredential, allocate_version};
     use crate::process::BrokerProcess;
-    use crate::test_support::{TestBroker, TestBrokerBuilder, test_launch};
+    use crate::test_support::{TestBroker, TestBrokerBuilder, test_root_security};
     use crate::{BrokerError, CallerCredential, ObjectRights, PolicyEngine};
 
-    fn broker_with_launch(launch: Launch) -> TestBroker {
+    fn broker_with_root_security(root_security: RootSecurity) -> TestBroker {
         TestBrokerBuilder::new(
             PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
                 .with_process_duplication_enabled(true),
         )
-        .with_launch(launch)
+        .with_root_security(root_security)
         .build()
         .unwrap()
     }
@@ -161,69 +108,66 @@ mod tests {
             .process_id
     }
 
-    /// Returns `held`'s credential with native data `native`: a change no term
-    /// restricts, since no decision reads `native`.
-    fn with_native(held: &HeldCredential, native: u8) -> Credential {
+    /// Returns `held` with native data `native`: a change no term restricts,
+    /// since no decision reads `native`.
+    fn with_native(held: &Credential, native: u8) -> Credential {
         Credential {
             native: vec![native],
-            ..Credential::clone(&held.credential)
+            ..held.clone()
         }
     }
 
-    /// Commits `credential` to `holder` of `process` at the version it holds.
+    /// Commits `credential` to `holder` of `process`.
     fn commit(
         process: &BrokerProcess,
         holder: CredentialRef,
         scope: CommitScope,
         credential: Credential,
-    ) -> core::result::Result<CredentialVersion, CommitError> {
-        let version = process.read_credential(holder).unwrap().version;
+    ) -> core::result::Result<(), SecurityError> {
         process
-            .commit_credential(holder, version, scope, credential)
+            .commit_credential(holder, scope, credential)
             .unwrap()
     }
 
     #[test]
-    fn root_holds_its_launch_credential_and_presentation() {
-        let launch = Launch {
-            native: vec![7],
-            presentation: vec![1, 2, 3],
-            ..test_launch()
-        };
-        let broker = broker_with_launch(launch.clone());
+    fn root_holds_its_initial_credential_and_presentation() {
+        let mut root_security = test_root_security();
+        root_security.credential.native = vec![7];
+        root_security.presentation = vec![1, 2, 3];
+        let broker = broker_with_root_security(root_security.clone());
         let root = started_root(&broker);
 
         let held = root
             .read_credential(thread(root.initial_thread_id()))
             .unwrap();
-        assert_eq!(*held.credential, launch.clone().into_parts().0);
-        assert_eq!(root.presentation(), launch.presentation);
+        assert_eq!(*held, root_security.credential);
+        assert_eq!(root.presentation(), root_security.presentation);
 
         // Every child gets the presentation unchanged.
         let child = allocate_child(&root, root.initial_thread_id());
         let child = root.take_child_process(child).unwrap();
-        assert_eq!(child.presentation(), launch.presentation);
+        assert_eq!(child.presentation(), root_security.presentation);
     }
 
     #[test]
-    fn invalid_launch_creates_no_process() {
+    fn invalid_root_security_creates_no_process() {
         let stranger = Principal::new(DomainId(2), 9);
-        let broker = broker_with_launch(Launch {
-            subject: Subject::new(Principal::new(DomainId(1), 1), stranger),
-            ..test_launch()
-        });
+        let mut root_security = test_root_security();
+        root_security.credential.subjects[0] =
+            Subject::new(Principal::new(DomainId(1), 1), stranger);
+        let broker = broker_with_root_security(root_security);
         assert_eq!(
             broker
                 .create_process(CallerCredential::Unauthenticated)
                 .err(),
-            Some(BrokerError::InvalidLaunch(SecurityError::NotAdmitted))
+            Some(BrokerError::InvalidRootSecurity(SecurityError::NotAdmitted))
         );
         assert_eq!(broker.core.live_processes.load(Ordering::Relaxed), 0);
     }
 
     #[test]
     fn threads_and_children_take_their_creators_credential() {
-        let broker = broker_with_launch(test_launch());
+        let broker = broker_with_root_security(test_root_security());
         let root = started_root(&broker);
         let initial = root.initial_thread_id();
         let first = root.create_thread(initial).unwrap();
@@ -244,10 +188,8 @@ mod tests {
         assert_eq!(root.read_credential(thread(second)), Ok(committed.clone()));
         let child = allocate_child(&root, first);
         assert_eq!(
-            root.read_credential(CredentialRef::PendingChild(child))
-                .unwrap()
-                .credential,
-            committed.credential
+            root.read_credential(CredentialRef::PendingChild(child)),
+            Ok(committed)
         );
 
         // A thread names only threads of its own process as creators.
@@ -265,13 +207,13 @@ mod tests {
 
     #[test]
     fn holder_commit_leaves_other_holders_their_credential() {
-        let broker = broker_with_launch(test_launch());
+        let broker = broker_with_root_security(test_root_security());
         let root = started_root(&broker);
         let initial = root.initial_thread_id();
         let sibling = root.create_thread(initial).unwrap();
         let before = root.read_credential(thread(initial)).unwrap();
 
-        let version = commit(
+        commit(
             &root,
             thread(sibling),
             CommitScope::Holder,
@@ -281,30 +223,28 @@ mod tests {
 
         assert_eq!(root.read_credential(thread(initial)), Ok(before.clone()));
         let after = root.read_credential(thread(sibling)).unwrap();
-        assert_eq!(after.version, version);
-        assert_eq!(*after.credential, with_native(&before, 1));
+        assert_eq!(*after, with_native(&before, 1));
         // The holder's new object is its own: a shared commit through the
-        // initial thread no longer reaches it, and gets another version.
-        let shared = commit(
+        // initial thread no longer reaches it.
+        commit(
             &root,
             thread(initial),
             CommitScope::Shared,
             with_native(&before, 2),
         )
         .unwrap();
-        assert_ne!(shared, version);
         assert_eq!(root.read_credential(thread(sibling)), Ok(after));
     }
 
     #[test]
     fn shared_commit_changes_every_holder() {
-        let broker = broker_with_launch(test_launch());
+        let broker = broker_with_root_security(test_root_security());
         let root = started_root(&broker);
         let initial = root.initial_thread_id();
         let sibling = root.create_thread(initial).unwrap();
         let before = root.read_credential(thread(initial)).unwrap();
 
-        let version = commit(
+        commit(
             &root,
             thread(sibling),
             CommitScope::Shared,
@@ -313,118 +253,80 @@ mod tests {
         .unwrap();
 
         let after = root.read_credential(thread(initial)).unwrap();
-        assert_ne!(after.version, before.version);
-        assert_eq!(after.version, version);
-        assert_eq!(*after.credential, with_native(&before, 1));
+        assert_eq!(*after, with_native(&before, 1));
         assert_eq!(root.read_credential(thread(sibling)), Ok(after));
     }
 
     #[test]
-    fn stale_commit_conflicts_with_the_current_credential() {
-        let broker = broker_with_launch(test_launch());
-        let root = started_root(&broker);
-        let initial = root.initial_thread_id();
-        let stale = root.read_credential(thread(initial)).unwrap();
-        commit(
-            &root,
-            thread(initial),
-            CommitScope::Holder,
-            with_native(&stale, 1),
-        )
-        .unwrap();
-        let current = root.read_credential(thread(initial)).unwrap();
-
-        assert_eq!(
-            root.commit_credential(
-                thread(initial),
-                stale.version,
-                CommitScope::Holder,
-                with_native(&stale, 2)
-            ),
-            Ok(Err(CommitError::Conflict(current.clone())))
-        );
-        assert_eq!(root.read_credential(thread(initial)), Ok(current));
-    }
-
-    #[test]
     fn refused_commit_leaves_the_credential() {
-        let broker = broker_with_launch(test_launch());
+        let broker = broker_with_root_security(test_root_security());
         let root = started_root(&broker);
         let holder = thread(root.initial_thread_id());
         let held = root.read_credential(holder).unwrap();
-        let mut broader = Credential::clone(&held.credential);
+        let mut broader = Credential::clone(&held);
         broader.term.owners = PrincipalSet::all_of(DomainId(1));
 
-        assert_eq!(
-            root.commit_credential(holder, held.version, CommitScope::Holder, broader),
-            Ok(Err(CommitError::Refused(SecurityError::NotRestriction)))
-        );
-        assert_eq!(root.read_credential(holder), Ok(held));
+        for scope in [CommitScope::Holder, CommitScope::Shared] {
+            assert_eq!(
+                commit(&root, holder, scope, broader.clone()),
+                Err(SecurityError::NotRestriction)
+            );
+            assert_eq!(root.read_credential(holder), Ok(held.clone()));
+        }
     }
 
     #[test]
-    fn stale_version_neither_replaces_nor_moves() {
-        let launch = test_launch();
-        // Each state's contents differ, so a conflict cannot return the proposal.
-        let state = |version: u8| HeldCredential {
-            version: CredentialVersion(version.into()),
-            credential: Arc::new(Credential {
-                user: launch.user,
-                term: launch.term.clone(),
-                slots: vec![launch.subject.clone()],
-                native: vec![version],
-            }),
-        };
-        let object = CredentialObject::with_state(state(2));
+    fn commit_is_checked_against_the_current_credential() {
+        let broker = broker_with_root_security(test_root_security());
+        let root = started_root(&broker);
+        let initial = root.initial_thread_id();
+        let sibling = root.create_thread(initial).unwrap();
+        let stale = root.read_credential(thread(initial)).unwrap();
+        let mut narrowed = Credential::clone(&stale);
+        narrowed.term.no_elevation = true;
+        commit(
+            &root,
+            thread(sibling),
+            CommitScope::Shared,
+            narrowed.clone(),
+        )
+        .unwrap();
 
-        assert_eq!(
-            object.replace(CredentialVersion(1), state(3)),
-            Err(state(2))
-        );
-        assert_eq!(object.held(), state(2));
-        let mut slot = Arc::clone(&object);
-        assert_eq!(
-            CredentialObject::move_slot(&mut slot, CredentialVersion(1), state(3)),
-            Err(state(2))
-        );
-        assert!(Arc::ptr_eq(&slot, &object));
-        assert_eq!(object.held(), state(2));
-    }
-
-    #[test]
-    fn versions_run_out_rather_than_wrap() {
-        let next = AtomicU64::new(u64::MAX - 1);
-        assert_eq!(allocate_version(&next), Ok(CredentialVersion(u64::MAX - 1)));
-        assert_eq!(allocate_version(&next), Err(BrokerError::ResourceExhausted));
-        assert_eq!(allocate_version(&next), Err(BrokerError::ResourceExhausted));
+        // A change from the credential read earlier is a restriction of that
+        // one but would widen the one the object now holds.
+        for scope in [CommitScope::Holder, CommitScope::Shared] {
+            assert_eq!(
+                commit(&root, thread(initial), scope, with_native(&stale, 1)),
+                Err(SecurityError::NotRestriction)
+            );
+            assert_eq!(
+                root.read_credential(thread(initial)).as_deref(),
+                Ok(&narrowed)
+            );
+        }
     }
 
     #[test]
     fn pending_child_holds_an_independent_copy_only_its_creator_reaches() {
-        let broker = broker_with_launch(test_launch());
+        let broker = broker_with_root_security(test_root_security());
         let root = started_root(&broker);
         let initial = root.initial_thread_id();
         let parent = root.read_credential(thread(initial)).unwrap();
         let child = allocate_child(&root, initial);
         let pending = CredentialRef::PendingChild(child);
 
-        let copy = root.read_credential(pending).unwrap();
-        assert_eq!(copy.credential, parent.credential);
-        assert_ne!(copy.version, parent.version);
-        // Every copy is a new object with a version of its own.
-        let sibling = allocate_child(&root, initial);
-        let sibling_copy = root
-            .read_credential(CredentialRef::PendingChild(sibling))
-            .unwrap();
-        assert_ne!(sibling_copy.version, copy.version);
-        // Both scopes change only the copy.
+        assert_eq!(root.read_credential(pending), Ok(parent.clone()));
+        // Every copy is a new object: both scopes change only this one, not
+        // the creator's nor another pending child's.
+        let sibling = CredentialRef::PendingChild(allocate_child(&root, initial));
         for (scope, native) in [(CommitScope::Shared, 1), (CommitScope::Holder, 2)] {
             commit(&root, pending, scope, with_native(&parent, native)).unwrap();
             assert_eq!(
-                *root.read_credential(pending).unwrap().credential,
-                with_native(&parent, native)
+                root.read_credential(pending).as_deref(),
+                Ok(&with_native(&parent, native))
             );
             assert_eq!(root.read_credential(thread(initial)), Ok(parent.clone()));
+            assert_eq!(root.read_credential(sibling), Ok(parent.clone()));
         }
         let prepared = root.read_credential(pending).unwrap();
         // No other process reaches it.
@@ -453,7 +355,7 @@ mod tests {
 
     #[test]
     fn creating_thread_exit_discards_its_pending_children() {
-        let broker = broker_with_launch(test_launch());
+        let broker = broker_with_root_security(test_root_security());
         let root = started_root(&broker);
         let initial = root.initial_thread_id();
         let creator = root.create_thread(initial).unwrap();
@@ -482,7 +384,7 @@ mod tests {
 
     #[test]
     fn thread_takes_over_the_initial_thread() {
-        let broker = broker_with_launch(test_launch());
+        let broker = broker_with_root_security(test_root_security());
         let root = started_root(&broker);
         let initial = root.initial_thread_id();
         let taker = root.create_thread(initial).unwrap();
@@ -536,7 +438,7 @@ mod tests {
 
     #[test]
     fn take_over_needs_the_initial_thread_itself() {
-        let broker = broker_with_launch(test_launch());
+        let broker = broker_with_root_security(test_root_security());
         // The process, its initial thread and one more thread use every ID.
         *broker.pid_namespace.id_allocator.lock() = crate::id::IdAllocator::new(3).unwrap();
         let root = started_root(&broker);
@@ -570,7 +472,7 @@ mod tests {
 
     #[test]
     fn ending_process_refuses_credential_requests() {
-        let broker = broker_with_launch(test_launch());
+        let broker = broker_with_root_security(test_root_security());
         let root = started_root(&broker);
         let holder = thread(root.initial_thread_id());
         let held = root.read_credential(holder).unwrap();
@@ -579,12 +481,7 @@ mod tests {
 
         assert_eq!(root.read_credential(holder), Err(BrokerError::PeerClosed));
         assert_eq!(
-            root.commit_credential(
-                holder,
-                held.version,
-                CommitScope::Holder,
-                with_native(&held, 1),
-            ),
+            root.commit_credential(holder, CommitScope::Holder, with_native(&held, 1)),
             Err(BrokerError::PeerClosed)
         );
     }

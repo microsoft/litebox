@@ -16,7 +16,9 @@ use litebox_broker_protocol::fd::{FdIoMode, FdKind, FdResponse, GuestFd};
 use litebox_broker_protocol::fs::FileError;
 use litebox_broker_protocol::process::HostNames;
 use litebox_broker_protocol::readiness::ReadinessFlags;
-use litebox_broker_protocol::security::{DomainId, Launch, Principal, PrincipalSet, Subject, Term};
+use litebox_broker_protocol::security::{
+    Credential, DomainId, Principal, PrincipalSet, RootSecurity, Subject, Term,
+};
 use litebox_broker_protocol::socket::{ReceiveFlags, ReceiveFromFlags, SocketOutcome};
 use litebox_broker_protocol::terminal::{
     TerminalEvents, TerminalOperation, TerminalResponse, TerminalSettings, WindowSize,
@@ -109,25 +111,27 @@ pub struct TestBrokerBuilder {
     fs: Arc<dyn FileService>,
     lifecycle_sink: Option<Arc<dyn ProcessLifecycleSink>>,
     host_names: HostNames,
-    launch: Launch,
+    root_security: RootSecurity,
 }
 
-/// Returns the launch test roots get by default: one owner and one group, in
-/// different domains, with no privileges, user, native data or presentation
-/// map.
+/// Returns the security test roots start with by default: one owner and one
+/// group, in different domains, with no privileges, user, native data or
+/// presentation map.
 #[must_use]
-pub fn test_launch() -> Launch {
+pub fn test_root_security() -> RootSecurity {
     let owner = Principal::new(DomainId(1), 1);
     let group = Principal::new(DomainId(2), 1);
-    Launch {
-        term: Term {
-            owners: PrincipalSet::principal(owner),
-            groups: PrincipalSet::principal(group),
-            ..Term::default()
+    RootSecurity {
+        credential: Credential {
+            user: None,
+            term: Term {
+                owners: PrincipalSet::principal(owner),
+                groups: PrincipalSet::principal(group),
+                ..Term::default()
+            },
+            subjects: alloc::vec![Subject::new(owner, group)],
+            native: Vec::new(),
         },
-        subject: Subject::new(owner, group),
-        user: None,
-        native: Vec::new(),
         presentation: Vec::new(),
     }
 }
@@ -147,7 +151,7 @@ impl TestBrokerBuilder {
             fs: Arc::new(UnsupportedFileService),
             lifecycle_sink: None,
             host_names: HostNames::default(),
-            launch: test_launch(),
+            root_security: test_root_security(),
         }
     }
 
@@ -219,10 +223,11 @@ impl TestBrokerBuilder {
         self
     }
 
-    /// Sets the launch root processes start with, [`test_launch`] by default.
+    /// Sets the security root processes start with, [`test_root_security`] by
+    /// default.
     #[must_use]
-    pub fn with_launch(mut self, launch: Launch) -> Self {
-        self.launch = launch;
+    pub fn with_root_security(mut self, root_security: RootSecurity) -> Self {
+        self.root_security = root_security;
         self
     }
 
@@ -248,13 +253,13 @@ impl TestBrokerBuilder {
             fs: self.fs,
             job: Job::new(self.lifecycle_sink),
             host_names: self.host_names,
-            launch: self.launch,
+            root_security: self.root_security,
         })
     }
 }
 
 /// A broker core, and the PID namespace, file service, job, initial host
-/// names and launch of the root processes a test creates.
+/// names and security of the root processes a test creates.
 #[derive(Clone)]
 pub struct TestBroker {
     /// The core.
@@ -267,8 +272,8 @@ pub struct TestBroker {
     pub job: Arc<Job>,
     /// The host names each root starts with.
     pub host_names: HostNames,
-    /// The launch each root starts with.
-    pub launch: Launch,
+    /// The security each root starts with.
+    pub root_security: RootSecurity,
 }
 
 impl TestBroker {
@@ -295,12 +300,12 @@ impl TestBroker {
             &self.job,
             self.host_names.clone(),
             terminal,
-            self.launch.clone(),
+            self.root_security.clone(),
         )
     }
 
     /// Returns a broker on this core with this file service, host names and
-    /// launch, `pid_namespace` and a new job.
+    /// root security, `pid_namespace` and a new job.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn with_pid_namespace(&self, pid_namespace: Arc<PidNamespace>) -> Self {
@@ -310,7 +315,7 @@ impl TestBroker {
             fs: Arc::clone(&self.fs),
             job: Job::new(None),
             host_names: self.host_names.clone(),
-            launch: self.launch.clone(),
+            root_security: self.root_security.clone(),
         }
     }
 }
