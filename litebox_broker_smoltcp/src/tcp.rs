@@ -10,6 +10,18 @@
 //! on Linux (see [`Tcp::release_queued`]); the userland broker discards it
 //! when the process ends. A connection beyond the guest is one smoltcp
 //! socket on the Ethernet interface.
+//!
+//! A listener on a published port (see [`super::Publishing`]) also has a
+//! smoltcp socket listening for the device's clients (see
+//! [`Stack::serve_published`]). A client not of the sources is reset, as on
+//! the userland broker; a SYN beyond the backlog or the memory budget is
+//! dropped, as Linux drops it, as is a retransmitted one that the listening
+//! socket takes ahead of its client's socket. A client is accepted once
+//! connected; one whose handshake fails is dropped. As on the userland
+//! broker, a listener on a port the broker chose is published too, unlike a
+//! UDP socket. Unlike Linux, a connection in TIME-WAIT that smoltcp puts
+//! ahead of the listening socket drops a new SYN from its client's port
+//! until TIME-WAIT ends.
 
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
@@ -19,8 +31,9 @@ use core::sync::atomic::AtomicU32;
 use core::time::Duration;
 use litebox_broker_core::readiness::ReadinessRegistration;
 use litebox_broker_core::socket::{
-    GuestSocketBinding, GuestSourceLease, PlatformConnectError, PlatformSocketStatus,
-    PlatformStreamReceive, is_internal_socket_address, normalize_socket_destination,
+    GUEST_IPV4_ADDRESS, GuestSocketBinding, GuestSourceLease, PlatformConnectError,
+    PlatformSocketStatus, PlatformStreamReceive, is_internal_socket_address,
+    normalize_socket_destination,
 };
 use litebox_broker_core::{BrokerError, ProcessKey, Result as BrokerResult};
 use litebox_broker_protocol::ObjectHandle;
@@ -31,14 +44,20 @@ use litebox_broker_protocol::socket::{
 };
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 use smoltcp::iface::SocketHandle;
+use smoltcp::socket::AnySocket as _;
 use smoltcp::socket::tcp::{self, State};
 use smoltcp::storage::RingBuffer;
+use smoltcp::wire::IpListenEndpoint;
 
-use super::{CONNECT_TIMEOUT, Entry, Kind, Run, Sockets, Stack, socket_address, zeroed};
+use super::{
+    CLOSE_TIMEOUT, CONNECT_TIMEOUT, Closing, Entry, Kind, Run, Sockets, Stack, admits,
+    socket_address, zeroed,
+};
 
 /// The receive buffer, as Linux's default (`tcp_rmem`).
 const RECEIVE_BUFFER_SIZE: usize = 128 * 1024;
 const SEND_BUFFER_SIZE: usize = 64 * 1024;
+const SOCKET_BUFFERS: usize = RECEIVE_BUFFER_SIZE + SEND_BUFFER_SIZE;
 
 const KEEP_ALIVE_INTERVAL: smoltcp::time::Duration = smoltcp::time::Duration::from_secs(75);
 
@@ -117,29 +136,108 @@ enum Phase {
 
 struct Listener {
     backlog: usize,
-    /// Guest connections not yet accepted, oldest first.
+    /// Connections not yet accepted, oldest first.
     queue: VecDeque<Queued>,
+    /// On a published port, the smoltcp socket listening for the device's
+    /// clients: without buffers while the memory budget has no room for them,
+    /// so that it takes a SYN only to drop it.
+    external: Option<SocketHandle>,
 }
 
-/// A guest connection waiting at its listener.
+/// A connection waiting at its listener.
 pub(super) struct Queued {
-    pair: u64,
+    pending: Pending,
     /// The connecting process, which it counts against until accepted, or
-    /// until the process ends (see [`Tcp::release_queued`]).
+    /// until the process ends (see [`Tcp::release_queued`]); none for a
+    /// client.
     pub(super) process: Option<ProcessKey>,
     /// The destination it connected to: the accepted socket's address.
     local: SocketAddrV4,
     lease: GuestSourceLease,
 }
 
-/// Fails if the stack's memory budget (see `MAX_BUFFER_BYTES`), or memory,
-/// has no room for its buffers.
-fn new_socket(
-    sockets: &Sockets,
-    no_delay: bool,
-    keep_alive: bool,
-) -> BrokerResult<tcp::Socket<'static>> {
-    if sockets.room() < RECEIVE_BUFFER_SIZE + SEND_BUFFER_SIZE {
+enum Pending {
+    /// A guest connection's socket pair, whose end 1 the accepted socket
+    /// takes.
+    Guest(u64),
+    /// A client of a published port: its smoltcp socket, whether its
+    /// handshake completed, and when the stack last heard from it (see
+    /// [`Tcp::heard`]).
+    Client {
+        handle: SocketHandle,
+        connected: bool,
+        heard: Duration,
+    },
+}
+
+impl Queued {
+    /// Whether it may be accepted.
+    fn connected(&self) -> bool {
+        !matches!(
+            self.pending,
+            Pending::Client {
+                connected: false,
+                ..
+            }
+        )
+    }
+}
+
+impl Listener {
+    /// Follows its clients' handshakes: one that completed may be accepted;
+    /// one that failed (reset, which makes smoltcp's socket listen again, or
+    /// timed out) is dropped. Returns whether one was, freeing its buffers.
+    fn settle(&mut self, sockets: &mut Sockets) -> bool {
+        let mut dropped = false;
+        self.queue.retain_mut(|queued| {
+            let Pending::Client {
+                handle, connected, ..
+            } = &mut queued.pending
+            else {
+                return true;
+            };
+            if *connected {
+                return true;
+            }
+            let socket = sockets.tcp(*handle);
+            match socket.state() {
+                State::SynReceived => {}
+                State::Listen | State::Closed => {
+                    sockets.set.remove(*handle);
+                    dropped = true;
+                    return false;
+                }
+                _ => {
+                    *connected = true;
+                    // The handshake's timeout, until the accept arms the connection's.
+                    socket.set_timeout(None);
+                }
+            }
+            true
+        });
+        dropped
+    }
+}
+
+/// For a listener on a published port (see [`super::Publishing`]), the port.
+fn published_port(tcp: &Tcp, ports: &[u16]) -> Option<u16> {
+    let Phase::Listening(_) = tcp.phase else {
+        return None;
+    };
+    let port = tcp.local?.port();
+    let local = SocketAddrV4::new(GUEST_IPV4_ADDRESS, port);
+    (ports.contains(&port)
+        && tcp
+            .binding
+            .as_ref()
+            .is_some_and(|binding| binding.covers(local)))
+    .then_some(port)
+}
+
+/// Fails if the stack's memory budget (see `MAX_BUFFER_BYTES`), with `room`
+/// left, or memory, has no room for its buffers.
+fn new_socket(room: usize, no_delay: bool, keep_alive: bool) -> BrokerResult<tcp::Socket<'static>> {
+    if room < SOCKET_BUFFERS {
         return Err(BrokerError::OutOfMemory);
     }
     let mut socket = tcp::Socket::new(
@@ -231,6 +329,7 @@ impl Tcp {
                 self.phase = Phase::Listening(Listener {
                     backlog,
                     queue: VecDeque::new(),
+                    external: None,
                 });
             }
             Phase::Internal(..) | Phase::External(_) => {
@@ -250,7 +349,8 @@ impl Tcp {
                 .is_some_and(|binding| binding.covers(destination))
     }
 
-    /// For a listener: the guest connections waiting to be accepted.
+    /// For a listener: the connections waiting to be accepted, mid-handshake
+    /// clients too.
     pub(super) fn queued(&self) -> impl Iterator<Item = &Queued> {
         match &self.phase {
             Phase::Listening(listener) => Some(listener.queue.iter()),
@@ -279,7 +379,7 @@ impl Tcp {
     pub(super) fn discard_queued(&mut self, sockets: &mut Sockets, pair: u64) {
         if let Phase::Listening(listener) = &mut self.phase {
             listener.queue.retain(|queued| {
-                let dropped = queued.pair == pair;
+                let dropped = matches!(queued.pending, Pending::Guest(id) if id == pair);
                 if dropped {
                     sockets.close_pair(pair, 1, false);
                 }
@@ -291,7 +391,7 @@ impl Tcp {
     /// Follows the connection's progress; returns the readiness, and whether
     /// to republish it (a `WAITALL` peek may now complete).
     pub(super) fn update(&mut self, sockets: &mut Sockets, run: &Run) -> (ReadinessFlags, bool) {
-        match &self.phase {
+        match &mut self.phase {
             Phase::Unrealized => {
                 let flags = if matches!(self.status, SocketConnectionStatus::Failed(_)) {
                     ReadinessFlags::ERROR
@@ -301,14 +401,26 @@ impl Tcp {
                 (flags, false)
             }
             Phase::Listening(listener) => {
-                let flags = if listener.queue.is_empty() {
-                    ReadinessFlags::default()
-                } else {
+                for queued in &mut listener.queue {
+                    if let Pending::Client { handle, heard, .. } = &mut queued.pending
+                        && let socket = sockets.tcp(*handle)
+                        && let (Some(local), Some(remote)) =
+                            (socket.local_endpoint(), socket.remote_endpoint())
+                        && (run.heard)
+                            .binary_search(&(socket_address(local), socket_address(remote)))
+                            .is_ok()
+                    {
+                        *heard = run.now;
+                    }
+                }
+                let flags = if listener.queue.iter().any(Queued::connected) {
                     ReadinessFlags::READ
+                } else {
+                    ReadinessFlags::default()
                 };
                 (flags, false)
             }
-            &Phase::Internal(id, end) => {
+            &mut Phase::Internal(id, end) => {
                 let Ok(pair) = sockets.pair(id) else {
                     return (ReadinessFlags::default(), false);
                 };
@@ -320,7 +432,7 @@ impl Tcp {
                 let available = self.available(sockets);
                 self.readiness(available, writable)
             }
-            &Phase::External(handle) => self.update_external(sockets, handle, run),
+            &mut Phase::External(handle) => self.update_external(sockets, handle, run),
         }
     }
 
@@ -760,11 +872,7 @@ impl Tcp {
         }
         match self.phase {
             Phase::Unrealized => {}
-            Phase::Listening(listener) => {
-                for queued in listener.queue {
-                    stack.sockets.close_pair(queued.pair, 1, true);
-                }
-            }
+            Phase::Listening(listener) => stack.close_listener(listener),
             Phase::Internal(id, end) => {
                 let Ok(pair) = stack.sockets.pair(id) else {
                     return;
@@ -899,7 +1007,7 @@ impl Stack {
             return Ok(Err(SocketError::ConnectionRefused));
         }
         queue.queue.push_back(Queued {
-            pair,
+            pending: Pending::Guest(pair),
             process: Some(process),
             local: destination,
             lease,
@@ -926,7 +1034,7 @@ impl Stack {
         }
         let tcp = self.tcp_entry(id).ok_or(unchanged)?;
         let (no_delay, keep_alive) = (tcp.no_delay, tcp.keep_alive);
-        let mut socket = new_socket(&self.sockets, no_delay, keep_alive)
+        let mut socket = new_socket(self.sockets.room(), no_delay, keep_alive)
             .map_err(PlatformConnectError::PeerUnchanged)?;
         socket.set_timeout(Some(CONNECT_TIMEOUT.into()));
         let (interface, _) = self.ethernet.as_mut().ok_or(unchanged)?;
@@ -937,8 +1045,181 @@ impl Stack {
         Ok(Ok(Phase::External(self.sockets.set.add(socket))))
     }
 
-    /// The oldest guest connection queued at listener `id`, as a new socket
-    /// with `registration`.
+    /// Resets a listener's queued connections.
+    fn close_listener(&mut self, listener: Listener) {
+        for queued in listener.queue {
+            match queued.pending {
+                Pending::Guest(pair) => self.sockets.close_pair(pair, 1, true),
+                Pending::Client { handle, .. } => self.close_tcp(handle, true),
+            }
+        }
+        if let Some(handle) = listener.external {
+            self.sockets.set.remove(handle);
+        }
+    }
+
+    /// For each listener on a published port: settles its clients'
+    /// handshakes (see [`Listener::settle`]), queues the client its smoltcp
+    /// socket took, if any, unless refused (see the module's docs), and
+    /// listens anew, as the memory budget allows. Returns whether it dropped
+    /// a handshake.
+    pub(super) fn serve_published(&mut self) -> bool {
+        if self.publishing.tcp_ports.is_empty() {
+            return false;
+        }
+        let (mut dropped, mut handshaking) = (false, false);
+        // Those whose smoltcp socket took a client or lacks buffers, or that have none yet.
+        let mut unserved = Vec::new();
+        let Self {
+            entries,
+            sockets,
+            publishing,
+            ..
+        } = self;
+        for (&id, entry) in entries.iter_mut() {
+            let Kind::Tcp(tcp) = &mut entry.kind else {
+                continue;
+            };
+            let port = published_port(tcp, &publishing.tcp_ports);
+            let Phase::Listening(listener) = &mut tcp.phase else {
+                continue;
+            };
+            // A reset handshake's socket listens again: out of the queue before it takes a client.
+            dropped |= listener.settle(sockets);
+            handshaking |= !listener.queue.iter().all(Queued::connected);
+            if let Some(port) = port
+                && listener.external.is_none_or(|handle| {
+                    let socket = sockets.tcp(handle);
+                    socket.state() != State::Listen || socket.recv_capacity() == 0
+                })
+            {
+                unserved.push((id, port));
+            }
+        }
+        self.handshaking = handshaking;
+        if unserved.is_empty() {
+            return dropped;
+        }
+        let now = self.now();
+        let mut count = self.entries.len()
+            + (self.entries.values())
+                .map(|entry| match &entry.kind {
+                    Kind::Tcp(tcp) => tcp.queued().count(),
+                    Kind::Udp(_) => 0,
+                })
+                .sum::<usize>();
+        let Self {
+            entries,
+            sockets,
+            closing,
+            publishing,
+            max_sockets,
+            handshaking,
+            ..
+        } = self;
+        // What the pass takes of the memory budget; what it frees counts at the next.
+        let mut room = sockets.room();
+        for (id, port) in unserved {
+            let Some(Entry {
+                kind: Kind::Tcp(tcp),
+                ..
+            }) = entries.get_mut(&id)
+            else {
+                continue;
+            };
+            let Phase::Listening(listener) = &mut tcp.phase else {
+                continue;
+            };
+            let local = SocketAddrV4::new(GUEST_IPV4_ADDRESS, port);
+            let endpoint = IpListenEndpoint {
+                addr: Some(GUEST_IPV4_ADDRESS.into()),
+                port,
+            };
+            if let Some(handle) = listener.external
+                && sockets.tcp(handle).state() == State::Listen
+            {
+                // One without buffers gets them once the budget has room.
+                if sockets.tcp(handle).recv_capacity() != 0 || room < SOCKET_BUFFERS {
+                    continue;
+                }
+                sockets.set.remove(handle);
+            } else if let Some(handle) = listener.external {
+                let socket = sockets.tcp(handle);
+                let tuple = (socket.local_endpoint(), socket.remote_endpoint());
+                // smoltcp gives a segment to the first socket that takes it, which may be the
+                // listening socket, ahead of the client's own.
+                let retransmitted = (sockets.set.iter()).any(|(other, socket)| {
+                    other != handle
+                        && tcp::Socket::downcast(socket).is_some_and(|socket| {
+                            !matches!(socket.state(), State::Closed | State::TimeWait)
+                                && (socket.local_endpoint(), socket.remote_endpoint()) == tuple
+                        })
+                });
+                let socket = sockets.tcp(handle);
+                let client = (socket.remote_endpoint().map(socket_address))
+                    .filter(|&client| admits(&publishing.tcp_sources, client));
+                let takes_client = socket.recv_capacity() != 0
+                    && listener.queue.len() < listener.backlog
+                    && count < *max_sockets
+                    && listener.queue.try_reserve(1).is_ok();
+                match client {
+                    Some(client) if takes_client && !retransmitted => {
+                        listener.queue.push_back(Queued {
+                            pending: Pending::Client {
+                                handle,
+                                connected: false,
+                                heard: now,
+                            },
+                            process: None,
+                            local,
+                            lease: GuestSourceLease::external(client),
+                        });
+                        count += 1;
+                        // Its reset may come before the run ends.
+                        *handshaking = true;
+                    }
+                    // Dropped before it answers: the socket listens again, keeping its buffers
+                    // (a closed socket's listen forgets its connection).
+                    Some(_) => {
+                        socket.abort();
+                        socket
+                            .listen(endpoint)
+                            .expect("a closed socket listens on a nonzero port");
+                        continue;
+                    }
+                    None => {
+                        socket.abort();
+                        let deadline = now.saturating_add(CLOSE_TIMEOUT);
+                        closing.push(Closing {
+                            handle,
+                            deadline,
+                            refusal: true,
+                        });
+                    }
+                }
+            }
+            // Beyond the memory budget, a socket without buffers takes a SYN only to drop it.
+            let mut socket = match new_socket(room, tcp.no_delay, tcp.keep_alive) {
+                Ok(socket) => {
+                    room -= SOCKET_BUFFERS;
+                    socket
+                }
+                Err(_) => {
+                    tcp::Socket::new(RingBuffer::new(Vec::new()), RingBuffer::new(Vec::new()))
+                }
+            };
+            // As Linux gives up on a handshake.
+            socket.set_timeout(Some(CONNECT_TIMEOUT.into()));
+            socket
+                .listen(endpoint)
+                .expect("a new socket listens on a nonzero port");
+            listener.external = Some(sockets.set.add(socket));
+        }
+        dropped
+    }
+
+    /// The oldest connection queued at listener `id` that may be accepted, as
+    /// a new socket with `registration`.
     pub(super) fn accept_tcp(
         &mut self,
         id: u64,
@@ -952,18 +1233,29 @@ impl Stack {
         let Phase::Listening(queue) = &mut listener.phase else {
             return Ok(SocketOutcome::Failed(SocketError::InvalidArgument));
         };
-        let front = queue.queue.front().ok_or(BrokerError::WouldBlock)?;
+        let index = (queue.queue.iter())
+            .position(Queued::connected)
+            .ok_or(BrokerError::WouldBlock)?;
         // As on the userland broker: the accepted socket counts against the
         // listener's process, where the connection, if the process made it,
         // no longer counts as pending.
-        let own = usize::from(front.process == Some(process));
+        let own = usize::from(queue.queue[index].process == Some(process));
         if process_sockets + 1 - own > max_sockets_per_process {
             return Err(BrokerError::ResourceExhausted);
         }
-        let queued = queue.queue.pop_front().ok_or(BrokerError::Internal)?;
-        self.sockets.pair(queued.pair)?.queued_at = None;
+        let queued = queue.queue.remove(index).ok_or(BrokerError::Internal)?;
         let mut tcp = Tcp::new();
-        tcp.phase = Phase::Internal(queued.pair, 1);
+        tcp.phase = match queued.pending {
+            Pending::Guest(pair) => {
+                self.sockets.pair(pair)?.queued_at = None;
+                Phase::Internal(pair, 1)
+            }
+            Pending::Client { handle, heard, .. } => {
+                apply_options(self.sockets.tcp(handle), no_delay, keep_alive, false);
+                tcp.heard = heard;
+                Phase::External(handle)
+            }
+        };
         tcp.status = SocketConnectionStatus::Connected;
         tcp.local = Some(queued.local);
         tcp.no_delay = no_delay;
@@ -1006,9 +1298,7 @@ impl Stack {
                 else {
                     unreachable!("checked above");
                 };
-                for queued in listener.queue {
-                    self.sockets.close_pair(queued.pair, 1, true);
-                }
+                self.close_listener(listener);
                 return Ok(SocketOutcome::Completed(()));
             }
             ShutdownMode::Read => (true, false),

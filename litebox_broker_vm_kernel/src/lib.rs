@@ -16,7 +16,8 @@
 //! sockets are `litebox_broker_smoltcp`'s, which mediates their traffic:
 //! between runner processes directly, and, with the runner's [`Network`]
 //! device ([`Config::network`]), to the outside on smoltcp, as
-//! [`Config::socket_policy`] allows.
+//! [`Config::socket_policy`] allows, and from it, at [`Config::publishing`]'s
+//! ports.
 //! With the runner's socket device ([`Config::vsock`]), vsock sockets are
 //! [`litebox_broker_core::vsock_socket::transport`]'s; without it, they
 //! cannot be created. Readiness (e.g., of standard input, a timer's expiry,
@@ -44,18 +45,28 @@
 //!
 //! # `policy`
 //!
-//! The socket policy ([`policy::parse`]), a rule a line:
+//! The socket policy and the published ports ([`policy::parse`]), a rule a
+//! line:
 //!
 //! ```text
 //! egress tcp 10.0.2.100/32:7
 //! egress udp 10.0.2.3/32:53
+//! publish tcp 80
+//! ingress tcp 10.0.2.1/32
 //! ```
 //!
-//! `egress tcp|udp CIDR:PORT[-PORT]`, as the userland broker's
-//! `--allow-tcp-destination` and `--allow-udp-destination`, allows a
-//! destination beyond the guest network; at most
-//! [`litebox_broker_core::MAX_DESTINATION_RULES`] a protocol. Empty lines are
-//! ignored; others are rejected.
+//! - `egress tcp|udp CIDR:PORT[-PORT]`, as the userland broker's
+//!   `--allow-tcp-destination` and `--allow-udp-destination`, allows a
+//!   destination beyond the guest network; at most
+//!   [`litebox_broker_core::MAX_DESTINATION_RULES`] a protocol.
+//! - `publish tcp|udp PORT` publishes the guest port `PORT` to the network
+//!   device's clients, as the userland broker's `--publish` does a host
+//!   port's; the VMM forwards a host port to it.
+//! - `ingress tcp|udp CIDR`, as the userland broker's `--allow-tcp-source`
+//!   and `--allow-udp-source`, admits the published ports' clients from
+//!   `CIDR`, as the network device shows them.
+//!
+//! Empty lines are ignored; others are rejected.
 //!
 //! # `binds`
 //!
@@ -139,7 +150,7 @@ use litebox_platform_vm_kernel::preempt::KernelMutex;
 use litebox_platform_vm_kernel::{Instant, PinnedUserPages, VmKernel, cpu};
 
 use litebox_broker_core::vsock_socket::transport::{VsockTransport, VsockTransportProvider};
-use litebox_broker_smoltcp::{Network, SmoltcpSocketProvider};
+use litebox_broker_smoltcp::{Network, Publishing, SmoltcpSocketProvider};
 
 use memory::{PinnedControlRing, UserSharedMemory};
 use readiness::KernelReadiness;
@@ -187,6 +198,9 @@ pub struct Config {
     /// What sockets may reach: the guest network, and the destinations it
     /// allows beyond, through [`Self::network`] (see [`policy`]).
     pub socket_policy: SocketPolicy,
+    /// The guest ports that [`Self::network`]'s clients reach (see
+    /// [`policy`]).
+    pub publishing: Publishing,
     /// The socket device vsock sockets connect with the host on, if any.
     pub vsock: Option<Arc<dyn VsockTransport>>,
     /// Whether processes may start child processes (process duplication), as
@@ -276,6 +290,7 @@ impl Broker {
             providers::LIMITS.max_sockets_per_process,
             timers.clone(),
             config.network,
+            config.publishing,
             providers::random,
         ));
         let platform = config.platform;

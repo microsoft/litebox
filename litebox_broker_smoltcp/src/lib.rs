@@ -20,9 +20,9 @@
 //! - Between guest sockets (at `127.0.0.1` or [`GUEST_IPV4_ADDRESS`]):
 //!   within this provider, as the userland one does. A TCP connection is a
 //!   socket pair (see `socket_pair`), queued at its listener until
-//!   accepted; a datagram goes to the bound socket's queue. Listening
-//!   sockets are only here, as on other broker platforms: the guest is not
-//!   reachable from outside.
+//!   accepted; a datagram goes to the bound socket's queue.
+//! - From the device's clients, only at [`Publishing`]'s ports, as the
+//!   userland broker's published ports (see `tcp` and `udp`).
 //!
 //! The stack has no thread of its own: it runs when the broker does
 //! ([`SmoltcpSocketProvider::poll`], and after every socket operation), and
@@ -69,6 +69,31 @@ use spin::Mutex;
 
 use device::{Ethernet, Heard};
 use socket_pair::SocketPair;
+
+/// The guest ports that the network device's clients reach, and from which
+/// sources (as the device shows them), as the userland broker's `--publish`,
+/// `--allow-tcp-source` and `--allow-udp-source`; the device's other end
+/// (e.g., a VMM) forwards their host ports. A port is served while a guest
+/// socket listens on, or is bound to, it at [`GUEST_IPV4_ADDRESS`].
+#[derive(Clone, Debug, Default)]
+pub struct Publishing {
+    /// Guest ports.
+    pub tcp_ports: Vec<u16>,
+    /// Guest ports.
+    pub udp_ports: Vec<u16>,
+    /// The networks of the clients admitted to [`Self::tcp_ports`].
+    pub tcp_sources: Vec<litebox_broker_core::Ipv4Cidr>,
+    /// The networks of the clients admitted to [`Self::udp_ports`].
+    pub udp_sources: Vec<litebox_broker_core::Ipv4Cidr>,
+}
+
+fn admits(sources: &[litebox_broker_core::Ipv4Cidr], address: SocketAddrV4) -> bool {
+    let address = u32::from(*address.ip());
+    sources.iter().any(|source| {
+        let host_bits = u32::MAX.checked_shr(source.prefix_length().into());
+        address & !host_bits.unwrap_or(0) == u32::from_be_bytes(source.network().0)
+    })
+}
 
 /// The device the stack reaches beyond the guest through: an Ethernet one,
 /// e.g., `litebox_hal`'s `NetworkDevice`, or a TAP device. Frames exclude
@@ -153,19 +178,22 @@ impl SmoltcpSocketProvider {
     /// against their connecting processes'; unlike there, one whose process
     /// ended stays queued, as on Linux, counting only toward `max_sockets`
     /// (see `Tcp::release_queued`). Time is `timers`' clock. Sockets reach
-    /// beyond the guest through `network`, if any. `random` (e.g., a
-    /// CSPRNG) seeds the stack (e.g., for TCP initial sequence numbers), and
-    /// gives packets their identifications.
+    /// beyond the guest through `network`, if any, whose clients reach
+    /// `publishing`'s ports. `random` (e.g., a CSPRNG) seeds the stack (e.g.,
+    /// for TCP initial sequence numbers), and gives packets their
+    /// identifications.
     pub fn new(
         max_sockets: usize,
         max_sockets_per_process: usize,
         timers: Arc<dyn TimerProvider>,
         network: Option<&'static dyn Network>,
+        publishing: Publishing,
         random: fn() -> u64,
     ) -> Self {
         let stack = Stack::new(
             timers,
             network,
+            publishing,
             random,
             max_sockets,
             max_sockets_per_process,
@@ -354,6 +382,9 @@ struct Run<'a> {
 struct Closing {
     handle: SocketHandle,
     deadline: Duration,
+    /// It resets a client that a published port refused (see
+    /// `Stack::serve_published`).
+    refusal: bool,
 }
 
 struct Stack {
@@ -380,12 +411,17 @@ struct Stack {
     /// Readiness changes, published at the end of the run (see
     /// [`Shared::run`]).
     publications: Vec<Publication>,
+    publishing: Publishing,
+    /// Whether a client of a published port may be mid-handshake (see
+    /// [`Stack::serve_published`]).
+    handshaking: bool,
 }
 
 impl Stack {
     fn new(
         clock: Arc<dyn TimerProvider>,
         network: Option<&'static dyn Network>,
+        publishing: Publishing,
         random: fn() -> u64,
         max_sockets: usize,
         max_sockets_per_process: usize,
@@ -428,6 +464,8 @@ impl Stack {
             timed_out: Vec::new(),
             icmp: None,
             publications: Vec::new(),
+            publishing,
+            handshaking: false,
         }
     }
 
@@ -441,8 +479,8 @@ impl Stack {
                 raw::PacketBuffer::new(vec![raw::PacketMetadata::EMPTY; packets], vec![0; payload])
             };
             raw::Socket::new(
-                IpVersion::Ipv4,
-                IpProtocol::Icmp,
+                Some(IpVersion::Ipv4),
+                Some(IpProtocol::Icmp),
                 buffer(ICMP_PACKETS, ICMP_PAYLOAD),
                 buffer(1, 0),
             )
@@ -482,6 +520,7 @@ impl Stack {
             device.expire(at);
         }
         if self.has_network() {
+            self.serve_published();
             self.ingress_pending = self.receive(at) == MAX_FRAMES_PER_RUN;
             self.egress(at);
         }
@@ -491,7 +530,9 @@ impl Stack {
             .map_or_default(|(_, device)| device.take_sent_udp());
         sent_udp.sort_unstable();
         sent_udp.dedup();
-        if self.reap(now, &sent_udp) {
+        // A handshake times out as the stack sends.
+        let settled = self.serve_published();
+        if self.reap(now, &sent_udp) || settled {
             // Freeing buffer space won't trigger another poll.
             self.sift();
         }
@@ -561,7 +602,9 @@ impl Stack {
 
     /// How many frames it took, at most [`MAX_FRAMES_PER_RUN`]. Datagrams are
     /// sifted out as they come: a UDP socket's smoltcp queue holds only one
-    /// of the largest.
+    /// of the largest. After a SYN to a published port, or a segment there
+    /// while a client is mid-handshake, a listening socket that took a client
+    /// is replaced (see [`Stack::serve_published`]).
     fn receive(&mut self, at: smoltcp::time::Instant) -> usize {
         use smoltcp::iface::PollIngressSingleResult;
         let mut received = 0;
@@ -574,7 +617,14 @@ impl Stack {
                 break;
             }
             received += 1;
-            if device.take_datagram() {
+            let datagram = device.take_datagram();
+            let published = (device.take_segment()).is_some_and(|(port, syn)| {
+                (syn || self.handshaking) && self.publishing.tcp_ports.contains(&port)
+            });
+            if published {
+                self.serve_published();
+            }
+            if datagram {
                 self.sift();
             }
         }
@@ -587,11 +637,14 @@ impl Stack {
     fn sift(&mut self) {
         let mut room = self.sockets.room();
         let Self {
-            entries, sockets, ..
+            entries,
+            sockets,
+            publishing,
+            ..
         } = self;
         for entry in entries.values_mut() {
             if let Kind::Udp(udp) = &mut entry.kind {
-                udp.sift(sockets, &mut room);
+                udp.sift(sockets, publishing, &mut room);
             }
         }
         let Some(icmp) = self.icmp else {
@@ -633,7 +686,8 @@ impl Stack {
     }
 
     /// Returns whether any retired sockets were removed.
-    /// Beyond [`MAX_CLOSING`], resets the oldest, as Linux beyond
+    /// Beyond [`MAX_CLOSING`], drops refusals' resets first, as a refused
+    /// client sends its SYN again; then resets the oldest, as Linux beyond
     /// `tcp_max_orphans`, and removes them as the next run has sent that.
     /// `sent_udp` is [`Run::sent_udp`].
     fn reap(&mut self, now: Duration, sent_udp: &[u16]) -> bool {
@@ -674,7 +728,15 @@ impl Stack {
             }
             !ended
         });
-        let excess = self.closing.len().saturating_sub(MAX_CLOSING);
+        let mut excess = self.closing.len().saturating_sub(MAX_CLOSING);
+        self.closing.retain(|closing| {
+            let dropped = excess != 0 && closing.refusal;
+            if dropped {
+                sockets.set.remove(closing.handle);
+                excess -= 1;
+            }
+            !dropped
+        });
         let mut index = 0;
         self.closing.retain(|closing| {
             index += 1;
@@ -703,7 +765,11 @@ impl Stack {
             socket.close();
         }
         let deadline = self.now().saturating_add(CLOSE_TIMEOUT);
-        self.closing.push(Closing { handle, deadline });
+        self.closing.push(Closing {
+            handle,
+            deadline,
+            refusal: false,
+        });
     }
 
     /// Whether an external connection from `source` to `destination`

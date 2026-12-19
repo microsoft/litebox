@@ -57,6 +57,8 @@ pub(super) struct Ethernet {
     pub(super) heard: Heard,
     /// See [`Self::take_datagram`].
     datagram: bool,
+    /// See [`Self::take_segment`].
+    segment: Option<(u16, bool)>,
     output: Output,
 }
 
@@ -97,6 +99,7 @@ impl Ethernet {
             reassembled: Vec::new(),
             heard: Vec::new(),
             datagram: false,
+            segment: None,
             output: Output {
                 network,
                 mtu,
@@ -124,6 +127,12 @@ impl Ethernet {
     /// Whether a UDP or ICMP packet reached smoltcp since last asked.
     pub(super) fn take_datagram(&mut self) -> bool {
         core::mem::take(&mut self.datagram)
+    }
+
+    /// The destination port of the last TCP segment that reached smoltcp,
+    /// if one did since last asked, and whether it is a SYN.
+    pub(super) fn take_segment(&mut self) -> Option<(u16, bool)> {
+        self.segment.take()
     }
 
     /// UDP source ports transmitted since the last call.
@@ -186,8 +195,9 @@ impl phy::Device for Ethernet {
             && ethernet.ethertype() == EthernetProtocol::Ipv4
         {
             clamp_mss(ethernet.payload_mut(), true, self.output.mtu);
-            if let Some(connection) = tcp_connection(ethernet.payload_mut()) {
-                self.heard.push(connection);
+            if let Some((local, remote, syn)) = tcp_segment(ethernet.payload_mut()) {
+                self.heard.push((local, remote));
+                self.segment = Some((local.port(), syn));
             }
             if let Ok(ip) = Ipv4Packet::new_checked(ethernet.payload_mut()) {
                 self.datagram |= matches!(ip.next_header(), IpProtocol::Udp | IpProtocol::Icmp);
@@ -409,7 +419,7 @@ pub(super) fn admits(frame: &[u8], mac: EthernetAddress) -> bool {
 pub(super) type Heard = Vec<(SocketAddrV4, SocketAddrV4)>;
 
 /// The connection `packet` (IPv4) is a TCP segment for.
-fn tcp_connection(packet: &[u8]) -> Option<(SocketAddrV4, SocketAddrV4)> {
+fn tcp_segment(packet: &[u8]) -> Option<(SocketAddrV4, SocketAddrV4, bool)> {
     let ip = Ipv4Packet::new_checked(packet).ok()?;
     if ip.next_header() != IpProtocol::Tcp {
         return None;
@@ -418,6 +428,7 @@ fn tcp_connection(packet: &[u8]) -> Option<(SocketAddrV4, SocketAddrV4)> {
     Some((
         SocketAddrV4::new(ip.dst_addr(), tcp.dst_port()),
         SocketAddrV4::new(ip.src_addr(), tcp.src_port()),
+        tcp.syn(),
     ))
 }
 
