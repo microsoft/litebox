@@ -3,7 +3,8 @@
 
 //! Tests for the Windows userland runner.
 //!
-//! The C guests build in an x86-64 WSL distribution with GCC and glibc
+//! Set `LITEBOX_WINDOWS_GUESTS` to the output of `.github/tools/build_windows_guests.sh`.
+//! Otherwise the C guests build in an x86-64 WSL distribution with GCC and glibc
 //! development files (on Ubuntu: `sudo apt-get install gcc libc6-dev`).
 //! Set `LITEBOX_WSL_DISTRO` to override the default WSL distribution.
 //! The tests run the resulting guests through the native Windows runner.
@@ -834,11 +835,21 @@ enum GuestLinkage {
     Pie,
 }
 
-/// Builds the guest `name` in WSL and copies it and any runtime libraries to
+/// Returns the prebuilt guest or builds it in WSL with any runtime libraries in
 /// `CARGO_TARGET_TMPDIR/wsl-guests/<suite>/<name>/`.
 ///
 /// Tests that may run concurrently must not build the same `name` in the same `suite`.
 fn build_c_guest(name: &str, suite: &str, linkage: GuestLinkage) -> std::path::PathBuf {
+    if let Some(dir) = std::env::var_os("LITEBOX_WINDOWS_GUESTS") {
+        let guest = std::path::PathBuf::from(dir).join(name);
+        assert!(
+            guest.is_file(),
+            "missing prebuilt guest: {}",
+            guest.display()
+        );
+        return guest;
+    }
+
     let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap();
@@ -1014,7 +1025,7 @@ fn run_progs_with_process_duplication(
     )
 }
 
-/// Builds `programs` statically in WSL, then runs the first with `arguments` under a broker
+/// Gets the static `programs`, then runs the first with `arguments` under a broker
 /// started with `broker_arguments`, and returns its standard output. Each program is at
 /// `/bin/<program>.hooked`.
 fn run_progs_with_broker_arguments(
