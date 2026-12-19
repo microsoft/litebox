@@ -1,6 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: requires-broker = "the broker driver coordinates UDP delivery across socket namespaces"
+// litebox-test: skip-native = "needs arguments from its broker test"
+
 #include <arpa/inet.h>
 #include <assert.h>
 #include <poll.h>

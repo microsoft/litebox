@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: explicitly-driven-sweep-excluded = "the dedicated driver enables forking and checks the shared-futex result"
+
 // Checks that futexes in shared anonymous memory span a parent and its forked children, while
 // private futex operations on the same memory, and futexes in private memory, stay within each
 // process.

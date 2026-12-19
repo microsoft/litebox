@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: explicitly-driven-sweep-excluded = "the dedicated rewritten-guest test checks the signal-return trampoline"
+
 // AArch64 glibc supplies no restorer, and LiteBox has no vDSO, so LiteBox
 // supplies a trampoline that invokes rt_sigreturn to restore saved context.
 

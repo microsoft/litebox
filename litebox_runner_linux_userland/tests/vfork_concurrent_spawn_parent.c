@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: multiprocess
+
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>

@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: multiprocess
+
 // Checks `prctl(PR_SET_PDEATHSIG)` and `prctl(PR_GET_PDEATHSIG)`: invalid arguments, the signal
 // sent when the parent exits, and how fork, vfork and execve carry the setting. Usage:
 // parent_death_signal [exec-child SIGNAL]; an exec-child exits 0 if its setting is SIGNAL.

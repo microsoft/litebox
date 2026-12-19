@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: standalone
+
 // `fchdir` and the `*at` syscalls resolve relative paths against an open directory.
 
 #include "helpers.h"

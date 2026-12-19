@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: multiprocess
+
 // Checks passing descriptors over Unix sockets with `SCM_RIGHTS`, within a process and between
 // forked processes.
 

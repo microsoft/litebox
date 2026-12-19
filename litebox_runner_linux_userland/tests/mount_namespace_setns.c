@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: explicitly-driven-sweep-excluded = "the driver tests namespace joins with both root and unprivileged guest identities"
+
 // Checks joining a process's mount namespace with `setns(pidfd, CLONE_NEWNS)`, as a container's
 // exec processes join its init's.
 

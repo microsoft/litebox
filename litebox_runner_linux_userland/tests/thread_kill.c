@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: standalone
+
 // `tkill`, `tgkill`, and `pthread_kill` direct signals to sibling threads.
 
 #include "helpers.h"

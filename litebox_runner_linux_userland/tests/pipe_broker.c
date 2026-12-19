@@ -1,6 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: requires-broker = "the broker driver checks pipe behavior and counts forwarded closes"
+// litebox-test: skip-native = "Linux keeps a writer to a full pipe blocked until a reader frees a whole page; LiteBox wakes it after a 1-byte read"
+
 #define _GNU_SOURCE
 
 #include <errno.h>

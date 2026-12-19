@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: standalone
+
 // Linux lays out the initial argv and envp strings contiguously in ascending
 // order: argv[0], ..., argv[argc-1], envp[0], ..., envp[n-1]. Some programs
 // (e.g., those that rewrite their process title) rely on this.

@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: multiprocess-exec-child = "execs vfork_exec_child to check SIGCHLD notification and termination status"
+
 // A vfork child's termination signals its parent, whose `SIGCHLD` handler learns the child's
 // process ID, termination, and user, and interrupts the parent's `sigsuspend` or wait as on Linux.
 

@@ -1,6 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: requires-broker = "the broker driver starts a host TCP peer and supplies its port"
+// litebox-test: skip-native = "needs arguments from its broker test"
+
 #include <arpa/inet.h>
 #include <assert.h>
 #include <errno.h>

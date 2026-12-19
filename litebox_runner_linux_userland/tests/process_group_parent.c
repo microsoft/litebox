@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: multiprocess
+
 // Checks process groups and sessions across forked and vforked children.
 
 #define _GNU_SOURCE

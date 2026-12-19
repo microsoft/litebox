@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: explicitly-driven-sweep-excluded = "the AArch64 driver compares guest hardware capabilities with the host's"
+
 // Reports the guest's AT_HWCAP/AT_HWCAP2 and checks that FPCR control bits (RMode, plus those of
 // the offered FP16, AFP, and EBF16 features) survive a syscall and a signal whose handler
 // clobbers FPCR.

@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: multiprocess
+
 // Checks RLIMIT_FSIZE: writes stop at the limit, then fail with EFBIG and SIGXFSZ, as do extending
 // truncations, while shrinking and non-regular files are unaffected.
 

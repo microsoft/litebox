@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: standalone
+
 // Tests: an alarm reaches the process's remaining thread after its main thread
 // exited with pthread_exit, as Linux delivers a process's signal to a thread
 // still running.

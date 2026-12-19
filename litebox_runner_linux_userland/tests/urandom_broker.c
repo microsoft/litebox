@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: requires-broker = "the broker driver supplies a deterministic random provider and its expected byte"
+
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>

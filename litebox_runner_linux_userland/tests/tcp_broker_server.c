@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: requires-broker = "the broker driver connects a host client to the guest's TCP listener"
+
 #define _GNU_SOURCE
 
 #include <arpa/inet.h>

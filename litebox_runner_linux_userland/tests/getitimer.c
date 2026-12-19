@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: standalone
+
 // Tests: getitimer happy path + cross-syscall observation (alarm sets the
 // ITIMER_REAL state that getitimer reads back) and error branches.
 // Goes through syscall(SYS_getitimer, ...) to exercise the raw kernel surface

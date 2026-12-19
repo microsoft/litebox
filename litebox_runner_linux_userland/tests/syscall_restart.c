@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: standalone
+
 // Tests: restarting blocking syscalls interrupted by a signal handler. A read
 // restarts only if the handler has SA_RESTART, while poll and socket calls with
 // a timeout (SO_RCVTIMEO) fail with EINTR regardless. See `man 7 signal`.

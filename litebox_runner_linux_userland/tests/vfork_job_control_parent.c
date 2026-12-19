@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: explicitly-driven-sweep-excluded = "the dedicated driver stages an interactive shell and its commands"
+
 // Runs an interactive shell, which vforks its commands into their own foreground groups, on a
 // pseudo-terminal that controls its session.
 

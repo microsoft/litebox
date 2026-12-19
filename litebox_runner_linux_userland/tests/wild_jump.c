@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: standalone
+
 // An unreadable fault PC must reach the guest handler after gate probing.
 #include "helpers.h"
 #include <signal.h>

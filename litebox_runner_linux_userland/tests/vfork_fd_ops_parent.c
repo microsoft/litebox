@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: multiprocess-exec-child = "spawns vfork_exec_child to check file actions and descriptor isolation"
+
 // `posix_spawn` file actions change only the child's descriptor table, which then transfers through
 // `execve`. A vfork child that exits without `execve` changes only its own descriptors and working
 // directory, and its descriptors close when the parent resumes.

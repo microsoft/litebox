@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: multiprocess-exec-child = "execs vfork_exec_child to check SIGCHLD inheritance and automatic reaping"
+
 // Ignoring `SIGCHLD`, or setting `SA_NOCLDWAIT`, has vfork children reaped automatically, including
 // live ones when the disposition changes; a program started with `SIGCHLD` ignored keeps it, while
 // `execve` clears `SA_NOCLDWAIT`.

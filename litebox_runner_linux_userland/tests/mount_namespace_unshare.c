@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: explicitly-driven-sweep-excluded = "the driver tests unshare with both root and unprivileged guest identities"
+
 // Checks what `unshare -m` does: `unshare(CLONE_NEWNS)`, then making every mount private.
 
 #include "helpers.h"

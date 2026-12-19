@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: multiprocess
+
 // A forked child shares its parent's `flock` ownership through the open file description they
 // share, while a fresh open of the file conflicts with it, on both a writable filesystem and
 // LiteBox's read-only program image.

@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: multiprocess-exec-child = "spawns vfork_exec_child with pipes for stdin and stdout"
+
 // A spawned child shares pipes with its parent: the parent reads the child's stdout until the
 // child's exit closes it, each waits for the other to drain or fill a pipe, the child's stdin shares
 // its status flags with the parent's end, and the child's exit wakes a parent blocked writing a

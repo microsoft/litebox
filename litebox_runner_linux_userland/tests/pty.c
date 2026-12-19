@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: standalone
+
 // Pseudo-terminal pairs: `/dev/ptmx`, `/dev/pts`, and their ioctls.
 
 #define _GNU_SOURCE

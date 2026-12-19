@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: explicitly-driven-sweep-excluded = "the dedicated broker driver checks shared mappings on a guest-mounted tmpfs"
+
 // Checks that a file of a tmpfs that the guest mounts maps shared, as the root's files do.
 
 #include "helpers.h"

@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: multiprocess
+
 // Checks the dumpable and no_new_privs flags of `prctl`: their defaults, invalid arguments, and
 // how threads, fork, vfork and execve carry them. Like Linux, dumpable belongs to the process and
 // a vfork child shares its parent's, while no_new_privs belongs to each thread and can't be

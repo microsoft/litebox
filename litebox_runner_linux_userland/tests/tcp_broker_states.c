@@ -1,6 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: requires-broker = "the broker driver supplies host peers for TCP connection-state checks"
+// litebox-test: skip-native = "needs arguments from its broker test"
+
 // Checks how TCP sockets that are not, or are no longer, connected report
 // readiness, receives, sends, connects, and pending errors.
 

@@ -1,6 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: requires-broker = "the broker driver supplies the UDP echo peer and its port"
+// litebox-test: skip-native = "needs arguments from its broker test"
+
 #define _GNU_SOURCE
 
 #include <arpa/inet.h>

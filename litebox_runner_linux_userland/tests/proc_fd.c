@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: explicitly-driven-sweep-excluded = "the dedicated driver checks the procfs descriptor listing"
+
 #include "helpers.h"
 
 #include <dirent.h>

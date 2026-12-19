@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: explicitly-driven-sweep-excluded = "the AArch64 driver checks fork and vfork with the available pointer authentication mode"
+
 // Checks AArch64 state across `fork` and `vfork`: d8 and FPCR survive in the fork child and the
 // vfork parent, and return addresses signed before `fork` authenticate in the child. Also reports
 // whether pointer authentication signs pointers.

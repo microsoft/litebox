@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: explicitly-driven-sweep-excluded = "the driver stages a lower-layer directory and runs as its owner"
+
 #include "helpers.h"
 
 static void expect_sync(int fd, const char *what) {

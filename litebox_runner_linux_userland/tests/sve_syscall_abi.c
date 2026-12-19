@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: explicitly-driven-sweep-excluded = "the SVE driver checks vector state across rewritten syscalls"
+
 // The SVE syscall ABI. As on Linux, a syscall preserves V0-V31 and zeroes the
 // rest of the Z registers, P0-P15 and FFR, also for getpid, which LiteBox
 // answers without a host syscall, in both processes of a fork, and across a

@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: explicitly-driven-sweep-excluded = "the SVE driver checks synchronous and nested signal frames"
+
 // A synchronous trap with live SVE state delivers that state in a full
 // sve_context. The handler's edits to the frame take effect on return, with
 // Z registers taking their low 128 bits from fpsimd_context, and state the

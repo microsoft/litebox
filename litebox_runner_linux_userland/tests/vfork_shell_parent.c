@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: explicitly-driven-sweep-excluded = "the dedicated driver stages /bin/sh and its libraries"
+
 // Runs `/bin/sh` the ways programs commonly do, from a process with a second thread and its own
 // working directory and umask.
 

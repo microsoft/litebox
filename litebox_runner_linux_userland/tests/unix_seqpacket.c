@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: standalone
+
 // Checks that Unix sequenced-packet sockets keep record boundaries over a connection.
 
 #include "helpers.h"

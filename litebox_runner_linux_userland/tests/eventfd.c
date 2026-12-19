@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: requires-broker = "the broker driver verifies that explicit descriptor closes reach the broker"
+
 #include "helpers.h"
 
 #include <errno.h>

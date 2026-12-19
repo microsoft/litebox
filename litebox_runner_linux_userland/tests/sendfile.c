@@ -1,6 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: standalone
+// litebox-test: env = "LITEBOX_PIPE_BROKER=1"
+// litebox-test: userland-broker
+
 #define _GNU_SOURCE
 #include "helpers.h"
 
