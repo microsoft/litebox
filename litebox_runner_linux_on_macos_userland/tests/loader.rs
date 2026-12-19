@@ -5,11 +5,13 @@
 
 use litebox_syscall_rewriter::{RewriteOptions, hook_syscalls_in_elf_with_options};
 use litebox_trampoline::TargetHost;
-use std::{path::Path, process::Command};
+use std::{path::PathBuf, process::Command};
 
-// Prebuilt AArch64 Linux programs with their dynamic loader and glibc.
 fn run_program(name: &str, aot: bool) {
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/test-bins");
+    let fixtures = std::env::var_os("LITEBOX_MACOS_GUESTS").map_or_else(
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/tmp/macos-guests"),
+        PathBuf::from,
+    );
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("root");
     for (source, destination) in [
@@ -19,7 +21,13 @@ fn run_program(name: &str, aot: bool) {
     ] {
         let path = root.join(destination);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::copy(fixtures.join(source), &path).unwrap();
+        std::fs::copy(fixtures.join(source), &path).unwrap_or_else(|error| {
+            panic!(
+                "copying {source}: {error}\nBuild the Linux guests from the repository root:\n\
+                 docker run --rm --platform linux/arm64 -v \"$PWD:/src\" -w /src gcc:13 \
+                 bash .github/tools/build_macos_guests.sh"
+            )
+        });
         if aot {
             let original = std::fs::read(&path).unwrap();
             let rewritten = hook_syscalls_in_elf_with_options(
