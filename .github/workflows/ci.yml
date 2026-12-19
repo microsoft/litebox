@@ -623,8 +623,24 @@ jobs:
             target/*/build/litebox_runner_linux_userland-*/out
           key: ${{ steps.custom-out-cache.outputs.cache-primary-key }}
 
+  build_macos_guests:
+    name: Build Linux C guests for macOS tests
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: bash .github/tools/build_macos_guests.sh "$RUNNER_TEMP/macos-guests"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-guests
+          path: ${{ runner.temp }}/macos-guests
+          if-no-files-found: error
+          retention-days: 30
+
   build_and_test_macos_arm64:
     name: Build and Test (macOS AArch64)
+    needs: build_macos_guests
+    # Fail the required macOS check rather than skipping it if the guest build fails.
+    if: ${{ !cancelled() }}
     runs-on: xcode-27
     env:
       RUSTFLAGS: -Dwarnings
@@ -641,6 +657,9 @@ jobs:
         -p litebox_runner_linux_on_macos_userland
         -p litebox_runner_macos_userland
     steps:
+      - name: Check Linux guest build result
+        if: needs.build_macos_guests.result != 'success'
+        run: exit 1
       - name: Check out repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Verify AArch64 host
@@ -659,7 +678,16 @@ jobs:
       - run: ./.github/tools/github_actions_run_cargo clippy --all-targets --all-features $MACOS_AARCH64_CRATES
       - run: ./.github/tools/github_actions_run_cargo build $MACOS_AARCH64_CRATES
       - run: ./.github/tools/github_actions_run_cargo nextest $MACOS_AARCH64_CRATES
+      - name: Download Linux C guests for the macOS loader tests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-guests
+          path: ${{ runner.temp }}/macos-guests
+      # Artifact downloads do not preserve executable permissions in the guest rootfs.
+      - run: chmod +x "$RUNNER_TEMP/macos-guests"/*
       - name: Test Linux-on-macOS runner with in-process broker
+        env:
+          LITEBOX_MACOS_GUESTS: ${{ runner.temp }}/macos-guests
         run: >-
           ./.github/tools/github_actions_run_cargo nextest
           -p litebox_runner_linux_on_macos_userland --features test-broker
