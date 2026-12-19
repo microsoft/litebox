@@ -13,7 +13,7 @@
 
 use std::ffi::OsString;
 use std::io::{self, Write as _};
-use std::os::fd::{AsFd, AsRawFd as _, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd as _, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt as _;
 use std::path::Path;
@@ -32,8 +32,10 @@ pub const GUARDIAN_MODE: &str = "__litebox-guardian";
 pub const VM_GUARDIAN_MODE: &str = "__litebox-vm-guardian";
 /// A `listen` daemon's listening socket (see [`guard_vm`]).
 pub const LISTENER_FD: RawFd = 3;
-/// The VMM's connection to the socket of its `connect` daemon (see [`guard_vm`]).
+/// The VMM's connection to its `connect` daemon (see [`guard_vm`]).
 pub const DEVICE_FD: RawFd = 4;
+/// Consecutive with `DEVICE_FD` so QEMU can inherit both in one `spawn_with_fds`.
+pub const TAP_FD: RawFd = DEVICE_FD + 1;
 /// How long a `connect` daemon may take to listen on its socket.
 const DAEMON_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -63,7 +65,7 @@ fn lifeline() -> io::Result<UnixStream> {
 /// Spawns `command` as a child that dies with this process, and a pidfd of it.
 fn spawn(
     mut command: Command,
-    inherited: Option<(RawFd, OwnedFd)>,
+    inherited: Option<(RawFd, &[BorrowedFd<'_>])>,
 ) -> io::Result<(Child, OwnedFd)> {
     let me = rustix::process::getpid();
     let die_with_guardian = move || {
@@ -78,7 +80,7 @@ fn spawn(
     unsafe { command.pre_exec(die_with_guardian) };
     let program = command.get_program().to_owned();
     let child = match inherited {
-        Some((number, fd)) => spawn_with_fds(command, number, &[fd.as_fd()]),
+        Some((first, fds)) => spawn_with_fds(command, first, fds),
         None => command.spawn(),
     }
     .map_err(|error| {
@@ -114,10 +116,48 @@ pub(super) fn guard_broker(args: &[OsString]) -> io::Result<i32> {
     guard(&lifeline, broker, &[])
 }
 
+const TAP_SPACE: usize = rustix::cmsg_space!(ScmRights(1));
+
+/// Queue the TAP before spawning the guardian. Only the VMM should inherit it across exec.
+pub(super) fn send_tap(lifeline: &UnixStream, tap: &impl AsFd) -> io::Result<()> {
+    use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
+    let mut space = Vec::with_capacity(TAP_SPACE);
+    let mut control = SendAncillaryBuffer::new(space.spare_capacity_mut());
+    let fds = [tap.as_fd()];
+    if !control.push(SendAncillaryMessage::ScmRights(&fds)) {
+        return Err(io::Error::other("no space for the TAP descriptor"));
+    }
+    sendmsg(
+        lifeline,
+        &[io::IoSlice::new(&[0])],
+        &mut control,
+        SendFlags::NOSIGNAL,
+    )?;
+    Ok(())
+}
+
+fn receive_tap(lifeline: &UnixStream) -> io::Result<OwnedFd> {
+    use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
+    let mut space = Vec::with_capacity(TAP_SPACE);
+    let mut control = RecvAncillaryBuffer::new(space.spare_capacity_mut());
+    recvmsg(
+        lifeline,
+        &mut [io::IoSliceMut::new(&mut [0])],
+        &mut control,
+        RecvFlags::CMSG_CLOEXEC | RecvFlags::DONTWAIT,
+    )?;
+    let tap = match control.drain().next() {
+        Some(RecvAncillaryMessage::ScmRights(mut fds)) => fds.next(),
+        _ => None,
+    };
+    tap.ok_or_else(|| io::Error::other("missing TAP descriptor"))
+}
+
 /// The VM's guardian, with the VM's device daemons, each `connect SOCKET PROGRAM ARGS...`,
 /// `listen SOCKET PROGRAM ARGS...` or `run PROGRAM ARGS...`, and then the VMM's command, separated
 /// by `--` (see `vm::guardian_arguments`):
 ///
+/// - `tap`: take a TAP from the lifeline for the VMM's [`TAP_FD`].
 /// - `connect`: a daemon that listens on `SOCKET`, to which the guardian connects once it does, for
 ///   the VMM to take as [`DEVICE_FD`]; one at most.
 /// - `listen`: a daemon that takes `SOCKET`, which the guardian binds, as [`LISTENER_FD`], so that
@@ -131,9 +171,15 @@ pub(super) fn guard_vm(args: &[OsString]) -> io::Result<i32> {
         return Err(private());
     };
     let lifeline = lifeline()?;
-    let (mut daemons, mut connection) = (Vec::new(), None);
+    let mut daemons = Vec::new();
+    let mut connection = None;
+    let mut tap = None;
     for daemon in commands {
         let (mode, daemon) = daemon.split_first().ok_or_else(private)?;
+        if mode == "tap" && daemon.is_empty() && tap.is_none() {
+            tap = Some(receive_tap(&lifeline)?);
+            continue;
+        }
         if mode == "run" {
             let [program, daemon_args @ ..] = daemon else {
                 return Err(private());
@@ -152,13 +198,13 @@ pub(super) fn guard_vm(args: &[OsString]) -> io::Result<i32> {
         match mode.to_str() {
             Some("listen") => {
                 let listener = UnixListener::bind(socket)?;
-                let spawned = spawn(command, Some((LISTENER_FD, listener.into())))?;
+                let spawned = spawn(command, Some((LISTENER_FD, &[listener.as_fd()])))?;
                 daemons.push(Helper::new(spawned, program));
             }
             Some("connect") if connection.is_none() => {
                 let daemon = Helper::new(spawn(command, None)?, program);
                 let connected = connect_daemon(Path::new(socket), &lifeline, &daemon.pidfd)?;
-                connection = Some((DEVICE_FD, connected.into()));
+                connection = Some(connected);
                 daemons.push(daemon);
             }
             _ => return Err(private()),
@@ -167,7 +213,14 @@ pub(super) fn guard_vm(args: &[OsString]) -> io::Result<i32> {
     let mut command = Command::new(vmm);
     command.args(vmm_args);
     // Only the VMM keeps the connection, so the daemon sees it end with the VMM.
-    let vm = spawn(command, connection)?;
+    let vm = match (connection, tap) {
+        (Some(socket), Some(tap)) => {
+            spawn(command, Some((DEVICE_FD, &[socket.as_fd(), tap.as_fd()])))?
+        }
+        (Some(socket), None) => spawn(command, Some((DEVICE_FD, &[socket.as_fd()])))?,
+        (None, Some(tap)) => spawn(command, Some((TAP_FD, &[tap.as_fd()])))?,
+        (None, None) => spawn(command, None)?,
+    };
     guard(&lifeline, vm, &daemons)
 }
 
@@ -236,7 +289,7 @@ fn guard(
     }
     let mut ended = None;
     if (&*lifeline).write_all(&main.id().to_le_bytes()).is_ok() {
-        // The daemon never writes: the lifeline is readable once it ends.
+        // Any TAP has already been received. Readability now signals the end of the lifeline.
         let mut fds = vec![
             PollFd::new(lifeline, PollFlags::IN),
             PollFd::new(&main_pidfd, PollFlags::IN),

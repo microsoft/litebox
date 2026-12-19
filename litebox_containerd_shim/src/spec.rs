@@ -91,6 +91,18 @@ pub struct Plan {
     pub layers: Vec<PathBuf>,
 }
 
+/// How the guest uses the container's network namespace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NetworkMode {
+    /// A private guest network with its own addresses and ports.
+    Isolated,
+    /// Native sockets sharing the namespace's addresses and ports.
+    Host,
+    /// The pod interface, but not the namespace's loopback or host sockets.
+    #[cfg(target_os = "linux")]
+    Direct,
+}
+
 /// The broker's network namespace, where it opens the guests' host sockets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Network {
@@ -181,13 +193,14 @@ pub struct Bind {
 /// What the guests may reach outside the broker, as the broker's `CIDR:PORT[-PORT]` lists:
 /// `--allow-tcp-destination` and `--allow-udp-destination` (or the VM payload's `policy`). An
 /// allowed range reaches what the broker's network namespace ([`Network`]) reaches, by the
-/// addresses guests see. Userland guests in a network namespace of the container's own use its
-/// addresses as they are. Otherwise the guests' gateway, 10.0.2.1, is that namespace's loopback:
-/// the container's (or its pod's) for the VM backends, or the host's in the daemon's namespace
-/// ([`Network::Daemon`]) or in the host's default HCN namespace. The VMs' network takes
-/// 10.0.2.0/24: in QEMU, only the gateway and the DNS forwarder, 10.0.2.3, are reachable of it; in
-/// Cloud Hypervisor, passt sends the rest to the namespace's network, as any other address, but
-/// drops UDP to port 67 (DHCP's), whatever the destination.
+/// addresses guests see. Userland guests in their own network namespace use its addresses
+/// directly. VMs attached to a CRI pod's CNI interface use the pod's IPv4 address and routes.
+/// Their loopback stays inside the VM; `10.0.2.1` has no special meaning.
+///
+/// On a private network, `10.0.2.1` reaches the broker's network namespace's loopback. Of
+/// `10.0.2.0/24`, QEMU's NAT reaches only this gateway and the DNS forwarder `10.0.2.3`.
+/// Cloud Hypervisor's passt forwards the other addresses normally but drops UDP to port 67
+/// (DHCP) regardless of destination.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Egress {
     pub tcp: Vec<Destination>,

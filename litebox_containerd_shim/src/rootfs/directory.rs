@@ -119,13 +119,12 @@ mod tests {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
     use std::path::{Path, PathBuf};
 
-    use litebox_broker_core::socket::SocketAddressing;
     use tar_core::EntryType;
     use tar_core::parse::{Limits, ParseEvent, Parser};
 
     use crate::rootfs::tests::code;
     use crate::rootfs::{MAX_IMAGE_DEPTH, RootFs, WritableBinds, host};
-    use crate::spec::{Bind, Network};
+    use crate::spec::{Bind, Network, NetworkMode};
 
     fn files(root: &Path, paths: &[&str]) {
         for path in paths {
@@ -187,7 +186,7 @@ mod tests {
             &binds,
             "/bin/../new",
             &Network::Daemon,
-            SocketAddressing::Isolated,
+            NetworkMode::Isolated,
             WritableBinds::Taken(None),
         )
         .unwrap();
@@ -264,7 +263,7 @@ mod tests {
             &[],
             "/",
             &Network::Daemon,
-            SocketAddressing::Isolated,
+            NetworkMode::Isolated,
             WritableBinds::Taken(None),
         )
         .unwrap();
@@ -327,7 +326,7 @@ mod tests {
             &[],
             "/",
             &Network::Daemon,
-            SocketAddressing::Isolated,
+            NetworkMode::Isolated,
             WritableBinds::Taken(None),
         )
         .unwrap();
@@ -420,7 +419,7 @@ mod tests {
             &[],
             "/",
             &Network::Daemon,
-            SocketAddressing::Isolated,
+            NetworkMode::Isolated,
             WritableBinds::Taken(None),
         )
         .unwrap();
@@ -431,7 +430,7 @@ mod tests {
             &[],
             "/",
             &Network::Daemon,
-            SocketAddressing::Isolated,
+            NetworkMode::Isolated,
             WritableBinds::Taken(None),
         );
         assert_eq!(code(built), crate::ttrpc::Code::UNIMPLEMENTED);

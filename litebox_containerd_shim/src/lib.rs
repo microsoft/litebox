@@ -44,12 +44,19 @@
 //!
 //! The VM backends run LiteBox's VM kernel in QEMU or Cloud Hypervisor (see `sandbox::linux::vm`)
 //! as `LITEBOX_USER`, with the group of `/dev/kvm` if present, regardless of `LITEBOX_ROOT_BROKER`.
-//! The guest reaches the container's network namespace, as far as the egress annotations allow,
-//! through a NAT: QEMU's user network, or passt in Cloud Hypervisor. In any network namespace, as
-//! for the userland backend in the daemon's, clients reach guest servers only through the publish
-//! annotations' ports, which the VMM holds, and a publish port that cannot be bound fails Create.
-//! They publish UDP ports only at a host IP (see `sandbox::linux::vm`).
 //! Their directory binds need mount privilege.
+//!
+//! In a CRI pod with a dedicated network namespace, the VM uses the pod's IPv4 address directly.
+//! Ingress rules apply and publish annotations are refused. `kubectl port-forward` cannot reach
+//! the VM's separate loopback. Otherwise the VM uses NAT (QEMU's user network or passt for Cloud
+//! Hypervisor). Clients reach guest servers only through published ports. A port that cannot be
+//! bound fails Create. UDP ports must be published at a host IP (see `sandbox::linux::vm`).
+//!
+//! Direct attachment requires `ip` from iproute2, `/dev/net/tun`, `sch_ingress`, `cls_matchall`
+//! and `act_mirred`. CNI must provide a dedicated Ethernet interface with one IPv4 address, one
+//! on-link gateway and no ingress or `clsact` qdisc, and remove it at sandbox teardown. Routed
+//! `/32` pods are the target. Shared subnets are best effort because smoltcp rate-limits ARP
+//! across the interface. The smallest link or route MTU limits all outgoing traffic.
 //!
 //! # Windows x86-64
 //!

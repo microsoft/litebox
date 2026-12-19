@@ -35,7 +35,6 @@ use containerd_shim::protos::ttrpc::{Code, context};
 use containerd_shim::protos::types::task::ProcessInfo;
 use containerd_shim::publisher::RemotePublisher;
 use containerd_shim::{Config, ExitSignal, Flags, StartOpts, Task, TtrpcContext, TtrpcResult};
-use litebox_broker_core::socket::SocketAddressing;
 use litebox_guest_service_protocol::guest_service::{
     CreateContainerRequest, ExecProcessRequest as GuestExecRequest, Process as GuestProcess,
     ReleaseProcessRequest, RemoveContainerRequest, SignalProcessRequest, StartContainerRequest,
@@ -51,7 +50,7 @@ use crate::rootfs::{RootFs, WritableBinds};
 #[cfg(unix)]
 use crate::sandbox::RootMount;
 use crate::sandbox::{Broker, BrokerNetwork, Images, StateDir, Volumes, remove_leftovers};
-use crate::spec::Bind;
+use crate::spec::{Bind, NetworkMode};
 use crate::stdio::{GuestId, Host, Logger, Pumps};
 use crate::{Result, error, internal, invalid, spec, unsupported};
 
@@ -454,8 +453,7 @@ struct Sandbox {
     volumes: Option<Arc<Volumes>>,
     /// Its spec's, which its application containers share.
     network: spec::Network,
-    /// Its broker's, which its application containers share.
-    addressing: SocketAddressing,
+    network_mode: NetworkMode,
 }
 
 struct Container {
@@ -516,13 +514,13 @@ fn container<'a>(state: &'a mut State, id: &str) -> Result<&'a mut Container> {
 
 /// The root file system of `request`'s container, from its root mounts or `plan`'s root, with
 /// `plan`'s process updated to it; and what `write` makes of it while the mounts last. Its DNS is
-/// `network`'s, else `plan`'s network's; `addressing` is its broker's.
+/// `network`'s, else `plan`'s network's.
 fn build_root<T>(
     request: &CreateTaskRequest,
     plan: &mut spec::Plan,
     guest_service: &Path,
     network: Option<&spec::Network>,
-    addressing: SocketAddressing,
+    network_mode: NetworkMode,
     writable: WritableBinds,
     write: impl FnOnce(&RootFs) -> Result<T>,
 ) -> Result<(RootFs, T)> {
@@ -544,7 +542,7 @@ fn build_root<T>(
         &plan.binds,
         &plan.process.cwd,
         network.unwrap_or(&plan.network),
-        addressing,
+        network_mode,
         writable,
     )?;
     // The working directory as runc resolves it in the image.
@@ -563,7 +561,7 @@ struct Pod {
     broker: Arc<Broker>,
     client: Arc<GuestServiceClient>,
     network: spec::Network,
-    addressing: SocketAddressing,
+    network_mode: NetworkMode,
 }
 
 /// A created container's, for its [`Container`].
@@ -696,7 +694,7 @@ impl Inner {
                 broker: Arc::clone(&sandbox.broker),
                 client: Arc::clone(&sandbox.client),
                 network: sandbox.network.clone(),
-                addressing: sandbox.addressing,
+                network_mode: sandbox.network_mode,
             })
         });
         let Created {
@@ -778,16 +776,17 @@ impl Inner {
         host: Host,
     ) -> Result<Created> {
         // Before the root archive, which can take long.
-        let broker_network = BrokerNetwork::open(self.backend, &plan.network)?;
-        let addressing = broker_network.addressing();
-        if addressing == SocketAddressing::Host && !plan.publish.is_empty() {
+        let pod = spec::sandbox_id(spec) == Some(request.id.as_str());
+        let broker_network = BrokerNetwork::open(self.backend, &plan.network, pod)?;
+        let network_mode = broker_network.mode;
+        if network_mode != NetworkMode::Isolated && !plan.publish.is_empty() {
             return Err(invalid(
                 "the publish annotations (io.litebox.publish.*) are refused in a network \
                  namespace of the container's own, where guest sockets bind its ports directly",
             ));
         }
         if plan.interception.inbound.is_some()
-            && (addressing != SocketAddressing::Host || cfg!(not(target_os = "linux")))
+            && (network_mode != NetworkMode::Host || cfg!(not(target_os = "linux")))
         {
             return Err(unsupported(
                 "inbound interception (io.litebox.intercept.inbound) needs a network namespace of \
@@ -803,8 +802,6 @@ impl Inner {
                 guest_service.display()
             )));
         }
-        // Only a pod's sandbox makes it a pod.
-        let pod = spec::sandbox_id(spec) == Some(request.id.as_str());
         let mut state_dir = StateDir::new(&self.namespace, id);
         state_dir.create(self.backend)?;
         let built = (|| {
@@ -822,7 +819,7 @@ impl Inner {
                 &mut plan,
                 &guest_service,
                 None,
-                addressing,
+                network_mode,
                 writable,
                 |fs| fs.write_archive(&state_dir.archive(), &root),
             )?;
@@ -880,8 +877,7 @@ impl Inner {
         let client = match created {
             Ok(client) => Arc::new(client),
             Err(failure) => {
-                broker.stop();
-                state_dir.clear();
+                broker.teardown(&state_dir);
                 drop(host);
                 // As runc does when `create` fails.
                 hooks.poststop(|error| log::warn!("{error}"));
@@ -898,7 +894,7 @@ impl Inner {
             images: images.map(Arc::new),
             volumes: volumes.map(Arc::new),
             network,
-            addressing,
+            network_mode,
         });
         Ok(Created {
             host,
@@ -926,7 +922,7 @@ impl Inner {
             broker,
             client,
             network,
-            addressing,
+            network_mode,
         }: Pod,
     ) -> Result<Created> {
         // Before any mount or hook, which the `delete` action cleans up after a dead daemon.
@@ -965,7 +961,7 @@ impl Inner {
             &mut plan,
             &guest_service,
             Some(&network),
-            addressing,
+            network_mode,
             writable,
             write,
         );
@@ -1423,8 +1419,7 @@ impl Inner {
         drop(state);
         self.changed.notify_all();
         if let Some(sandbox) = &sandbox {
-            sandbox.broker.stop();
-            sandbox.state_dir.clear();
+            sandbox.broker.teardown(&sandbox.state_dir);
         }
         // The outputs of an init that never ran end with its broker, or its removal.
         if let Some(pumps) = container
