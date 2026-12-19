@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -347,6 +348,43 @@ int main(int argc, char **argv) {
         if (got < 0) return 82;
         printf("udp=[%.*s]\n", (int)got, reply);
         return 0;
+    }
+    // Sends a datagram of argv[3] bytes over UDP to the endpoint argv[2], then prints the length of
+    // each reply, until none comes for a second after the first.
+    if (strcmp(mode, "udp-size") == 0 && argc > 3) {
+        static char datagram[65507];
+        struct sockaddr_in addr = endpoint(argv[2]);
+        size_t size = (size_t)atoi(argv[3]);
+        int client = socket(AF_INET, SOCK_DGRAM, 0);
+        if (size > sizeof datagram) return 94;
+        memset(datagram, 'x', size);
+        ssize_t sent = sendto(client, datagram, size, 0, (struct sockaddr *)&addr, sizeof addr);
+        if (sent != (ssize_t)size) return 95;
+        struct pollfd ready = {.fd = client, .events = POLLIN};
+        for (int wait = -1; poll(&ready, 1, wait) == 1; wait = 1000) {
+            ssize_t got = recv(client, datagram, sizeof datagram, 0);
+            if (got < 0) return 96;
+            printf("udp=%zd\n", got);
+        }
+        return 0;
+    }
+    // Binds UDP port 53, prints "listening", and echoes datagrams until killed: unlike Linux, the
+    // VM's broker drops a datagram still waiting for its next hop's MAC address when its socket
+    // closes.
+    if (strcmp(mode, "udp-serve") == 0) {
+        static char datagram[65507];
+        struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(53)};
+        int server = socket(AF_INET, SOCK_DGRAM, 0);
+        if (bind(server, (struct sockaddr *)&addr, sizeof addr)) return 91;
+        dprintf(1, "listening\n");
+        for (;;) {
+            socklen_t size = sizeof addr;
+            ssize_t got =
+                recvfrom(server, datagram, sizeof datagram, 0, (struct sockaddr *)&addr, &size);
+            if (got < 0) return 92;
+            if (sendto(server, datagram, (size_t)got, 0, (struct sockaddr *)&addr, size) != got)
+                return 93;
+        }
     }
     // Sends "ping" over UDP to each endpoint, from one socket, then prints each reply.
     if (strcmp(mode, "udp") == 0 && argc > 2) {

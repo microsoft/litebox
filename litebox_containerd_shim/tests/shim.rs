@@ -199,6 +199,10 @@ on_both_backends! {
     sigterm_ends_the_daemon_with_a_running_container,
     a_container_with_a_small_memory_limit_runs,
     the_guest_reaches_the_namespace_s_loopback_as_far_as_egress_rules_allow,
+    udp_datagrams_longer_than_a_frame_cross_whole,
+    a_published_port_reaches_a_guest_server,
+    a_published_udp_port_reaches_a_guest_server,
+    a_publish_port_that_cannot_be_bound_fails_create,
     refused_or_unsupported_specs_and_annotations_fail_create;
     one vmm: execs_take_input_and_their_output_comes_before_their_exit,
     a_reader_of_the_output_may_start_after_the_exit,
@@ -853,11 +857,16 @@ fn a_container_runs_and_reports_its_exit(backend: Backend) {
     );
 }
 
-#[test]
-fn a_published_port_reaches_a_guest_server() {
-    // Below every host's ephemeral range, so no other test's ephemeral bind takes it meanwhile.
-    let host = "127.0.0.1:20880";
-    let mut shim = Shim::launch(Backend::Userland, &process(&["guest", "serve"]));
+fn a_published_port_reaches_a_guest_server(backend: Backend) {
+    // Below every host's ephemeral range, so no other test's ephemeral bind takes it meanwhile;
+    // one per backend, whose tests run at once.
+    let port = match backend {
+        Backend::Userland => 20880,
+        Backend::Vm => 20882,
+        Backend::CloudHypervisor => 20883,
+    };
+    let host = format!("127.0.0.1:{port}");
+    let mut shim = Shim::launch(backend, &process(&["guest", "serve"]));
     let annotations = serde_json::json!({
         "io.litebox.publish.tcp": format!("{host}:80"),
         "io.litebox.ingress.tcp": "10.0.2.1/32", // The client, as the guest sees it.
@@ -866,11 +875,47 @@ fn a_published_port_reaches_a_guest_server() {
     let pid = shim.create().unwrap();
     shim.start("").unwrap();
     shim.wait_output("c.out", "listening\n");
-    let stream = std::net::TcpStream::connect(host).unwrap();
+    let stream = std::net::TcpStream::connect(&host).unwrap();
     stream.set_read_timeout(Some(TIMEOUT)).unwrap();
     assert_eq!(std::io::read_to_string(stream).unwrap(), "hello");
     assert_eq!(shim.wait(""), 0);
     shim.finish(pid);
+}
+
+/// A guest server on a published UDP port answers its host client, which no egress rule allows.
+fn a_published_udp_port_reaches_a_guest_server(backend: Backend) {
+    let port = match backend {
+        Backend::Userland => 20884,
+        Backend::Vm => 20885,
+        Backend::CloudHypervisor => 20886,
+    };
+    let host = format!("127.0.0.1:{port}");
+    let mut shim = Shim::launch(backend, &process(&["guest", "udp-serve"]));
+    let annotations = serde_json::json!({
+        "io.litebox.publish.udp": format!("{host}:53"),
+        "io.litebox.ingress.udp": "10.0.2.1/32",
+    });
+    shim.configure(|spec| spec["annotations"] = annotations);
+    let pid = shim.create().unwrap();
+    shim.start("").unwrap();
+    shim.wait_output("c.out", "listening\n");
+    let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    client.set_read_timeout(Some(TIMEOUT)).unwrap();
+    client.send_to(b"query", &host).unwrap();
+    let mut reply = [0; 8];
+    let (size, from) = client.recv_from(&mut reply).unwrap();
+    assert_eq!((&reply[..size], from.to_string()), (&b"query"[..], host));
+    shim.kill_and_finish(pid);
+}
+
+fn a_publish_port_that_cannot_be_bound_fails_create(backend: Backend) {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let shim = Shim::launch(backend, &process(&["guest", "exit", "0"]));
+    let publish = format!("{}:80", taken.local_addr().unwrap());
+    shim.configure(|spec| {
+        spec["annotations"] = serde_json::json!({"io.litebox.publish.tcp": publish});
+    });
+    assert!(shim.create().is_err());
 }
 
 /// In a network namespace of the container's own, a guest server is at the namespace's address
@@ -2849,6 +2894,41 @@ fn serve_once(server: std::net::TcpListener) -> std::thread::JoinHandle<()> {
     })
 }
 
+/// UDP datagrams longer than an Ethernet frame reach the namespace and come back.
+fn udp_datagrams_longer_than_a_frame_cross_whole(backend: Backend) {
+    let echo = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = echo.local_addr().unwrap().port();
+    // A burst of copies, more than the guest's device takes at once: some may be dropped, but none
+    // cut short.
+    let echo = std::thread::spawn(move || {
+        let mut buffer = vec![0; 65536];
+        let (size, from) = echo.recv_from(&mut buffer).unwrap();
+        for _ in 0..64 {
+            echo.send_to(&buffer[..size], from).unwrap();
+        }
+        size
+    });
+    let process = process(&["guest", "udp-size", &port.to_string(), "9000"]);
+    let mut shim = Shim::launch(backend, &process);
+    shim.configure(|spec| {
+        spec["annotations"] =
+            serde_json::json!({"io.litebox.egress.udp": format!("10.0.2.1/32:{port}")});
+    });
+    let pid = shim.create().unwrap();
+    shim.start("").unwrap();
+    assert_eq!(shim.wait(""), 0, "{}", shim.output("c.out"));
+    let output = shim.output("c.out");
+    let received: Vec<&str> = (output.lines())
+        .filter(|line| line.starts_with("udp="))
+        .collect();
+    assert!(
+        !received.is_empty() && received.iter().all(|line| *line == "udp=9000"),
+        "{output}"
+    );
+    assert_eq!(echo.join().unwrap(), 9000);
+    shim.finish(pid);
+}
+
 /// As 10.0.2.1: a TCP server, a closed port, which refuses the guest, and two UDP servers, which
 /// one guest socket reaches both.
 fn the_guest_reaches_the_namespace_s_loopback_as_far_as_egress_rules_allow(backend: Backend) {
@@ -3047,10 +3127,10 @@ fn refused_or_unsupported_specs_and_annotations_fail_create(backend: Backend) {
         ),
     ];
     if backend != Backend::Userland {
-        // The VM publishes no ports yet.
+        // The VMM would answer from another IP than the client sent to.
         cases.push((
             "annotations",
-            serde_json::json!({"io.litebox.publish.tcp": "127.0.0.1:20881:80"}),
+            serde_json::json!({"io.litebox.publish.udp": "20887:53"}),
             Code::UNIMPLEMENTED,
         ));
     }
