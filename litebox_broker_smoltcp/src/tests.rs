@@ -328,6 +328,20 @@ struct Test {
     sink: Arc<Sink>,
 }
 
+/// A policy that allows every destination.
+fn anywhere() -> SocketPolicy {
+    let anywhere = [DestinationRule::new(
+        CallerCredential::Unauthenticated,
+        Ipv4Cidr::new(Ipv4Address([0, 0, 0, 0]), 0).unwrap(),
+        DestinationPortRange::new(Port(1), Port(u16::MAX)).unwrap(),
+    )];
+    SocketPolicy::guest_network()
+        .with_tcp_destination_rules(&anywhere)
+        .unwrap()
+        .with_udp_destination_rules(&anywhere)
+        .unwrap()
+}
+
 /// Std's hasher keys are random.
 fn random() -> u64 {
     use core::hash::BuildHasher as _;
@@ -341,6 +355,15 @@ impl Test {
 
     /// `limits` for the stack; the broker core keeps its defaults.
     fn with_limits(link: Option<&'static dyn Network>, limits: &BrokerCoreLimits) -> Self {
+        Self::with(link, limits, Publishing::default(), &anywhere())
+    }
+
+    fn with(
+        link: Option<&'static dyn Network>,
+        limits: &BrokerCoreLimits,
+        publishing: Publishing,
+        policy: &SocketPolicy,
+    ) -> Self {
         let clock = Arc::new(ManualTimerProvider::default());
         // Not at the clock's origin.
         clock.advance(Duration::from_secs(1));
@@ -349,21 +372,12 @@ impl Test {
             limits.max_sockets_per_process,
             clock.clone(),
             link,
+            publishing,
             random,
         ));
-        let anywhere = [DestinationRule::new(
-            CallerCredential::Unauthenticated,
-            Ipv4Cidr::new(Ipv4Address([0, 0, 0, 0]), 0).unwrap(),
-            DestinationPortRange::new(Port(1), Port(u16::MAX)).unwrap(),
-        )];
-        let policy = SocketPolicy::guest_network()
-            .with_tcp_destination_rules(&anywhere)
-            .unwrap()
-            .with_udp_destination_rules(&anywhere)
-            .unwrap();
         let broker = TestBrokerBuilder::new(
             PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
-                .with_socket_policy(policy),
+                .with_socket_policy(*policy),
         )
         .with_socket_provider(provider.clone())
         .build()
@@ -3979,4 +3993,584 @@ fn a_router_onto_a_smaller_link_may_fragment_what_leaves_whole() {
         matches!(idents[..], [first, second] if first != second),
         "{idents:?}"
     );
+}
+
+/// Leaves the stack's memory budget no room; returns how much it had.
+fn fill_budget(test: &Test) -> usize {
+    let mut stack = test.provider.0.stack.lock();
+    let room = stack.sockets.room();
+    stack.sockets.queued += room;
+    room
+}
+
+/// A publishing of `port` to the clients of `source`, a host's.
+fn publishing(protocol: IpProtocol, port: u16, source: [u8; 4]) -> Publishing {
+    let sources = vec![Ipv4Cidr::new(Ipv4Address(source), 32).unwrap()];
+    match protocol {
+        IpProtocol::Tcp => Publishing {
+            tcp_ports: vec![port],
+            tcp_sources: sources,
+            ..Publishing::default()
+        },
+        _ => Publishing {
+            udp_ports: vec![port],
+            udp_sources: sources,
+            ..Publishing::default()
+        },
+    }
+}
+
+#[test]
+fn a_published_port_serves_its_sources_clients() {
+    let wire: &'static Wire = Box::leak(Box::default());
+    let gateway = HOST_GATEWAY_IPV4_ADDRESS.octets();
+    let publishing = publishing(IpProtocol::Tcp, 80, gateway);
+    let policy = SocketPolicy::guest_network();
+    let test = Test::with(Some(wire), &BrokerCoreLimits::DEFAULT, publishing, &policy);
+    let mut host = Host::new(wire, &test.clock);
+    let stranger = Ipv4Addr::new(10, 0, 2, 2);
+    host.interface.update_ip_addrs(|addresses| {
+        addresses.push(IpCidr::new(stranger.into(), 24)).unwrap();
+    });
+    let _unpublished = listener(&test, address([0, 0, 0, 0], 81), 4);
+    let (server, listener) = listener(&test, address([0, 0, 0, 0], 80), 4);
+    // A client of another source, or of a port not published, is reset; one right after another
+    // finds the port listening.
+    let clients = [
+        (stranger, 80, false),
+        (HOST_GATEWAY_IPV4_ADDRESS, 80, true),
+        (HOST_GATEWAY_IPV4_ADDRESS, 81, false),
+    ]
+    .map(|(source, port, served)| {
+        let mut client = tcp::Socket::new(
+            RingBuffer::new(vec![0; 4096]),
+            RingBuffer::new(vec![0; 4096]),
+        );
+        let guest = SocketAddrV4::new(GUEST_IPV4_ADDRESS, port);
+        client
+            .connect(host.interface.context(), guest, (source, 40000 + port))
+            .unwrap();
+        (host.sockets.add(client), served)
+    });
+    let state = |host: &Host, client| host.sockets.get::<tcp::Socket>(client).state();
+    pump(&test, &mut host, |host| {
+        (clients.iter()).all(|&(client, _)| {
+            matches!(
+                state(host, client),
+                tcp::State::Established | tcp::State::Closed
+            )
+        })
+    });
+    for (client, served) in clients {
+        assert_eq!(state(&host, client) == tcp::State::Established, served);
+    }
+    pump(&test, &mut host, |_| {
+        test.published(listener)
+            .is_some_and(|flags| flags.contains(ReadinessFlags::READ))
+    });
+    let SocketOutcome::Completed(accepted) =
+        core_socket::accept(&server, listener, FileOpenFlags::NONE, test.sink.clone()).unwrap()
+    else {
+        panic!("accept failed");
+    };
+    assert_eq!(
+        (accepted.local_address, accepted.remote_address),
+        (
+            SocketAddrV4::new(GUEST_IPV4_ADDRESS, 80),
+            SocketAddrV4::new(HOST_GATEWAY_IPV4_ADDRESS, 40080)
+        )
+    );
+}
+
+/// A UDP socket on a published port takes its sources' datagrams, and may answer them though
+/// policy allows no such destination; as on Linux and the userland broker, one bound to the guest's
+/// address takes no broadcast, and one on a port the broker chose is not published.
+#[test]
+fn a_published_udp_port_takes_its_sources_datagrams_and_may_answer_them() {
+    let wire: &'static Wire = Box::leak(Box::default());
+    let gateway = HOST_GATEWAY_IPV4_ADDRESS.octets();
+    let publishing = Publishing {
+        udp_ports: (1..=u16::MAX).collect(),
+        udp_sources: vec![Ipv4Cidr::new(Ipv4Address(gateway), 32).unwrap()],
+        ..Publishing::default()
+    };
+    let policy = SocketPolicy::guest_network();
+    let test = Test::with(Some(wire), &BrokerCoreLimits::DEFAULT, publishing, &policy);
+    let process = test.process();
+    let bind = |address| {
+        let socket = test.socket(&process, SocketType::Datagram);
+        let SocketOutcome::Completed(bound) = core_socket::bind(&process, socket, address).unwrap()
+        else {
+            panic!("bind failed");
+        };
+        (socket, bound.port())
+    };
+    let (exact, _) = bind(SocketAddrV4::new(GUEST_IPV4_ADDRESS, 53));
+    let (wildcard, _) = bind(address([0, 0, 0, 0], 54));
+    let (automatic, automatic_port) = bind(address([0, 0, 0, 0], 0));
+    let (client, stranger) = (address(gateway, 5353), address([10, 0, 2, 2], 5353));
+    let broadcast = [10, 0, 2, 255];
+    for (source, destination, port) in [
+        (stranger, GUEST_IPV4_ADDRESS.octets(), 53),
+        (client, broadcast, 53),
+        (client, GUEST_IPV4_ADDRESS.octets(), 53),
+        (client, broadcast, 54),
+        (client, GUEST_IPV4_ADDRESS.octets(), automatic_port),
+    ] {
+        let destination = address(destination, port);
+        wire.to_guest.lock().push_back(udp_frame(
+            wire,
+            source,
+            destination,
+            alloc::format!("{destination}").as_bytes(),
+        ));
+        test.provider.poll();
+    }
+    let received = |socket| {
+        let mut received = Vec::new();
+        while let Ok(SocketOutcome::Completed(datagram)) =
+            receive_data_from(&process, socket, 100, ReceiveFromFlags::NONE)
+        {
+            received.push((
+                alloc::string::String::from_utf8(datagram.data).unwrap(),
+                datagram.source_address,
+            ));
+        }
+        received
+    };
+    assert_eq!(received(exact), [("10.0.2.15:53".into(), client)]);
+    assert_eq!(received(wildcard), [("10.0.2.255:54".into(), client)]);
+    assert_eq!(received(automatic), []);
+    let send = |destination| {
+        core_socket::send_to(
+            &process,
+            exact,
+            b"answer",
+            SendFlags::NONE,
+            Some(destination),
+        )
+    };
+    assert_eq!(send(client), Ok(SocketOutcome::Completed(6)));
+    assert_eq!(
+        send(address(gateway, 5354)),
+        Ok(SocketOutcome::Failed(SocketError::PolicyDenied))
+    );
+}
+
+/// A TCP segment without data from `source` to the guest's `port`, as the host would send it.
+fn tcp_frame(
+    wire: &Wire,
+    source: SocketAddrV4,
+    port: u16,
+    control: smoltcp::wire::TcpControl,
+    seq: u32,
+    ack: Option<u32>,
+) -> Vec<u8> {
+    use smoltcp::phy::ChecksumCapabilities;
+    use smoltcp::wire::{
+        EthernetFrame, EthernetProtocol, EthernetRepr, Ipv4Packet, Ipv4Repr, TcpPacket, TcpRepr,
+        TcpSeqNumber,
+    };
+    let tcp = TcpRepr {
+        src_port: source.port(),
+        dst_port: port,
+        control,
+        seq_number: TcpSeqNumber(i32::from_ne_bytes(seq.to_ne_bytes())),
+        ack_number: ack.map(|ack| TcpSeqNumber(i32::from_ne_bytes(ack.to_ne_bytes()))),
+        window_len: 4096,
+        window_scale: None,
+        max_seg_size: None,
+        sack_permitted: false,
+        sack_ranges: [None; 3],
+        timestamp: None,
+        payload: &[],
+    };
+    let mut frame = vec![0; ETHERNET_HEADER_LEN + IPV4_HEADER_LEN + tcp.buffer_len()];
+    EthernetRepr {
+        src_addr: EthernetAddress([0x02, 0, 0, 0, 0, 0x01]),
+        dst_addr: EthernetAddress(wire.mac()),
+        ethertype: EthernetProtocol::Ipv4,
+    }
+    .emit(&mut EthernetFrame::new_unchecked(&mut frame));
+    let caps = ChecksumCapabilities::default();
+    Ipv4Repr {
+        src_addr: *source.ip(),
+        dst_addr: GUEST_IPV4_ADDRESS,
+        next_header: smoltcp::wire::IpProtocol::Tcp,
+        payload_len: tcp.buffer_len(),
+        hop_limit: 64,
+    }
+    .emit(
+        &mut Ipv4Packet::new_unchecked(&mut frame[ETHERNET_HEADER_LEN..]),
+        &caps,
+    );
+    tcp.emit(
+        &mut TcpPacket::new_unchecked(&mut frame[ETHERNET_HEADER_LEN + IPV4_HEADER_LEN..]),
+        &(*source.ip()).into(),
+        &GUEST_IPV4_ADDRESS.into(),
+        &caps,
+    );
+    frame
+}
+
+/// Takes the TCP segments the guest sent the host: whether each is a reset, and its sequence
+/// number.
+fn tcp_to_host(wire: &Wire) -> Vec<(bool, u32)> {
+    let segments = packets_to_host(wire)
+        .into_iter()
+        .filter(|(protocol, _)| *protocol == smoltcp::wire::IpProtocol::Tcp)
+        .map(|(_, segment)| {
+            let segment = smoltcp::wire::TcpPacket::new_checked(&segment[..]).unwrap();
+            let seq = u32::from_ne_bytes(segment.seq_number().0.to_ne_bytes());
+            (segment.rst(), seq)
+        })
+        .collect();
+    wire.to_host.lock().clear();
+    segments
+}
+
+/// A test whose guest listens on the published port 80, with `backlog`, for the host's clients,
+/// and has a UDP socket on the published port 53; the guest knows the host's MAC.
+fn published_listener(
+    wire: &'static Wire,
+    backlog: u32,
+    before: impl FnOnce(&Test),
+) -> (Test, Arc<BrokerProcess>, ObjectHandle) {
+    let host = vec![Ipv4Cidr::new(Ipv4Address(HOST_GATEWAY_IPV4_ADDRESS.octets()), 32).unwrap()];
+    let publishing = Publishing {
+        tcp_ports: vec![80],
+        udp_ports: vec![53],
+        tcp_sources: host.clone(),
+        udp_sources: host,
+    };
+    let policy = SocketPolicy::guest_network();
+    let test = Test::with(Some(wire), &BrokerCoreLimits::DEFAULT, publishing, &policy);
+    before(&test);
+    let (server, listener) = listener(&test, address([0, 0, 0, 0], 80), backlog);
+    wire.to_guest.lock().push_back(arp_request(wire));
+    test.provider.poll();
+    wire.to_host.lock().clear();
+    (test, server, listener)
+}
+
+/// A client reset mid-handshake is dropped, and the socket that smoltcp makes listen again takes no
+/// other client as it; one reset once connected is accepted, reset, as on Linux.
+#[test]
+fn a_reset_client_is_accepted_only_once_connected() {
+    use smoltcp::wire::TcpControl;
+    let wire: &'static Wire = Box::leak(Box::default());
+    let (test, server, listener) = published_listener(wire, 4, |_| {});
+    let accept = || core_socket::accept(&server, listener, FileOpenFlags::NONE, test.sink.clone());
+    let (reset, next) = (40000, 40001);
+    let segment = |port, control, seq, ack| {
+        let client = SocketAddrV4::new(HOST_GATEWAY_IPV4_ADDRESS, port);
+        wire.to_guest
+            .lock()
+            .push_back(tcp_frame(wire, client, 80, control, seq, ack));
+    };
+    // In one run.
+    segment(reset, TcpControl::Syn, 1000, None);
+    segment(reset, TcpControl::Rst, 1001, None);
+    segment(next, TcpControl::Syn, 2000, None);
+    test.provider.poll();
+    assert!(matches!(accept(), Err(BrokerError::WouldBlock)));
+    let [(false, isn)] = tcp_to_host(wire)[..] else {
+        panic!("no SYN-ACK");
+    };
+    segment(next, TcpControl::None, 2001, Some(isn.wrapping_add(1)));
+    segment(next, TcpControl::Rst, 2001, None);
+    test.provider.poll();
+    let Ok(SocketOutcome::Completed(accepted)) = accept() else {
+        panic!("accept failed");
+    };
+    let next = SocketAddrV4::new(HOST_GATEWAY_IPV4_ADDRESS, next);
+    assert_eq!(accepted.remote_address, next);
+    assert_eq!(
+        receive(&server, accepted.handle, 8),
+        Ok(SocketOutcome::Failed(SocketError::ConnectionReset))
+    );
+}
+
+/// A client's retransmitted SYN, which the port's new listening socket may take ahead of the
+/// client's own, neither resets the client nor takes its place; nor does that socket take the
+/// client's reset.
+#[test]
+fn a_retransmitted_syn_is_not_another_client() {
+    use smoltcp::wire::TcpControl;
+    let wire: &'static Wire = Box::leak(Box::default());
+    // A slot freed ahead of the listening socket, which its successor takes.
+    let mut ahead = None;
+    let (test, server, listener) = published_listener(wire, 1, |test| {
+        let process = test.process();
+        let socket = test.socket(&process, SocketType::Datagram);
+        let bound = address([0, 0, 0, 0], 5000);
+        assert_eq!(
+            core_socket::bind(&process, socket, bound),
+            Ok(SocketOutcome::Completed(bound))
+        );
+        ahead = Some((process, socket));
+    });
+    let (process, socket) = ahead.unwrap();
+    process.close_object_reference(socket).unwrap();
+    let client = SocketAddrV4::new(HOST_GATEWAY_IPV4_ADDRESS, 40000);
+    let arrive = |control, seq, ack| {
+        wire.to_guest
+            .lock()
+            .push_back(tcp_frame(wire, client, 80, control, seq, ack));
+        test.provider.poll();
+    };
+    arrive(TcpControl::Syn, 1000, None);
+    let [(false, isn)] = tcp_to_host(wire)[..] else {
+        panic!("no SYN-ACK");
+    };
+    assert!(listening_ahead_of(&test, client));
+    // Its SYN-ACK lost.
+    arrive(TcpControl::Syn, 1000, None);
+    assert!(tcp_to_host(wire).iter().all(|&(reset, _)| !reset));
+    arrive(TcpControl::None, 1001, Some(isn.wrapping_add(1)));
+    let SocketOutcome::Completed(accepted) =
+        core_socket::accept(&server, listener, FileOpenFlags::NONE, test.sink.clone()).unwrap()
+    else {
+        panic!("accept failed");
+    };
+    assert_eq!(accepted.remote_address, client);
+    arrive(TcpControl::Rst, 1001, None);
+    assert_eq!(
+        receive(&server, accepted.handle, 10),
+        Ok(SocketOutcome::Failed(SocketError::ConnectionReset))
+    );
+}
+
+/// The buffers of a handshake that times out make room for what waits, as reaping does.
+#[test]
+fn an_expired_handshake_wakes_waiting_datagram_readers() {
+    use smoltcp::wire::TcpControl;
+    let wire: &'static Wire = Box::leak(Box::default());
+    let (test, _server, _listener) = published_listener(wire, 4, |_| {});
+    let process = test.process();
+    let socket = test.socket(&process, SocketType::Datagram);
+    let bound = address([0, 0, 0, 0], 53);
+    assert_eq!(
+        core_socket::bind(&process, socket, bound),
+        Ok(SocketOutcome::Completed(bound))
+    );
+    let client = SocketAddrV4::new(HOST_GATEWAY_IPV4_ADDRESS, 40000);
+    wire.to_guest
+        .lock()
+        .push_back(tcp_frame(wire, client, 80, TcpControl::Syn, 1000, None));
+    test.provider.poll();
+    // Only the handshake's end can free room.
+    fill_budget(&test);
+    let guest = SocketAddrV4::new(GUEST_IPV4_ADDRESS, 53);
+    wire.to_guest
+        .lock()
+        .push_back(udp_frame(wire, client, guest, b"late"));
+    test.provider.poll();
+    let readable = || {
+        test.published(socket)
+            .is_some_and(|flags| flags.contains(ReadinessFlags::READ))
+    };
+    assert!(!readable());
+    test.clock.advance(CONNECT_TIMEOUT);
+    test.provider.poll();
+    assert!(readable());
+}
+
+/// Whether the listening socket comes ahead of `client`'s, so that smoltcp gives it the client's
+/// segments first.
+fn listening_ahead_of(test: &Test, client: SocketAddrV4) -> bool {
+    let stack = test.provider.0.stack.lock();
+    let find = |client: Option<SocketAddrV4>| {
+        (stack.sockets.set.iter())
+            .find(|(_, socket)| {
+                tcp::Socket::downcast(socket).is_some_and(|socket| match client {
+                    None => socket.state() == tcp::State::Listen,
+                    Some(client) => socket.remote_endpoint().map(socket_address) == Some(client),
+                })
+            })
+            .map(|(handle, _)| handle)
+            .expect("the socket exists")
+    };
+    find(None) < find(Some(client))
+}
+
+/// Sends the guest's port 80 a segment from the host's `port`, and runs the stack.
+fn from_client(
+    test: &Test,
+    wire: &Wire,
+    port: u16,
+    control: smoltcp::wire::TcpControl,
+    seq: u32,
+    ack: Option<u32>,
+) {
+    let client = SocketAddrV4::new(HOST_GATEWAY_IPV4_ADDRESS, port);
+    wire.to_guest
+        .lock()
+        .push_back(tcp_frame(wire, client, 80, control, seq, ack));
+    test.provider.poll();
+}
+
+/// Connects the host's `port` to the guest's port 80, from sequence number 1000.
+fn handshake(test: &Test, wire: &Wire, port: u16) {
+    use smoltcp::wire::TcpControl;
+    tcp_to_host(wire);
+    from_client(test, wire, port, TcpControl::Syn, 1000, None);
+    let [(false, isn)] = tcp_to_host(wire)[..] else {
+        panic!("no SYN-ACK");
+    };
+    from_client(
+        test,
+        wire,
+        port,
+        TcpControl::None,
+        1001,
+        Some(isn.wrapping_add(1)),
+    );
+}
+
+/// As Linux, a SYN beyond the backlog is dropped, for its client to send again; a client of a
+/// listener that closes before accepting it is reset.
+#[test]
+fn clients_beyond_the_backlog_wait_and_unaccepted_ones_are_reset() {
+    use smoltcp::wire::TcpControl;
+    let wire: &'static Wire = Box::leak(Box::default());
+    let (test, server, listener) = published_listener(wire, 1, |_| {});
+    handshake(&test, wire, 40000);
+    from_client(&test, wire, 40001, TcpControl::Syn, 1000, None);
+    assert_eq!(tcp_to_host(wire), []);
+    assert!(matches!(
+        core_socket::accept(&server, listener, FileOpenFlags::NONE, test.sink.clone()),
+        Ok(SocketOutcome::Completed(_))
+    ));
+    handshake(&test, wire, 40001);
+    server.close_object_reference(listener).unwrap();
+    test.provider.poll();
+    assert!(matches!(tcp_to_host(wire)[..], [(true, _)]));
+}
+
+/// As beyond the backlog, a SYN beyond the memory budget is dropped, for its client to send again;
+/// the next once there is room is taken.
+#[test]
+fn syns_beyond_the_memory_budget_are_dropped() {
+    use smoltcp::wire::TcpControl;
+    let wire: &'static Wire = Box::leak(Box::default());
+    let (test, _server, _listener) = published_listener(wire, 4, |_| {});
+    let room = fill_budget(&test);
+    // The listening socket made before takes its client.
+    from_client(&test, wire, 40000, TcpControl::Syn, 1000, None);
+    assert!(matches!(tcp_to_host(wire)[..], [(false, _)]));
+    for port in [40001, 40002] {
+        from_client(&test, wire, port, TcpControl::Syn, 1000, None);
+        assert_eq!(tcp_to_host(wire), [], "{port}");
+    }
+    test.provider.0.stack.lock().sockets.queued -= room;
+    test.provider.poll();
+    from_client(&test, wire, 40003, TcpControl::Syn, 1000, None);
+    assert!(matches!(tcp_to_host(wire)[..], [(false, _)]));
+}
+
+/// The resets of clients a published port refused, which cannot go out yet, go first beyond the
+/// bound on connections finishing, before those the guest closed.
+#[test]
+fn refused_clients_leave_the_guest_s_closes_to_finish() {
+    use smoltcp::wire::TcpControl;
+    let wire: &'static Wire = Box::leak(Box::default());
+    let gateway = HOST_GATEWAY_IPV4_ADDRESS.octets();
+    let publishing = publishing(IpProtocol::Tcp, 80, gateway);
+    let test = Test::with(
+        Some(wire),
+        &BrokerCoreLimits::DEFAULT,
+        publishing,
+        &anywhere(),
+    );
+    let mut host = Host::new(wire, &test.clock);
+    let (process, connection) = echo_connection(&test, &mut host);
+    let _listener = listener(&test, address([0, 0, 0, 0], 80), 4);
+    // Nothing goes out any more: the close waits to send its FIN, the refusals their resets.
+    *wire.budget.lock() = Some(0);
+    process.close_object_reference(connection).unwrap();
+    let finishing = {
+        let stack = test.provider.0.stack.lock();
+        assert_eq!(stack.closing.len(), 1);
+        stack.closing[0].handle
+    };
+    for port in 0..=u16::try_from(MAX_CLOSING).unwrap() {
+        let stranger = SocketAddrV4::new(Ipv4Addr::new(10, 0, 2, 2), 40000 + port);
+        wire.to_guest
+            .lock()
+            .push_back(tcp_frame(wire, stranger, 80, TcpControl::Syn, 1000, None));
+        test.provider.poll();
+    }
+    let stack = test.provider.0.stack.lock();
+    assert!(stack.closing.len() <= MAX_CLOSING);
+    let state = stack.sockets.set.get::<tcp::Socket>(finishing).state();
+    assert_eq!(state, tcp::State::FinWait1);
+}
+
+/// A client accepted long after its handshake times out counting from when it was last heard from,
+/// as smoltcp does, not at once.
+#[test]
+fn a_client_accepted_late_times_out_from_when_it_was_heard() {
+    let wire: &'static Wire = Box::leak(Box::default());
+    let (test, server, listener) = published_listener(wire, 4, |_| {});
+    handshake(&test, wire, 40000);
+    test.clock.advance(Duration::from_mins(16));
+    // Else the guest sends nothing, so times nothing out.
+    wire.to_guest.lock().push_back(arp_request(wire));
+    test.provider.poll();
+    let SocketOutcome::Completed(accepted) =
+        core_socket::accept(&server, listener, FileOpenFlags::NONE, test.sink.clone()).unwrap()
+    else {
+        panic!("accept failed");
+    };
+    // Arms the timeout.
+    core_socket::set_option(
+        &server,
+        accepted.handle,
+        litebox_broker_protocol::socket::SocketOptionValue::KeepAlive(true),
+    )
+    .unwrap();
+    test.clock.advance(Duration::from_millis(1));
+    test.provider.poll();
+    assert_eq!(
+        receive(&server, accepted.handle, 8),
+        Err(BrokerError::WouldBlock)
+    );
+}
+
+/// A SYN dropped silently leaves the listening socket that took it its buffers, which the next
+/// client then takes, though the memory budget has no room for another.
+#[test]
+fn a_dropped_syn_leaves_the_listening_socket_its_buffers() {
+    use smoltcp::wire::TcpControl;
+    let wire: &'static Wire = Box::leak(Box::default());
+    // A slot freed ahead of the listening socket, which its successor takes, ahead of the client.
+    let mut ahead = None;
+    let (test, _server, _listener) = published_listener(wire, 4, |test| {
+        let process = test.process();
+        let socket = test.socket(&process, SocketType::Datagram);
+        let bound = address([0, 0, 0, 0], 5000);
+        assert_eq!(
+            core_socket::bind(&process, socket, bound),
+            Ok(SocketOutcome::Completed(bound))
+        );
+        ahead = Some((process, socket));
+    });
+    let (process, socket) = ahead.unwrap();
+    process.close_object_reference(socket).unwrap();
+    from_client(&test, wire, 40000, TcpControl::Syn, 1000, None);
+    tcp_to_host(wire);
+    let first = SocketAddrV4::new(HOST_GATEWAY_IPV4_ADDRESS, 40000);
+    assert!(listening_ahead_of(&test, first));
+    fill_budget(&test);
+    // In one run: the first client's SYN again, which the listening socket takes and drops, then
+    // another client's.
+    for port in [40000, 40001] {
+        let client = SocketAddrV4::new(HOST_GATEWAY_IPV4_ADDRESS, port);
+        wire.to_guest
+            .lock()
+            .push_back(tcp_frame(wire, client, 80, TcpControl::Syn, 1000, None));
+    }
+    test.provider.poll();
+    assert!(matches!(tcp_to_host(wire)[..], [(false, _)]));
 }

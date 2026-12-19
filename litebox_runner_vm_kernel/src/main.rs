@@ -10,11 +10,11 @@
 //! The VM exits ([`power::exit`]) with success if init exits with 0 or the
 //! OP-TEE tests pass. Runner processes' standard streams are the VM's console
 //! device, if there is one, their sockets reach the VM's network device, if
-//! there is one, as the payload's `policy` allows ([`init::POLICY`]), and
-//! their vsock sockets the host through the VM's socket device, if there is
-//! one; programs also see directories of the virtio-fs devices' exports,
-//! read-only or writable, where the payload's `binds` puts them
-//! ([`init::BINDS`]).
+//! there is one, and its clients reach them, as the payload's `policy`
+//! allows ([`init::POLICY`]), and their vsock sockets the host through the
+//! VM's socket device, if there is one; programs also see directories of the
+//! virtio-fs devices' exports, read-only or writable, where the payload's
+//! `binds` puts them ([`init::BINDS`]).
 //!
 //! Every CPU runs the processes ([`litebox_shim_vm_kernel::sched`],
 //! [`cpu_main`]).
@@ -94,9 +94,9 @@ fn kernel_main(kernel: Kernel) -> ! {
         PidNamespaceOptions::default()
     };
     let runner_args = guest_user_args(&kernel);
-    let socket_policy = payload
+    let policy = payload
         .file(init::POLICY)
-        .map_or_else(litebox_broker_core::SocketPolicy::guest_network, |text| {
+        .map_or_else(policy::Policy::default, |text| {
             policy::parse(text).unwrap_or_else(|error| panic!("{}: {error}", init::POLICY))
         });
     let mut binds = payload.file(init::BINDS).map_or_else(Vec::new, |text| {
@@ -120,7 +120,8 @@ fn kernel_main(kernel: Kernel) -> ! {
         pod_archive: kernel.boot_info.cmdline_value(init::POD_ARCHIVE_KEY) == Some("1"),
         shares,
         network: devices.network(),
-        socket_policy,
+        socket_policy: policy.sockets,
+        publishing: policy.publishing,
         vsock: devices.vsock(),
         allow_process_duplication: true,
         pid_namespace,
@@ -208,6 +209,7 @@ fn run_optee(
         shares: alloc::vec::Vec::new(),
         network: devices.network(),
         socket_policy: litebox_broker_core::SocketPolicy::guest_network(),
+        publishing: litebox_broker_smoltcp::Publishing::default(),
         vsock: devices.vsock(),
         allow_process_duplication: false,
         pid_namespace: PidNamespaceOptions::default(),
