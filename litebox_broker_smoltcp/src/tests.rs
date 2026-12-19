@@ -364,6 +364,16 @@ impl Test {
         publishing: Publishing,
         policy: &SocketPolicy,
     ) -> Self {
+        Self::configured(link, limits, publishing, Ipv4Config::default(), policy)
+    }
+
+    fn configured(
+        link: Option<&'static dyn Network>,
+        limits: &BrokerCoreLimits,
+        publishing: Publishing,
+        ipv4: Ipv4Config,
+        policy: &SocketPolicy,
+    ) -> Self {
         let clock = Arc::new(ManualTimerProvider::default());
         // Not at the clock's origin.
         clock.advance(Duration::from_secs(1));
@@ -373,6 +383,7 @@ impl Test {
             clock.clone(),
             link,
             publishing,
+            ipv4,
             random,
         ));
         let broker = TestBrokerBuilder::new(
@@ -497,6 +508,41 @@ fn pair(test: &Test, destination: [u8; 4]) -> Pair {
         connector,
         accepted: accepted.handle,
     }
+}
+
+#[test]
+fn only_the_configured_guest_ip_and_loopback_are_internal() {
+    let guest = Ipv4Addr::new(10, 244, 1, 9);
+    let gateway = Ipv4Addr::new(10, 244, 1, 1);
+    let test = Test::configured(
+        None,
+        &BrokerCoreLimits::DEFAULT,
+        Publishing::default(),
+        Ipv4Config::new(guest, 20, gateway).unwrap(),
+        &SocketPolicy::guest_network(),
+    );
+    let pair = pair(&test, guest.octets());
+    let process = &pair.client;
+    let udp = test.socket(process, SocketType::Datagram);
+    for ip in [GUEST_IPV4_ADDRESS, gateway, Ipv4Addr::new(10, 244, 1, 10)] {
+        let external = SocketAddrV4::new(ip, 8080);
+        assert_eq!(
+            core_socket::bind(process, udp, external),
+            Ok(SocketOutcome::Failed(SocketError::AddressNotAvailable))
+        );
+        for kind in [SocketType::Stream, SocketType::Datagram] {
+            let socket = test.socket(process, kind);
+            assert_eq!(
+                core_socket::connect(process, socket, external),
+                Ok(SocketOutcome::Failed(SocketError::PolicyDenied))
+            );
+        }
+    }
+    let local = SocketAddrV4::new(guest, 8080);
+    assert_eq!(
+        core_socket::bind(process, udp, local),
+        Ok(SocketOutcome::Completed(local))
+    );
 }
 
 #[test]
@@ -828,7 +874,14 @@ fn a_send_whose_copy_faults_where_the_send_queue_wraps_sends_nothing() {
 #[test]
 fn external_udp_goes_through_the_gateway() {
     let wire: &'static Wire = Box::leak(Box::default());
-    let test = Test::new(Some(wire));
+    // The guest has no connected subnet. It must resolve the configured next hop on the wire.
+    let test = Test::configured(
+        Some(wire),
+        &BrokerCoreLimits::DEFAULT,
+        Publishing::default(),
+        Ipv4Config::new(GUEST_IPV4_ADDRESS, 32, HOST_GATEWAY_IPV4_ADDRESS).unwrap(),
+        &anywhere(),
+    );
     let mut host = Host::new(wire, &test.clock);
     let mut udp = smoltcp::socket::udp::Socket::new(
         smoltcp::socket::udp::PacketBuffer::new(
@@ -4045,6 +4098,237 @@ fn a_larger_mtu_carries_packets_up_to_it_whole() {
         panic!("receive failed");
     };
     assert_eq!(datagram.data, data);
+}
+
+#[test]
+fn a_route_mtu_limits_sends_but_not_replies_on_the_link() {
+    use smoltcp::wire::{EthernetFrame, EthernetProtocol};
+    let wire: &'static Wire = Box::leak(Box::default());
+    let route_mtu = 1450;
+    let ipv4 = Ipv4Config::default()
+        .with_route_mtu(route_mtu)
+        .unwrap()
+        .with_gateway_mac(EthernetAddress([2, 0, 0, 0, 0, 1]))
+        .unwrap();
+    let test = Test::configured(
+        Some(wire),
+        &BrokerCoreLimits::DEFAULT,
+        Publishing::default(),
+        ipv4,
+        &anywhere(),
+    );
+    let process = test.process();
+    let socket = test.socket(&process, SocketType::Datagram);
+    let guest = SocketAddrV4::new(GUEST_IPV4_ADDRESS, 5000);
+    assert_eq!(
+        core_socket::bind(&process, socket, guest),
+        Ok(SocketOutcome::Completed(guest))
+    );
+    let remote = address([192, 0, 2, 42], 53);
+    let data = vec![7; MTU - IPV4_HEADER_LEN - UDP_HEADER_LEN];
+    // The permanent gateway doesn't answer ARP, even after smoltcp's cache expires.
+    for _ in 0..2 {
+        assert_eq!(
+            core_socket::send_to(&process, socket, &data, SendFlags::NONE, Some(remote)),
+            Ok(SocketOutcome::Completed(data.len()))
+        );
+        test.provider.poll();
+        let sent = wire.to_host.lock().drain(..).collect::<Vec<_>>();
+        assert_eq!(sent.len(), 2);
+        for frame in sent {
+            assert!(frame.len() <= ETHERNET_HEADER_LEN + route_mtu);
+            let ethernet = EthernetFrame::new_checked(&frame[..]).unwrap();
+            assert_eq!(ethernet.ethertype(), EthernetProtocol::Ipv4);
+            assert_eq!(ethernet.dst_addr(), EthernetAddress([2, 0, 0, 0, 0, 1]));
+        }
+        wire.to_guest
+            .lock()
+            .push_back(udp_frame(wire, remote, guest, &data));
+        test.provider.poll();
+        let SocketOutcome::Completed(datagram) =
+            receive_data_from(&process, socket, data.len(), ReceiveFromFlags::NONE).unwrap()
+        else {
+            panic!("receive failed");
+        };
+        assert_eq!(datagram.data, data);
+        test.clock.advance(Duration::from_secs(120));
+    }
+}
+
+#[test]
+fn a_permanent_gateway_is_ready_for_the_first_ingress_reply() {
+    use smoltcp::wire::{IpProtocol as Protocol, TcpControl};
+    let wire: &'static Wire = Box::leak(Box::default());
+    let ipv4 = Ipv4Config::new(GUEST_IPV4_ADDRESS, 32, HOST_GATEWAY_IPV4_ADDRESS)
+        .unwrap()
+        .with_gateway_mac(EthernetAddress([2, 0, 0, 0, 0, 1]))
+        .unwrap();
+    let test = Test::configured(
+        Some(wire),
+        &BrokerCoreLimits::DEFAULT,
+        Publishing::default(),
+        ipv4,
+        &anywhere(),
+    );
+    wire.to_guest
+        .lock()
+        .extend(fragments_to_guest(Protocol::Icmp, 1, &echo_request(32)));
+    test.provider.poll();
+    assert_echo_reply(&packets_to_host(wire), 32);
+    wire.to_host.lock().clear();
+
+    // A closed port's reset is also generated during ingress, even after the cache expires.
+    test.clock.advance(Duration::from_secs(120));
+    wire.to_guest.lock().push_back(tcp_frame(
+        wire,
+        address([192, 0, 2, 1], 4000),
+        80,
+        TcpControl::Syn,
+        1,
+        None,
+    ));
+    test.provider.poll();
+    assert!(matches!(tcp_to_host(wire).as_slice(), [(true, _)]));
+}
+
+#[test]
+fn a_permanent_gateway_survives_neighbor_cache_pressure_during_ingress() {
+    use smoltcp::wire::{ArpPacket, IpProtocol as Protocol, TcpControl};
+    let wire: &'static Wire = Box::leak(Box::default());
+    let ipv4 = Ipv4Config::default()
+        .with_gateway_mac(EthernetAddress([2, 0, 0, 0, 0, 1]))
+        .unwrap();
+    let test = Test::configured(
+        Some(wire),
+        &BrokerCoreLimits::DEFAULT,
+        Publishing::default(),
+        ipv4,
+        &anywhere(),
+    );
+    // Fill smoltcp's eight entries before each immediate reply in the same poll.
+    let burst = |first: u8| {
+        wire.to_guest.lock().extend((first..first + 8).map(|last| {
+            let mut frame = arp_request(wire);
+            ArpPacket::new_unchecked(&mut frame[ETHERNET_HEADER_LEN..])
+                .set_source_protocol_addr(&[10, 0, 2, last]);
+            frame
+        }));
+    };
+    burst(16);
+    wire.to_guest
+        .lock()
+        .extend(fragments_to_guest(Protocol::Icmp, 1, &echo_request(32)));
+    burst(24);
+    wire.to_guest.lock().push_back(tcp_frame(
+        wire,
+        address([192, 0, 2, 1], 4000),
+        80,
+        TcpControl::Syn,
+        1,
+        None,
+    ));
+    test.provider.poll();
+    let packets = packets_to_host(wire);
+    assert_eq!(packets.len(), 2);
+    assert_echo_reply(&packets[..1], 32);
+    assert!(matches!(tcp_to_host(wire).as_slice(), [(true, _)]));
+}
+
+#[test]
+fn a_permanent_gateway_does_not_wait_for_another_neighbors_arp() {
+    use smoltcp::wire::{EthernetFrame, EthernetProtocol};
+    let wire: &'static Wire = Box::leak(Box::default());
+    let ipv4 = Ipv4Config::default()
+        .with_gateway_mac(EthernetAddress([2, 0, 0, 0, 0, 1]))
+        .unwrap();
+    let test = Test::configured(
+        Some(wire),
+        &BrokerCoreLimits::DEFAULT,
+        Publishing::default(),
+        ipv4,
+        &anywhere(),
+    );
+    let process = test.process();
+    for ip in [[10, 0, 2, 42], [192, 0, 2, 42]] {
+        let socket = test.socket(&process, SocketType::Datagram);
+        assert_eq!(
+            core_socket::send_to(
+                &process,
+                socket,
+                b"query",
+                SendFlags::NONE,
+                Some(address(ip, 53))
+            ),
+            Ok(SocketOutcome::Completed(5))
+        );
+    }
+    test.provider.poll();
+    let sent: Vec<_> = wire
+        .to_host
+        .lock()
+        .iter()
+        .map(|frame| EthernetFrame::new_checked(&frame[..]).unwrap().ethertype())
+        .collect();
+    assert_eq!(sent, [EthernetProtocol::Arp, EthernetProtocol::Ipv4]);
+}
+
+#[test]
+fn a_connected_subnet_answers_arp_without_replacing_the_gateway() {
+    check_off_link_arp(24);
+}
+
+#[test]
+fn a_point_to_point_link_answers_arp_without_replacing_the_gateway() {
+    check_off_link_arp(32);
+}
+
+fn check_off_link_arp(prefix: u8) {
+    use smoltcp::wire::{ArpOperation, ArpPacket, EthernetFrame, EthernetProtocol};
+    let wire: &'static Wire = Box::leak(Box::default());
+    let test = Test::configured(
+        Some(wire),
+        &BrokerCoreLimits::DEFAULT,
+        Publishing::default(),
+        Ipv4Config::new(GUEST_IPV4_ADDRESS, prefix, HOST_GATEWAY_IPV4_ADDRESS).unwrap(),
+        &anywhere(),
+    );
+    let request = arp_request(wire);
+    let gateway = EthernetFrame::new_checked(&request[..]).unwrap().src_addr();
+    wire.to_guest.lock().push_back(request.clone());
+    test.provider.poll();
+    wire.to_host.lock().clear();
+
+    let mac = EthernetAddress([2, 0, 0, 0, 0, 42]);
+    for ip in [[0; 4], [192, 0, 2, 42]] {
+        let mut other = request.clone();
+        let mut frame = EthernetFrame::new_unchecked(&mut other[..]);
+        frame.set_dst_addr(EthernetAddress::BROADCAST);
+        frame.set_src_addr(mac);
+        let mut arp = ArpPacket::new_unchecked(frame.payload_mut());
+        arp.set_source_hardware_addr(&mac.0);
+        arp.set_source_protocol_addr(&ip);
+        wire.to_guest.lock().push_back(other);
+        test.provider.poll();
+        let reply = wire.to_host.lock().pop_front().unwrap();
+        let reply = EthernetFrame::new_checked(&reply[..]).unwrap();
+        assert_eq!(reply.dst_addr(), mac);
+        let arp = ArpPacket::new_checked(reply.payload()).unwrap();
+        assert_eq!(arp.operation(), ArpOperation::Reply);
+        assert_eq!(arp.source_protocol_addr(), GUEST_IPV4_ADDRESS.octets());
+        assert_eq!(arp.target_protocol_addr(), ip);
+    }
+
+    let process = test.process();
+    let socket = test.socket(&process, SocketType::Datagram);
+    let remote = address([192, 0, 2, 5], 53);
+    assert_eq!(
+        core_socket::send_to(&process, socket, b"query", SendFlags::NONE, Some(remote)),
+        Ok(SocketOutcome::Completed(5))
+    );
+    let sent = wire.to_host.lock().pop_front().unwrap();
+    let sent = EthernetFrame::new_checked(&sent[..]).unwrap();
+    assert_eq!(sent.ethertype(), EthernetProtocol::Ipv4);
+    assert_eq!(sent.dst_addr(), gateway);
 }
 
 /// The host's ARP request for the guest, which tells the guest the host's MAC.

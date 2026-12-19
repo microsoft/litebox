@@ -291,6 +291,7 @@ fn guest_binding_namespaces_support_exact_and_wildcard_guest_addresses() {
     );
     assert_eq!(
         GuestSocketBinding {
+            guest: GuestIpv4::default(),
             local_address: private,
             transport: GuestTransport::Tcp,
             automatic: false,

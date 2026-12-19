@@ -5,16 +5,55 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
-use core::net::SocketAddrV4;
+use core::net::{Ipv4Addr, SocketAddrV4};
 use smoltcp::phy::{self, DeviceCapabilities, Medium};
 use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{
-    ETHERNET_HEADER_LEN, EthernetAddress, EthernetFrame, EthernetProtocol, IpAddress, IpProtocol,
-    Ipv4Packet, TcpPacket, UdpPacket,
+    ArpOperation, ArpPacket, ArpRepr, ETHERNET_HEADER_LEN, EthernetAddress, EthernetFrame,
+    EthernetProtocol, IpAddress, IpProtocol, Ipv4Packet, TcpPacket, UdpPacket,
 };
 
 use super::Network;
 use super::reassembly::{Added, Reassembler, is_fragment};
+
+/// On a point-to-point link every destination has the same next hop. Only ARP needs to
+/// distinguish smoltcp's on-subnet neighbor from the gateway; IP packets pass unchanged.
+#[derive(Clone, Copy)]
+pub(super) struct Peer {
+    pub neighbor: Ipv4Addr,
+    pub gateway: Ipv4Addr,
+}
+
+fn arp(frame: &mut [u8]) -> Option<(ArpPacket<&mut [u8]>, ArpRepr)> {
+    if EthernetFrame::new_checked(&*frame).ok()?.ethertype() != EthernetProtocol::Arp {
+        return None;
+    }
+    let packet = ArpPacket::new_checked(&mut frame[ETHERNET_HEADER_LEN..]).ok()?;
+    let repr = ArpRepr::parse(&packet).ok()?;
+    Some((packet, repr))
+}
+
+#[derive(Clone, Copy)]
+struct Neighbor {
+    mac: EthernetAddress,
+    ip: Ipv4Addr,
+}
+
+fn reply(frame: &mut [u8], source: Neighbor, target: Neighbor) -> usize {
+    let arp = ArpRepr::EthernetIpv4 {
+        operation: ArpOperation::Reply,
+        source_hardware_addr: source.mac,
+        source_protocol_addr: source.ip,
+        target_hardware_addr: target.mac,
+        target_protocol_addr: target.ip,
+    };
+    let mut ethernet = EthernetFrame::new_unchecked(frame);
+    ethernet.set_src_addr(source.mac);
+    ethernet.set_dst_addr(target.mac);
+    ethernet.set_ethertype(EthernetProtocol::Arp);
+    arp.emit(&mut ArpPacket::new_unchecked(ethernet.payload_mut()));
+    ETHERNET_HEADER_LEN + arp.buffer_len()
+}
 
 /// A received frame may carry a VLAN tag beyond its MTU.
 const VLAN_TAG_LEN: usize = 4;
@@ -39,8 +78,8 @@ const MAX_SENT_FRAME: usize = ETHERNET_HEADER_LEN + u16::MAX as usize;
 /// covers every frame taken off the device.
 ///
 /// smoltcp sees an MTU of any IPv4 packet, so it never fragments; the device
-/// fragments beyond the [`Network`] device's MTU and reassembles instead, and
-/// clamps TCP's MSS option to a frame's. Without path MTU discovery, a packet
+/// fragments and clamps TCP's MSS to the smaller of the route and link MTUs,
+/// but receives frames up to the link MTU. Without path MTU discovery, a packet
 /// goes without smoltcp's Don't Fragment, for a router onto a smaller link to
 /// fragment it (as Linux's `ip_no_pmtu_disc`), and so with an identification
 /// of its own (RFC 6864).
@@ -48,6 +87,10 @@ const MAX_SENT_FRAME: usize = ETHERNET_HEADER_LEN + u16::MAX as usize;
 /// there is; meanwhile smoltcp's packets wait in smoltcp, and replies that
 /// need fragmenting are dropped.
 pub(super) struct Ethernet {
+    /// The sole next hop on a point-to-point link.
+    peer: Option<Peer>,
+    /// The guest's actual address and subnet, before any point-to-point adaptation.
+    cidr: smoltcp::wire::Ipv4Cidr,
     network: &'static dyn Network,
     receive: Vec<u8>,
     reassembler: Reassembler,
@@ -65,8 +108,12 @@ pub(super) struct Ethernet {
 /// The device's sending side.
 struct Output {
     network: &'static dyn Network,
-    /// The [`Network`] device's.
+    /// The link MTU limited by the routes' MTUs.
     mtu: usize,
+    /// The statically configured gateway, if ARP cannot resolve it on the link.
+    permanent: Option<Neighbor>,
+    /// The next receive supplies the permanent neighbor to smoltcp before any wire traffic.
+    gateway_reply: bool,
     /// smoltcp's frame.
     frame: Vec<u8>,
     /// A fragment being made.
@@ -90,11 +137,19 @@ struct Output {
 
 impl Ethernet {
     /// `random` gives packets their identifications.
-    pub(super) fn new(network: &'static dyn Network, random: fn() -> u64) -> Self {
-        let mtu = network.mtu();
+    pub(super) fn new(
+        network: &'static dyn Network,
+        ipv4: super::Ipv4Config,
+        peer: Option<Peer>,
+        random: fn() -> u64,
+    ) -> Self {
+        let link_mtu = network.mtu();
+        let mtu = ipv4.route_mtu.map_or(link_mtu, |route| route.min(link_mtu));
         Self {
             network,
-            receive: vec![0; ETHERNET_HEADER_LEN + VLAN_TAG_LEN + mtu],
+            peer,
+            cidr: ipv4.cidr,
+            receive: vec![0; ETHERNET_HEADER_LEN + VLAN_TAG_LEN + link_mtu],
             reassembler: Reassembler::default(),
             reassembled: Vec::new(),
             heard: Vec::new(),
@@ -103,6 +158,11 @@ impl Ethernet {
             output: Output {
                 network,
                 mtu,
+                permanent: ipv4.gateway_mac.map(|mac| Neighbor {
+                    mac,
+                    ip: ipv4.gateway,
+                }),
+                gateway_reply: false,
                 frame: vec![0; MAX_SENT_FRAME],
                 fragment: vec![0; ETHERNET_HEADER_LEN + mtu],
                 held: vec![0; MAX_SENT_FRAME],
@@ -116,6 +176,10 @@ impl Ethernet {
                 sent_udp: Vec::new(),
             },
         }
+    }
+
+    pub(super) fn gateway_reply_pending(&self) -> bool {
+        self.output.gateway_reply
     }
 
     /// Sends what it can of the held packet.
@@ -145,9 +209,11 @@ impl Ethernet {
         self.output.held_next.is_some()
     }
 
-    /// Drops expired partial packets.
-    pub(super) fn expire(&mut self, now: Instant) {
+    pub(super) fn begin_poll(&mut self, now: Instant) {
         self.reassembler.expire(now);
+        // Prime smoltcp before ingress: immediate replies aren't retried on a cache miss,
+        // and a lookup for another neighbor can rate-limit ARP for the whole interface.
+        self.output.gateway_reply = self.output.permanent.is_some();
     }
 
     /// When a partial packet next expires.
@@ -162,10 +228,17 @@ impl phy::Device for Ethernet {
 
     fn receive(&mut self, now: Instant) -> Option<(RxToken<'_>, EthernetTxToken<'_>)> {
         self.output.now = now;
-        let len = self.network.receive(&mut self.receive)?;
-        // Truncated (longer than any the stack sends), or not admitted.
         let mac = EthernetAddress(self.network.mac());
-        let len = if len <= self.receive.len() && admits(&self.receive[..len], mac) {
+        let guest = self.cidr.address();
+        let len = if let Some(gateway) = self.output.permanent
+            && core::mem::take(&mut self.output.gateway_reply)
+        {
+            reply(&mut self.receive, gateway, Neighbor { mac, ip: guest })
+        } else {
+            self.network.receive(&mut self.receive)?
+        };
+        // Truncated (longer than any the stack sends), or not admitted.
+        let len = if len <= self.receive.len() && admits(&self.receive[..len], mac, guest) {
             len
         } else {
             0
@@ -203,14 +276,87 @@ impl phy::Device for Ethernet {
                 self.datagram |= matches!(ip.next_header(), IpProtocol::Udp | IpProtocol::Icmp);
             }
         }
-        Some((RxToken(frame), EthernetTxToken(&mut self.output)))
+        if let Some((
+            mut packet,
+            ArpRepr::EthernetIpv4 {
+                operation,
+                source_hardware_addr: sender,
+                source_protocol_addr: source,
+                target_protocol_addr: target,
+                ..
+            },
+        )) = arp(frame)
+        {
+            // A node may ask from an address on another interface. Answer without letting
+            // smoltcp learn an off-link neighbor or replace a permanent gateway entry.
+            let on_link = match self.peer {
+                Some(peer) => source == peer.gateway,
+                None => self.cidr.contains_addr(&source),
+            };
+            // RFC 5227 probes use 0.0.0.0: answer them without learning a neighbor.
+            if source.is_unspecified()
+                || !on_link
+                || self
+                    .output
+                    .permanent
+                    .is_some_and(|gateway| source == gateway.ip && sender != gateway.mac)
+            {
+                if operation == ArpOperation::Request
+                    && target == guest
+                    && sender.is_unicast()
+                    && !source.is_multicast()
+                    && !source.is_broadcast()
+                    && self.network.can_transmit()
+                {
+                    let len = reply(
+                        frame,
+                        Neighbor { mac, ip: target },
+                        Neighbor {
+                            mac: sender,
+                            ip: source,
+                        },
+                    );
+                    self.network.transmit(&frame[..len]);
+                }
+                return Some((
+                    RxToken(&[]),
+                    EthernetTxToken {
+                        output: &mut self.output,
+                        gateway: None,
+                    },
+                ));
+            }
+            if let Some(peer) = self.peer {
+                packet.set_source_protocol_addr(&peer.neighbor.octets());
+            } else if target == guest
+                && self
+                    .output
+                    .permanent
+                    .is_some_and(|gateway| source != gateway.ip)
+            {
+                // Learning another neighbor can evict the gateway in this very poll. Restore it
+                // before the next wire frame, whose reply might need it immediately.
+                self.output.gateway_reply = true;
+            }
+        }
+        Some((
+            RxToken(frame),
+            EthernetTxToken {
+                output: &mut self.output,
+                gateway: self.peer.map(|peer| peer.gateway),
+            },
+        ))
     }
 
     fn transmit(&mut self, now: Instant) -> Option<EthernetTxToken<'_>> {
         self.output.now = now;
         self.output.flush();
-        (self.output.held_next.is_none() && self.network.can_transmit())
-            .then_some(EthernetTxToken(&mut self.output))
+        (self.output.held_next.is_none() && self.network.can_transmit()).then_some(
+            EthernetTxToken {
+                output: &mut self.output,
+                gateway: self.peer.map(|peer| peer.gateway),
+            },
+        )
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -394,7 +540,7 @@ pub(super) fn clamp_mss(packet: &mut [u8], received: bool, mtu: usize) {
 /// traffic); a destination on loopback or in `0.0.0.0/8`. smoltcp drops
 /// broadcast and multicast sources itself. Without this, e.g., a datagram
 /// "from 127.0.0.1" would reach a socket connected to a loopback peer.
-pub(super) fn admits(frame: &[u8], mac: EthernetAddress) -> bool {
+pub(super) fn admits(frame: &[u8], mac: EthernetAddress, guest: Ipv4Addr) -> bool {
     let Ok(ethernet) = EthernetFrame::new_checked(frame) else {
         return true;
     };
@@ -410,7 +556,7 @@ pub(super) fn admits(frame: &[u8], mac: EthernetAddress) -> bool {
     };
     let martian = |address: core::net::Ipv4Addr| address.is_loopback() || address.octets()[0] == 0;
     let (source, destination) = (ip.src_addr(), ip.dst_addr());
-    !(martian(source) || source == super::GUEST_IPV4_ADDRESS || martian(destination))
+    !(martian(source) || source == guest || martian(destination))
 }
 
 /// Connections, as (local, remote) endpoints, that TCP segments came for,
@@ -448,12 +594,32 @@ impl phy::RxToken for RxToken<'_> {
     }
 }
 
-pub(super) struct EthernetTxToken<'a>(&'a mut Output);
+pub(super) struct EthernetTxToken<'a> {
+    output: &'a mut Output,
+    /// A point-to-point link's actual ARP target.
+    gateway: Option<Ipv4Addr>,
+}
 
 impl phy::TxToken for EthernetTxToken<'_> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
-        let result = f(&mut self.0.frame[..len]);
-        self.0.send_frame(len);
+        let frame = &mut self.output.frame[..len];
+        let result = f(frame);
+        if (self.gateway.is_some() || self.output.permanent.is_some())
+            && let Some((mut packet, _)) = arp(frame)
+        {
+            if let Some(target) = self.gateway {
+                packet.set_target_protocol_addr(&target.octets());
+            }
+            // The entry can still be evicted during a burst of ingress frames.
+            if let Some(gateway) = self.output.permanent
+                && packet.operation() == ArpOperation::Request
+                && packet.target_protocol_addr() == gateway.ip.octets()
+            {
+                self.output.gateway_reply = true;
+                return result;
+            }
+        }
+        self.output.send_frame(len);
         result
     }
 }

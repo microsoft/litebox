@@ -511,7 +511,7 @@ impl BrokerCore {
     /// Without a `segment_memory_provider`, keyed shared segments cannot be
     /// created.
     pub fn new(
-        policy: PolicyEngine,
+        mut policy: PolicyEngine,
         limits: BrokerCoreLimits,
         socket_provider: Arc<dyn SocketProvider>,
         vsock_provider: Option<Arc<dyn VsockProvider>>,
@@ -524,7 +524,9 @@ impl BrokerCore {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| BrokerError::BrokerCoreAlreadyExists)?;
 
+        policy.guest = socket_provider.guest_ipv4();
         Ok(Arc::new(Self {
+            socket_ports: BrokerSocketPorts::new(policy.guest),
             policy,
             limits,
             next_process_key: AtomicU64::new(1),
@@ -552,7 +554,6 @@ impl BrokerCore {
             socket_provider,
             vsock_provider,
             timer_provider,
-            socket_ports: BrokerSocketPorts::default(),
             tcp_interception: socket::TcpInterception::default(),
         }))
     }

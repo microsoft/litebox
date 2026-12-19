@@ -12,12 +12,12 @@
 //! Runner processes' IPv4 TCP and UDP sockets are the broker's (see
 //! `litebox_broker_core::socket`), which mediates all their traffic:
 //! - To other hosts, through smoltcp sockets on an Ethernet interface
-//!   over a [`Network`] device, from [`GUEST_IPV4_ADDRESS`] on a /24,
+//!   over a [`Network`] device, by default from [`GUEST_IPV4_ADDRESS`] on a /24,
 //!   through [`HOST_GATEWAY_IPV4_ADDRESS`]. Without a device, such
 //!   destinations are unreachable. (E.g., with QEMU's user networking, the
 //!   gateway is the host: `-netdev user,id=n0,net=10.0.2.0/24,host=10.0.2.1`.)
 //!   Packets larger than a frame are fragmented (see `device::Ethernet`).
-//! - Between guest sockets (at `127.0.0.1` or [`GUEST_IPV4_ADDRESS`]):
+//! - Between guest sockets (on loopback or at the guest's own IP):
 //!   within this provider, as the userland one does. A TCP connection is a
 //!   socket pair (see `socket_pair`), queued at its listener until
 //!   accepted; a datagram goes to the bound socket's queue.
@@ -53,7 +53,7 @@ use core::net::{Ipv4Addr, SocketAddrV4};
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::time::Duration;
 use litebox_broker_core::readiness::ReadinessRegistration;
-use litebox_broker_core::socket::{GUEST_IPV4_ADDRESS, HOST_GATEWAY_IPV4_ADDRESS};
+use litebox_broker_core::socket::{GUEST_IPV4_ADDRESS, GuestIpv4, HOST_GATEWAY_IPV4_ADDRESS};
 use litebox_broker_core::timer::TimerProvider;
 use litebox_broker_core::{BrokerError, ProcessKey};
 use litebox_broker_protocol::readiness::ReadinessFlags;
@@ -74,7 +74,7 @@ use socket_pair::SocketPair;
 /// sources (as the device shows them), as the userland broker's `--publish`,
 /// `--allow-tcp-source` and `--allow-udp-source`; the device's other end
 /// (e.g., a VMM) forwards their host ports. A port is served while a guest
-/// socket listens on, or is bound to, it at [`GUEST_IPV4_ADDRESS`].
+/// socket listens on, or is bound to, it at the guest's IP.
 #[derive(Clone, Debug, Default)]
 pub struct Publishing {
     /// Guest ports.
@@ -123,15 +123,81 @@ pub trait Network: Sync {
     fn interrupts(&self) -> bool;
 }
 
-/// The external network's prefix length.
-const PREFIX_LENGTH: u8 = 24;
+/// The guest's IPv4 interface and its default route.
+#[derive(Clone, Copy, Debug)]
+pub struct Ipv4Config {
+    cidr: Ipv4Cidr,
+    gateway: Ipv4Addr,
+    gateway_mac: Option<EthernetAddress>,
+    route_mtu: Option<usize>,
+}
 
-/// Whether `address` is the external network's broadcast address, which a
-/// guest may not send to: Linux needs `SO_BROADCAST` for that, which the
-/// broker protocol does not carry (the userland broker's host sockets lack
-/// it too). (The core rejects the limited broadcast address itself.)
-fn is_broadcast(address: Ipv4Addr) -> bool {
-    Ipv4Cidr::new(GUEST_IPV4_ADDRESS, PREFIX_LENGTH).broadcast() == Some(address)
+impl Default for Ipv4Config {
+    fn default() -> Self {
+        Self {
+            cidr: Ipv4Cidr::new(GUEST_IPV4_ADDRESS, 24),
+            gateway: HOST_GATEWAY_IPV4_ADDRESS,
+            gateway_mac: None,
+            route_mtu: None,
+        }
+    }
+}
+
+impl Ipv4Config {
+    /// A unicast address and a distinct on-link gateway. On a /32 the gateway is the only peer.
+    #[must_use]
+    pub fn new(address: Ipv4Addr, prefix: u8, gateway: Ipv4Addr) -> Option<Self> {
+        if !(1..=32).contains(&prefix) || address == gateway {
+            return None;
+        }
+        let cidr = Ipv4Cidr::new(address, prefix);
+        for ip in [address, gateway] {
+            if matches!(ip.octets()[0], 0 | 127 | 224..=255)
+                || (prefix < 31 && ip == cidr.network().address())
+                || Some(ip) == cidr.broadcast()
+            {
+                return None;
+            }
+        }
+        (prefix == 32 || cidr.contains_addr(&gateway)).then_some(Self {
+            cidr,
+            gateway,
+            ..Self::default()
+        })
+    }
+
+    /// Use a permanent gateway neighbor instead of resolving the gateway over the link.
+    #[must_use]
+    pub fn with_gateway_mac(mut self, address: EthernetAddress) -> Option<Self> {
+        if !address.is_unicast() || address.0 == [0; 6] {
+            return None;
+        }
+        self.gateway_mac = Some(address);
+        Some(self)
+    }
+
+    /// Limit outgoing packets independently of the link's receive MTU.
+    #[must_use]
+    pub fn with_route_mtu(mut self, mtu: usize) -> Option<Self> {
+        // 68 is IPv4's minimum forwarding MTU.
+        if !(68..=usize::from(u16::MAX)).contains(&mtu) {
+            return None;
+        }
+        self.route_mtu = Some(mtu);
+        Some(self)
+    }
+
+    fn guest(self) -> GuestIpv4 {
+        GuestIpv4(self.cidr.address())
+    }
+
+    /// Whether `address` is the external network's broadcast address, which a
+    /// guest may not send to: Linux needs `SO_BROADCAST` for that, which the
+    /// broker protocol does not carry (the userland broker's host sockets lack
+    /// it too). (The core rejects the limited broadcast address itself.)
+    fn is_broadcast(self, address: Ipv4Addr) -> bool {
+        self.cidr.broadcast() == Some(address)
+    }
 }
 
 /// How long a TCP connection attempt may take.
@@ -188,12 +254,14 @@ impl SmoltcpSocketProvider {
         timers: Arc<dyn TimerProvider>,
         network: Option<&'static dyn Network>,
         publishing: Publishing,
+        ipv4: Ipv4Config,
         random: fn() -> u64,
     ) -> Self {
         let stack = Stack::new(
             timers,
             network,
             publishing,
+            ipv4,
             random,
             max_sockets,
             max_sockets_per_process,
@@ -388,6 +456,7 @@ struct Closing {
 }
 
 struct Stack {
+    ipv4: Ipv4Config,
     clock: Arc<dyn TimerProvider>,
     ethernet: Option<(Interface, Ethernet)>,
     sockets: Sockets,
@@ -422,28 +491,46 @@ impl Stack {
         clock: Arc<dyn TimerProvider>,
         network: Option<&'static dyn Network>,
         publishing: Publishing,
+        ipv4: Ipv4Config,
         random: fn() -> u64,
         max_sockets: usize,
         max_sockets_per_process: usize,
     ) -> Self {
         let now = clock.now();
         let ethernet = network.map(|network| {
-            let mut device = Ethernet::new(network, random);
+            // smoltcp accepts ARP only from the interface's subnet. Model a host route to
+            // the sole peer as a /31 internally; the device uses the real addresses on the wire.
+            let (cidr, gateway, peer) = if ipv4.cidr.prefix_len() == 32 {
+                let address = ipv4.cidr.address();
+                let neighbor = Ipv4Addr::from_bits(address.to_bits() ^ 1);
+                (
+                    Ipv4Cidr::new(address, 31),
+                    neighbor,
+                    Some(device::Peer {
+                        neighbor,
+                        gateway: ipv4.gateway,
+                    }),
+                )
+            } else {
+                (ipv4.cidr, ipv4.gateway, None)
+            };
+            let mut device = Ethernet::new(network, ipv4, peer, random);
             let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(network.mac())));
             config.random_seed = random();
             let mut interface = Interface::new(config, &mut device, timestamp(now));
             interface.update_ip_addrs(|addresses| {
                 addresses
-                    .push(IpCidr::new(GUEST_IPV4_ADDRESS.into(), PREFIX_LENGTH))
+                    .push(IpCidr::Ipv4(cidr))
                     .expect("room for an address");
             });
             interface
                 .routes_mut()
-                .add_default_ipv4_route(HOST_GATEWAY_IPV4_ADDRESS)
+                .add_default_ipv4_route(gateway)
                 .expect("room for a route");
             (interface, device)
         });
         Self {
+            ipv4,
             clock,
             sockets: Sockets {
                 set: SocketSet::new(vec![]),
@@ -517,7 +604,7 @@ impl Stack {
         self.ingress_pending = false;
         self.udp_deadline = None;
         if let Some((_, device)) = &mut self.ethernet {
-            device.expire(at);
+            device.begin_poll(at);
         }
         if self.has_network() {
             self.serve_published();
@@ -586,10 +673,11 @@ impl Stack {
         // takes them, within the run's bound.
         device.flush(at);
         for _ in 0..MAX_FRAMES_PER_RUN {
-            if matches!(
-                interface.poll_egress(at, device, sockets),
-                smoltcp::iface::PollResult::None
-            ) {
+            let result = interface.poll_egress(at, device, sockets);
+            if device.gateway_reply_pending() {
+                // A permanent neighbor answers locally, so no device interrupt will wake us.
+                interface.poll_ingress_single(at, device, sockets);
+            } else if matches!(result, smoltcp::iface::PollResult::None) {
                 break;
             }
         }

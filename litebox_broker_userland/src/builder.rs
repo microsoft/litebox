@@ -13,6 +13,7 @@
 //! binary does, from a structured configuration rather than from `CliArgs`.
 
 use std::fmt;
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 
 use litebox_broker_core::socket::{SocketAddressing, SocketProvider};
@@ -81,6 +82,7 @@ pub struct BrokerCoreBuilder {
     limits: BrokerCoreLimits,
     vsock: Option<Arc<dyn VsockProvider>>,
     addressing: SocketAddressing,
+    guest_ipv4: Option<Ipv4Addr>,
     publishing: Publishing,
 }
 
@@ -94,6 +96,7 @@ impl BrokerCoreBuilder {
             limits: BrokerCoreLimits::DEFAULT,
             vsock: None,
             addressing: SocketAddressing::Isolated,
+            guest_ipv4: None,
             publishing: Publishing::default(),
         }
     }
@@ -111,6 +114,13 @@ impl BrokerCoreBuilder {
     #[must_use]
     pub fn with_addressing(mut self, addressing: SocketAddressing) -> Self {
         self.addressing = addressing;
+        self
+    }
+
+    /// Overrides the isolated network's guest IP. Host addressing has no separate guest IP.
+    #[must_use]
+    pub fn with_guest_ipv4(mut self, ip: Ipv4Addr) -> Self {
+        self.guest_ipv4 = Some(ip);
         self
     }
 
@@ -143,8 +153,12 @@ impl BrokerCoreBuilder {
             litebox_platform::sync::init_lock_tracing(&LOCK_TRACING_PLATFORM);
         }
 
-        let socket_provider =
-            platform_socket_provider(&self.limits, self.addressing, self.publishing)?;
+        let socket_provider = platform_socket_provider(
+            &self.limits,
+            self.addressing,
+            self.guest_ipv4,
+            self.publishing,
+        )?;
         Ok(BrokerCore::new(
             self.policy,
             self.limits,
@@ -161,12 +175,14 @@ impl BrokerCoreBuilder {
 fn platform_socket_provider(
     limits: &BrokerCoreLimits,
     addressing: SocketAddressing,
+    guest_ipv4: Option<Ipv4Addr>,
     publishing: Publishing,
 ) -> Result<Arc<dyn SocketProvider>, BrokerBuildError> {
-    let provider = crate::socket::UserlandSocketProvider::with_addressing(
+    let provider = crate::socket::UserlandSocketProvider::configured(
         limits.max_sockets,
         limits.max_sockets_per_process,
         addressing,
+        guest_ipv4,
         publishing,
     )?;
     Ok(Arc::new(provider))
@@ -176,12 +192,13 @@ fn platform_socket_provider(
 fn platform_socket_provider(
     _limits: &BrokerCoreLimits,
     addressing: SocketAddressing,
+    guest_ipv4: Option<Ipv4Addr>,
     _publishing: Publishing,
 ) -> Result<Arc<dyn SocketProvider>, BrokerBuildError> {
-    if addressing == SocketAddressing::Host {
+    if addressing == SocketAddressing::Host || guest_ipv4.is_some() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
-            "this host does not support host addressing",
+            "this host does not support custom socket addressing",
         )
         .into());
     }

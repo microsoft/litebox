@@ -24,9 +24,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use litebox_broker_core::socket::{
-    GUEST_IPV4_ADDRESS, GuestSocketBinding, PlatformConnectError, SocketAddressing,
-    SocketEgressVerdict, host_socket_destination, is_internal_socket_address,
-    normalize_socket_destination,
+    GuestSocketBinding, PlatformConnectError, SocketAddressing, SocketEgressVerdict,
+    host_socket_destination, normalize_socket_destination,
 };
 use litebox_broker_core::{BrokerError, ProcessKey, Result as BrokerResult};
 use litebox_broker_protocol::readiness::ReadinessFlags;
@@ -45,10 +44,10 @@ use super::host::{
 };
 use super::{
     PlatformSocketStatus, ProviderCore, ReceiveFromOutcome, SocketEntry, SocketInbox, Topology,
-    broker_error_from_errno, guest_visible_client, host_addressed_error_from_errno,
-    local_socket_address, lock, poller_error_from_errno, read_lock, rejected_from_errno,
-    republish_own_readiness, set_own_readiness, socket_error_from_errno,
-    socket_operation_error_from_errno, write_lock, zeroed_vec,
+    broker_error_from_errno, host_addressed_error_from_errno, local_socket_address, lock,
+    poller_error_from_errno, read_lock, rejected_from_errno, republish_own_readiness,
+    set_own_readiness, socket_error_from_errno, socket_operation_error_from_errno, write_lock,
+    zeroed_vec,
 };
 use crate::publish::Protocol;
 
@@ -926,7 +925,7 @@ impl SocketEntry<'_> {
         // A port the broker chose is a client's, not a server's: nothing publishes it. Published
         // before the binding is visible, the socket gets no datagram it then has to drop.
         if !binding.is_automatic()
-            && binding.covers(SocketAddrV4::new(GUEST_IPV4_ADDRESS, local_address.port()))
+            && binding.covers(self.core().guest_address(local_address.port()))
             && let SocketOutcome::Failed(error) = self.publish_udp_port(local_address.port())?
         {
             return Ok(SocketOutcome::Failed(error));
@@ -1004,7 +1003,7 @@ impl SocketEntry<'_> {
         self.udp_state_mut()?.native_endpoint = Some(UdpNativeEndpoint {
             socket,
             event_token,
-            guest_local_address: SocketAddrV4::new(GUEST_IPV4_ADDRESS, bound.port()),
+            guest_local_address: core.guest_address(bound.port()),
             readable: false,
             write_blocked: false,
             error: UdpNativeErrorState::None,
@@ -1028,7 +1027,7 @@ impl SocketEntry<'_> {
             Ok(destination) => destination,
             Err(error) => return SocketOutcome::Failed(error),
         };
-        if is_internal_socket_address(destination) {
+        if self.core().guest.is_internal(destination) {
             return SocketOutcome::Completed(UdpPeer::Internal(destination));
         }
         if read_lock(&self.core().udp_ports)
@@ -1553,7 +1552,7 @@ impl SocketEntry<'_> {
             return Ok(SocketOutcome::Completed(UdpNativeEndpoint {
                 socket,
                 event_token,
-                guest_local_address: SocketAddrV4::new(GUEST_IPV4_ADDRESS, port),
+                guest_local_address: core.guest_address(port),
                 readable: false,
                 write_blocked: false,
                 error: UdpNativeErrorState::None,
@@ -1941,10 +1940,10 @@ impl SocketEntry<'_> {
             }
             // Otherwise, only an admitted sender that a reply reaches and the guest may address:
             // not other loopback, guest-like or reserved ones.
-            let source = guest_visible_client(host_source);
+            let source = core.guest_client(host_source);
             let accepted = host_socket_destination(source) == host_source
                 && normalize_socket_destination(source) == Ok(source)
-                && self.core().admits(&self.core().udp_sources, host_source);
+                && core.admits(&core.udp_sources, host_source);
             return Ok(accepted.then_some(source));
         }
         Ok(match udp.peer {

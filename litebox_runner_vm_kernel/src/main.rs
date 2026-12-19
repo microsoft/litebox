@@ -10,7 +10,8 @@
 //! The VM exits ([`power::exit`]) with success if init exits with 0 or the
 //! OP-TEE tests pass. Runner processes' standard streams are the VM's console
 //! device, if there is one, their sockets reach the VM's network device, if
-//! there is one, and its clients reach them, as the payload's `policy`
+//! there is one, with the payload's IPv4 settings ([`init::NETWORK`]).
+//! Its clients reach them as the payload's `policy`
 //! allows ([`init::POLICY`]), and their vsock sockets the host through the
 //! VM's socket device, if there is one; programs also see directories of the
 //! virtio-fs devices' exports, read-only or writable, where the payload's
@@ -44,6 +45,7 @@ use alloc::vec::Vec;
 use core::panic::PanicInfo;
 use litebox_bootloader::Kernel;
 use litebox_broker_protocol::process::PidNamespaceOptions;
+use litebox_broker_smoltcp::Ipv4Config;
 use litebox_broker_vm_kernel::{policy, share};
 use litebox_common_vm_abi::program::ExitStatus;
 use litebox_hal::{power, serial, serial_println};
@@ -94,6 +96,18 @@ fn kernel_main(kernel: Kernel) -> ! {
         PidNamespaceOptions::default()
     };
     let runner_args = guest_user_args(&kernel);
+    let pod_archive = kernel.boot_info.cmdline_value(init::POD_ARCHIVE_KEY) == Some("1");
+    let network = devices.network();
+    let ipv4 = payload
+        .file(init::NETWORK)
+        .map_or_else(Ipv4Config::default, |text| {
+            if pod_archive && network.is_none() {
+                serial_println!("[litebox] configured pod network device unavailable");
+                power::exit(false);
+            }
+            init::network(text)
+                .expect("network: expected ipv4 ADDRESS/PREFIX GATEWAY with an on-link gateway")
+        });
     let policy = payload
         .file(init::POLICY)
         .map_or_else(policy::Policy::default, |text| {
@@ -117,11 +131,12 @@ fn kernel_main(kernel: Kernel) -> ! {
         platform: kernel.platform,
         console: devices,
         root: payload.file("rootfs.tar"),
-        pod_archive: kernel.boot_info.cmdline_value(init::POD_ARCHIVE_KEY) == Some("1"),
+        pod_archive,
         shares,
-        network: devices.network(),
+        network,
         socket_policy: policy.sockets,
         publishing: policy.publishing,
+        ipv4,
         vsock: devices.vsock(),
         allow_process_duplication: true,
         pid_namespace,
@@ -208,6 +223,7 @@ fn run_optee(
         pod_archive: false,
         shares: alloc::vec::Vec::new(),
         network: devices.network(),
+        ipv4: Ipv4Config::default(),
         socket_policy: litebox_broker_core::SocketPolicy::guest_network(),
         publishing: litebox_broker_smoltcp::Publishing::default(),
         vsock: devices.vsock(),
