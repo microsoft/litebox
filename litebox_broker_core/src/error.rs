@@ -39,9 +39,9 @@ pub enum BrokerError {
     InvalidArgument,
     #[error("descriptor is being installed")]
     DescriptorBusy,
-    /// The model refuses a root process's launch.
-    #[error("invalid launch: {0}")]
-    InvalidLaunch(SecurityError),
+    /// The model refuses a root process's initial security.
+    #[error("invalid root security: {0}")]
+    InvalidRootSecurity(SecurityError),
 }
 
 impl BrokerError {
@@ -79,7 +79,9 @@ impl From<BrokerError> for ErrorCode {
             BrokerError::OutOfMemory => Self::OutOfMemory,
             BrokerError::UnsupportedOperation => Self::UnsupportedOperation,
             BrokerError::TooManyOpenFiles => Self::TooManyOpenFiles,
-            BrokerError::InvalidArgument | BrokerError::InvalidLaunch(_) => Self::InvalidArgument,
+            BrokerError::InvalidArgument | BrokerError::InvalidRootSecurity(_) => {
+                Self::InvalidArgument
+            }
             BrokerError::DescriptorBusy => Self::DescriptorBusy,
         }
     }

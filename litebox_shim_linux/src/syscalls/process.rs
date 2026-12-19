@@ -5465,10 +5465,10 @@ mod tests {
         let litebox = &task.global.litebox;
         let own = CredentialRef::Thread(ThreadId(task.broker_thread_id()));
         let initial = CredentialRef::Thread(ThreadId(leader.broker_thread_id()));
-        let (version, mut credential) = litebox.read_credential(own).unwrap();
+        let mut credential = litebox.read_credential(own).unwrap();
         credential.native = alloc::vec![1];
         litebox
-            .commit_credential(own, version, CommitScope::Holder, &credential)
+            .commit_credential(own, CommitScope::Holder, &credential)
             .unwrap()
             .unwrap();
 
@@ -5479,7 +5479,7 @@ mod tests {
         task.signals.reset_for_exec();
         assert!(task.pending_signal_set().contains(signal));
         // The initial thread took the caller's credential.
-        assert_eq!(litebox.read_credential(initial).unwrap().1, credential);
+        assert_eq!(litebox.read_credential(initial), Ok(credential.clone()));
 
         task.set_test_signal_action(signal, litebox_common_linux::signal::SIG_IGN);
         assert!(!task.pending_signal_set().contains(signal));
@@ -5520,22 +5520,22 @@ mod tests {
         // The creating thread's credential differs from the leader's.
         let litebox = &task.global.litebox;
         let own = CredentialRef::Thread(ThreadId(task.broker_thread_id()));
-        let (version, mut credential) = litebox.read_credential(own).unwrap();
+        let mut credential = litebox.read_credential(own).unwrap();
         credential.native = alloc::vec![1];
         litebox
-            .commit_credential(own, version, CommitScope::Holder, &credential)
+            .commit_credential(own, CommitScope::Holder, &credential)
             .unwrap()
             .unwrap();
 
         let new_thread = task.clone_for_test().unwrap();
         let shared = CredentialRef::Thread(ThreadId(new_thread.broker_thread_id()));
-        assert_eq!(litebox.read_credential(shared).unwrap().1, credential);
+        assert_eq!(litebox.read_credential(shared), Ok(credential.clone()));
 
         let child = task
             .allocate_child_process(super::ChildRelation::CHILD, false, false)
             .unwrap();
         let pending = CredentialRef::PendingChild(child.identity().process_id);
-        assert_eq!(litebox.read_credential(pending).unwrap().1, credential);
+        assert_eq!(litebox.read_credential(pending), Ok(credential.clone()));
     }
 
     #[test]

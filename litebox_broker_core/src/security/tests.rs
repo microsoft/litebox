@@ -740,7 +740,7 @@ fn deletion_fails_with_erofs_on_read_only_nodes() {
 }
 
 #[test]
-fn slots_are_kept_while_their_checks_pass() {
+fn subjects_are_kept_while_their_checks_pass() {
     let subjects = [
         subject(user(2), group(2)),
         subject(user(1), group(2)),
@@ -751,30 +751,30 @@ fn slots_are_kept_while_their_checks_pass() {
     let can = |right| {
         move |subject: &Subject| check(subject, &sd, right, node, Operation::Use).allowed == right
     };
-    let all = SlotSet::from_bits(0b111).unwrap();
-    let readers = retain_passing_slots(all, &subjects, can(FileRights::READ)).unwrap();
+    let all = SubjectSet::from_bits(0b111).unwrap();
+    let readers = retain_passing_subjects(all, &subjects, can(FileRights::READ)).unwrap();
     assert_eq!(readers.bits(), 0b110);
-    let writers = retain_passing_slots(readers, &subjects, can(FileRights::WRITE)).unwrap();
+    let writers = retain_passing_subjects(readers, &subjects, can(FileRights::WRITE)).unwrap();
     assert_eq!(writers.bits(), 0b010);
-    // Only the named slots count, not those between them.
+    // Only the named subjects count, not those between them.
     assert_eq!(
-        retain_passing_slots(
-            SlotSet::from_bits(0b101).unwrap(),
+        retain_passing_subjects(
+            SubjectSet::from_bits(0b101).unwrap(),
             &subjects,
             can(FileRights::WRITE)
         ),
         None
     );
     assert_eq!(
-        retain_passing_slots(
-            SlotSet::single(0).unwrap(),
+        retain_passing_subjects(
+            SubjectSet::single(0).unwrap(),
             &subjects,
             can(FileRights::READ)
         ),
         None
     );
     assert_eq!(
-        retain_passing_slots(SlotSet::single(5).unwrap(), &subjects, |_| true),
+        retain_passing_subjects(SubjectSet::single(5).unwrap(), &subjects, |_| true),
         None
     );
 }

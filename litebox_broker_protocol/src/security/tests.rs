@@ -310,7 +310,7 @@ fn subject_holds_owner_group_and_identities_but_never_unmapped() {
 }
 
 /// A POSIX-like non-root term for uid 1, gid 1 and supplementary groups 10 and 11. Unlike a
-/// POSIX launch's term, its `grantable` also lists gid 1.
+/// POSIX root's term, its `grantable` also lists gid 1.
 fn posix_term() -> Term {
     Term {
         owners: PrincipalSet::principal(user(1)),
@@ -368,7 +368,7 @@ fn admits_checks_each_conjunct() {
         s.deny_only = groups([10, 11]);
     }));
     assert!(!changed(|s| s.privileges = Privileges::READ_ANY));
-    // A slot's privileges must all be the term's, not just overlap them.
+    // A subject's privileges must all be the term's, not just overlap them.
     let reader = Term {
         privileges: Privileges::READ_ANY,
         ..posix_term()
@@ -397,7 +397,7 @@ fn admits_checks_each_conjunct() {
     regrouped.identities.insert(group(1));
     assert!(other_group.admits(&regrouped));
 
-    // A deny-only membership cannot be a slot's group, since groups match allow entries.
+    // A deny-only membership cannot be a subject's group, since groups match allow entries.
     let keeps_audit = Term {
         groups: listed_groups([1, 20]),
         binding: groups([10, 11, 20]),
@@ -412,7 +412,7 @@ fn admits_checks_each_conjunct() {
     audit.deny_only = groups([1]);
     assert!(!keeps_audit.admits(&audit));
     assert!(!keeps_audit.admits(&posix_subject()));
-    // Nor can it be a slot's owner.
+    // Nor can it be a subject's owner.
     let binds_owner = Term {
         binding: list([user(1), group(10), group(11)]),
         ..posix_term()
@@ -561,7 +561,7 @@ fn release_leaves_out_binding_user_and_few_choices() {
     };
     assert_eq!(two_owners.release(None), PrincipalSet::listed(USERS, [3]));
 
-    // An NT-like term whose user is also grantable: every slot holds the user.
+    // An NT-like term whose user is also grantable: every subject holds the user.
     let nt = Term {
         owners: PrincipalSet::all_of(USERS),
         groups: PrincipalSet::all_of(GROUPS),
@@ -779,9 +779,9 @@ fn validation_bounds_binding_and_refuses_unmapped() {
 }
 
 #[test]
-fn slot_sets_are_non_empty_and_bounded() {
-    assert_eq!(SlotSet::from_bits(0), None);
-    assert_eq!(SlotSet::single(MAX_SLOTS), None);
+fn subject_sets_are_non_empty_and_bounded() {
+    assert_eq!(SubjectSet::from_bits(0), None);
+    assert_eq!(SubjectSet::single(MAX_SUBJECTS), None);
 }
 
 /// A change to a value under test, and the error validation then returns.
@@ -791,35 +791,35 @@ fn posix_credential() -> Credential {
     Credential {
         user: None,
         term: posix_term(),
-        slots: alloc::vec![posix_subject(); 5],
+        subjects: alloc::vec![posix_subject(); 5],
         native: Vec::new(),
     }
 }
 
 #[test]
-fn credential_validation_checks_slots_term_and_bounds() {
+fn credential_validation_checks_subjects_term_and_bounds() {
     let with = |change: &dyn Fn(&mut Credential)| {
         let mut credential = posix_credential();
         change(&mut credential);
         credential.validate()
     };
-    assert_eq!(with(&|c| c.slots.truncate(1)), Ok(()));
+    assert_eq!(with(&|c| c.subjects.truncate(1)), Ok(()));
     assert_eq!(
         with(&|c| c.native = alloc::vec![7; MAX_NATIVE_SIZE]),
         Ok(())
     );
     let refused: [Refusal<Credential>; 6] = [
-        (&|c| c.slots.clear(), SecurityError::SlotCount),
+        (&|c| c.subjects.clear(), SecurityError::SubjectCount),
         (
-            &|c| c.slots = alloc::vec![posix_subject(); MAX_SLOTS + 1],
-            SecurityError::SlotCount,
+            &|c| c.subjects = alloc::vec![posix_subject(); MAX_SUBJECTS + 1],
+            SecurityError::SubjectCount,
         ),
         (
             &|c| c.native = alloc::vec![7; MAX_NATIVE_SIZE + 1],
             SecurityError::NativeTooLarge,
         ),
         (
-            &|c| c.slots[2].deny_only = list([Principal::new(DomainId::UNMAPPED, 1)]),
+            &|c| c.subjects[2].deny_only = list([Principal::new(DomainId::UNMAPPED, 1)]),
             SecurityError::NamesUnmapped,
         ),
         (
@@ -827,7 +827,7 @@ fn credential_validation_checks_slots_term_and_bounds() {
             SecurityError::UnknownPrivileges,
         ),
         (
-            &|c| c.slots[4].identities = groups([10]),
+            &|c| c.subjects[4].identities = groups([10]),
             SecurityError::NotAdmitted,
         ),
     ];
@@ -838,21 +838,21 @@ fn credential_validation_checks_slots_term_and_bounds() {
 
 #[test]
 fn credential_validation_bounds_encoded_size_and_ids() {
-    // Eight slots, each holding its own list of 40,000 groups, encode in more than a sequence.
-    let wide = |slot: u32| groups(slot * 40_000..(slot + 1) * 40_000);
+    // Eight subjects, each holding its own list of 40,000 groups, encode in more than a sequence.
+    let wide = |index: u32| groups(index * 40_000..(index + 1) * 40_000);
     let mut credential = Credential {
         user: None,
         term: Term {
             grantable: PrincipalSet::all_of(GROUPS),
             ..posix_term()
         },
-        slots: Vec::new(),
+        subjects: Vec::new(),
         native: Vec::new(),
     };
     credential.term.binding = PrincipalList::new();
-    for slot in 0..u32::try_from(MAX_SLOTS).unwrap() {
-        credential.slots.push(Subject {
-            identities: wide(slot),
+    for index in 0..u32::try_from(MAX_SUBJECTS).unwrap() {
+        credential.subjects.push(Subject {
+            identities: wide(index),
             ..posix_subject()
         });
     }
@@ -861,19 +861,19 @@ fn credential_validation_bounds_encoded_size_and_ids() {
         credential.validate(),
         Err(SecurityError::CredentialTooLarge)
     );
-    // The same lists shared by every slot encode once, so the credential is small.
-    for slot in &mut credential.slots {
-        slot.identities = wide(0);
+    // The same lists shared by every subject encode once, so the credential is small.
+    for subject in &mut credential.subjects {
+        subject.identities = wide(0);
     }
     assert!(credential.encoded_len() < MAX_CREDENTIAL_SIZE as usize);
     assert_eq!(credential.validate(), Ok(()));
     // A 160,000-id list is encoded once but counted eight times: seven identity lists and one
     // deny-only list. The term's owner set, group set and binding count one id each,
     // leaving room for exactly 30,717 `AllBut` exclusions, which decoding accepts too.
-    for slot in &mut credential.slots {
-        slot.identities = groups(0..160_000);
+    for subject in &mut credential.subjects {
+        subject.identities = groups(0..160_000);
     }
-    let last = credential.slots.last_mut().unwrap();
+    let last = credential.subjects.last_mut().unwrap();
     last.deny_only = core::mem::take(&mut last.identities);
     credential.term.binding = groups([1]);
     credential.term.grantable = PrincipalSet::all_but(GROUPS, 200_000..230_717);
@@ -892,7 +892,7 @@ fn credential_validation_bounds_encoded_size_and_ids() {
         credential.validate(),
         Err(SecurityError::CredentialTooLarge)
     );
-    // Decoding counts ids across the term and slots as it goes, so it refuses the payload
+    // Decoding counts ids across the term and subjects as it goes, so it refuses the payload
     // before reaching its end: cut short by a byte, it is too large, not malformed.
     let bytes = credential.to_bytes().unwrap();
     assert_eq!(
@@ -901,12 +901,12 @@ fn credential_validation_bounds_encoded_size_and_ids() {
             SecurityError::CredentialTooLarge
         ))
     );
-    // One slot's long list, padded by `native`, fills the encoding exactly; one more byte is over.
+    // One subject's long list, padded by `native`, fills the encoding exactly; a byte more is over.
     credential.term.grantable = PrincipalSet::all_of(GROUPS);
-    credential.slots.truncate(1);
-    credential.slots[0].identities = groups(0..1);
+    credential.subjects.truncate(1);
+    credential.subjects[0].identities = groups(0..1);
     let room = MAX_CREDENTIAL_SIZE as usize - credential.encoded_len();
-    credential.slots[0].identities = groups(0..=u32::try_from(room / 4).unwrap());
+    credential.subjects[0].identities = groups(0..=u32::try_from(room / 4).unwrap());
     credential.native = alloc::vec![7; MAX_CREDENTIAL_SIZE as usize - credential.encoded_len()];
     assert_eq!(credential.validate(), Ok(()));
     let bytes = credential.to_bytes().unwrap();
@@ -936,25 +936,25 @@ fn credential_user_is_held_offered_and_fixed() {
     assert_eq!(credential.validate_change(&credential), Ok(()));
 
     let mut not_held = credential.clone();
-    not_held.slots[3].owner = user(2);
+    not_held.subjects[3].owner = user(2);
     not_held.term.owners = PrincipalSet::listed(USERS, [1, 2]);
     // A deny-only membership is not held.
-    not_held.slots[3].deny_only.insert(user(1));
+    not_held.subjects[3].deny_only.insert(user(1));
     assert_eq!(not_held.validate(), Err(SecurityError::UserNotHeld));
 
     let mut not_grantable = posix_credential();
     not_grantable.user = Some(user(1));
     assert_eq!(not_grantable.validate(), Err(SecurityError::UserNotOffered));
 
-    // Every slot holds user 5 as an identity, but the term does not offer it as an owner.
+    // Every subject holds user 5 as an identity, but the term does not offer it as an owner.
     let mut not_owner = posix_credential();
     not_owner.user = Some(user(5));
     not_owner.term.grantable = not_owner
         .term
         .grantable
         .union(&PrincipalSet::principal(user(5)));
-    for slot in &mut not_owner.slots {
-        slot.identities.insert(user(5));
+    for subject in &mut not_owner.subjects {
+        subject.identities.insert(user(5));
     }
     assert_eq!(not_owner.validate(), Err(SecurityError::UserNotOffered));
 
@@ -982,7 +982,7 @@ fn credential_changes_restrict_the_term() {
     let mut narrowed = old.clone();
     narrowed.term.grantable = listed_groups([1, 10]);
     narrowed.term.binding = groups([10, 11]);
-    narrowed.slots = alloc::vec![Subject {
+    narrowed.subjects = alloc::vec![Subject {
         identities: groups([10]),
         deny_only: groups([11]),
         ..posix_subject()
@@ -997,7 +997,7 @@ fn credential_changes_restrict_the_term() {
     let mut root = old.clone();
     root.term = root_term();
     let mut invalid = old.clone();
-    invalid.slots[0].owner = user(2);
+    invalid.subjects[0].owner = user(2);
     assert_eq!(
         invalid.validate_change(&root),
         Err(SecurityError::NotAdmitted)
@@ -1005,37 +1005,35 @@ fn credential_changes_restrict_the_term() {
 }
 
 #[test]
-fn launch_validation_checks_presentation_and_initial_credential() {
-    let launch = Launch {
-        term: posix_term(),
-        subject: posix_subject(),
-        user: None,
-        native: alloc::vec![1, 2],
-        presentation: alloc::vec![3; MAX_PRESENTATION_SIZE],
-    };
-    assert_eq!(launch.validate(), Ok(()));
-    let (credential, presentation) = launch.clone().into_parts();
-    assert_eq!(
-        credential,
-        Credential {
+fn root_security_validation_checks_presentation_and_one_subject_credential() {
+    let root = RootSecurity {
+        credential: Credential {
             user: None,
             term: posix_term(),
-            slots: alloc::vec![posix_subject()],
+            subjects: alloc::vec![posix_subject()],
             native: alloc::vec![1, 2],
-        }
-    );
-    assert_eq!(presentation, launch.presentation);
+        },
+        presentation: alloc::vec![3; MAX_PRESENTATION_SIZE],
+    };
+    assert_eq!(root.validate(), Ok(()));
 
-    // The presentation map's bound, then the initial credential's checks.
-    let refused: [Refusal<Launch>; 2] = [
+    // The presentation map's bound, the one subject, then the credential's checks.
+    let refused: [Refusal<RootSecurity>; 3] = [
         (
-            &|l| l.presentation.push(0),
+            &|r| r.presentation.push(0),
             SecurityError::PresentationTooLarge,
         ),
-        (&|l| l.subject.group = group(2), SecurityError::NotAdmitted),
+        (
+            &|r| r.credential.subjects.push(posix_subject()),
+            SecurityError::SubjectCount,
+        ),
+        (
+            &|r| r.credential.subjects[0].group = group(2),
+            SecurityError::NotAdmitted,
+        ),
     ];
     for (change, error) in refused {
-        let mut refused = launch.clone();
+        let mut refused = root.clone();
         change(&mut refused);
         assert_eq!(refused.validate(), Err(error));
     }

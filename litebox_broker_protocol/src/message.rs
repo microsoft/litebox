@@ -27,10 +27,7 @@ use crate::process_group::{
     SetForegroundGroupRequest, SetProcessGroupRequest,
 };
 use crate::readiness::ReadinessFlags;
-use crate::security::{
-    CommitCredentialRequest, CredentialSnapshot, CredentialVersion, ReadCredentialRequest,
-    SecurityError,
-};
+use crate::security::{CommitCredentialRequest, ReadCredentialRequest, SecurityError};
 use crate::segment::{
     AttachedSegment, GetSegmentRequest, ReleaseSegmentRequest, SegmentError, SegmentId,
     SegmentInfo, SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
@@ -231,8 +228,8 @@ wire_enum! {
             /// Assigned initial thread ID.
             initial_thread_id: ThreadId,
             /// The process's presentation map (see
-            /// [`Launch::presentation`](crate::security::Launch::presentation)), which every
-            /// process of a launch receives unchanged.
+            /// [`RootSecurity::presentation`](crate::security::RootSecurity::presentation)),
+            /// which every process a root starts receives unchanged.
             presentation: SharedBufferSequence,
             /// Child startup data, absent for the initial process.
             startup: Option<ProcessStartupDescriptor>,
@@ -340,8 +337,7 @@ wire_enum! {
     ///
     /// The broker returns `UnknownObject` if the holder is not one of the caller's, `PeerClosed`
     /// if the caller is not running or the pending child no longer awaits startup, and
-    /// `ResourceExhausted` if a credential it writes does not fit the request's buffer or, on a
-    /// commit, once versions run out.
+    /// `ResourceExhausted` if a credential it writes does not fit the request's buffer.
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum CredentialRequest {
         /// Read a holder's credential.
@@ -364,9 +360,9 @@ wire_enum! {
         /// a sibling of a process without a parent, `UnknownObject` if `creator` is
         /// not one of the caller's threads or exits or is taken over before the
         /// child is recorded, `WouldBlock` if the caller already holds as many
-        /// pending children as it may, `ResourceExhausted` at a process limit, a
-        /// namespace count or nesting limit, or once credential versions run out,
-        /// and `PeerClosed` if the child's namespace has ended.
+        /// pending children as it may, `ResourceExhausted` at a process limit or a
+        /// namespace count or nesting limit, and `PeerClosed` if the child's
+        /// namespace has ended.
         AllocateChild(AllocateChildRequest),
         /// Duplicate object references into the selected pending child.
         DuplicateObjectsToChild(DuplicateObjectsToChildRequest),
@@ -638,13 +634,10 @@ wire_enum! {
     /// Response to a credential request.
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum CredentialResponse {
-        /// The broker wrote the holder's credential into the buffer.
-        Read(CredentialSnapshot),
-        /// The holder holds the new credential, at this version.
-        Committed(CredentialVersion),
-        /// The holder no longer has the version read; the broker wrote its current credential
-        /// into the buffer instead of committing.
-        Conflict(CredentialSnapshot),
+        /// The broker wrote the holder's credential into the buffer: this many bytes at its start.
+        Read(u32),
+        /// The holder holds the new credential.
+        Committed,
         /// The broker refused the new credential.
         Refused(SecurityError),
     }

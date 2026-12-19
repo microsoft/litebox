@@ -10,7 +10,7 @@ use core::any::Any;
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use crate::credential::{CommitError, CredentialObject, HeldCredential};
+use crate::credential::CredentialObject;
 use crate::fs::FileService;
 use crate::job::Job;
 use crate::key::SessionKeyring;
@@ -33,9 +33,7 @@ use crate::pid_namespace::PerNamespaceIds;
 use crate::process_group::ProcessGroup;
 use litebox_broker_protocol::fd::{GuestFd, IoTarget};
 use litebox_broker_protocol::readiness::ReadinessFlags;
-use litebox_broker_protocol::security::{
-    CommitScope, Credential, CredentialRef, CredentialVersion,
-};
+use litebox_broker_protocol::security::{CommitScope, Credential, CredentialRef, SecurityError};
 use litebox_broker_protocol::signal::MAX_SIGNAL;
 use litebox_broker_protocol::{ObjectHandle, ProcessId, ThreadId};
 use spin::{Mutex, Once, rwlock::RwLock};
@@ -536,7 +534,7 @@ pub struct BrokerProcess {
     ///
     /// No other lock is taken while this one is held but the names' own.
     host_names: Mutex<Arc<SharedHostNames>>,
-    /// The presentation map of the launch this process descends from, which
+    /// The presentation map of the root this process descends from, which
     /// the broker never interprets.
     presentation: Arc<[u8]>,
 }
@@ -1102,8 +1100,8 @@ impl BrokerProcess {
         self.caller_credential
     }
 
-    /// Returns the presentation map of the launch this process descends from,
-    /// which every process of the launch receives unchanged when it connects.
+    /// Returns the presentation map of the root this process descends from,
+    /// which every process the root starts receives unchanged when it connects.
     #[must_use]
     pub fn presentation(&self) -> &[u8] {
         &self.presentation
@@ -1230,7 +1228,7 @@ impl BrokerProcess {
         pid_namespace: &Arc<PidNamespace>,
         sibling: bool,
     ) -> Result<Arc<BrokerProcess>> {
-        // Reads the slot directly, since `read_credential` refuses a process
+        // Reads the credential directly, since `read_credential` refuses a process
         // that has not started.
         let credential = self
             .threads
@@ -1240,7 +1238,7 @@ impl BrokerProcess {
             .ok_or(BrokerError::UnknownObject)?
             .credential
             .lock()
-            .copy(&self.core)?;
+            .copy();
         self.create_child(pid_namespace, sibling, CloneIo::default(), credential)
     }
 
@@ -1529,7 +1527,7 @@ impl BrokerProcess {
     /// [`CredentialRef::PendingChild`] until it takes the child for startup
     /// (see [`Self::take_child_process`]). The child is
     /// discarded if the creating thread exits or another thread takes it over
-    /// first. The copy returns `ResourceExhausted` once versions run out.
+    /// first.
     ///
     /// The returned IDs are in this process's namespace, plus the child's
     /// process ID in its own namespace.
@@ -1551,8 +1549,8 @@ impl BrokerProcess {
         let (creator_serial, credential) = {
             let threads = self.threads.lock();
             let thread = threads.get(&creator).ok_or(BrokerError::UnknownObject)?;
-            // Under the slot lock, so the copy is of the object the thread holds.
-            (thread.serial, thread.credential.lock().copy(&self.core)?)
+            // Under the thread's credential lock, so the copy is of the object it holds.
+            (thread.serial, thread.credential.lock().copy())
         };
         {
             let state = self.state.lock();
@@ -3533,7 +3531,7 @@ impl BrokerProcess {
         Ok(())
     }
 
-    /// Runs `f` on the credential slot of `holder`: a thread of this process
+    /// Runs `f` on the credential object reference of `holder`: a thread of this process
     /// (an ID in its own namespace), or the initial thread of a pending child
     /// this process created, while the holder stays in place.
     ///
@@ -3566,19 +3564,18 @@ impl BrokerProcess {
         }
     }
 
-    /// Returns the credential `holder` holds and its version (see
-    /// [`Self::commit_credential`] for the holders).
+    /// Returns the credential `holder` holds (see [`Self::commit_credential`]
+    /// for the holders).
     ///
     /// Returns `PeerClosed` if this process is not running (it has not
     /// started, or is ending) or the pending child no longer awaits startup,
     /// and `UnknownObject` if this process has no such holder, a pending
     /// child whose creating thread exited or was taken over included.
-    pub fn read_credential(&self, holder: CredentialRef) -> Result<HeldCredential> {
-        self.with_credential_holder(holder, |slot| slot.lock().held())
+    pub fn read_credential(&self, holder: CredentialRef) -> Result<Arc<Credential>> {
+        self.with_credential_holder(holder, |held| held.lock().credential())
     }
 
-    /// Replaces the credential `holder` holds with `credential`, if its
-    /// version is still `version`, and returns the new version.
+    /// Replaces the credential `holder` holds with `credential`.
     ///
     /// `holder` is a thread of this process (an ID in its own namespace) or
     /// [`CredentialRef::PendingChild`], the initial thread of a pending child
@@ -3588,45 +3585,25 @@ impl BrokerProcess {
     /// so every thread sharing it does. A pending child's initial thread is the
     /// only holder of its object, so both scopes act alike there.
     ///
-    /// Fails with [`CommitError::Conflict`], and the current state, if the
-    /// holder's version is no longer `version`, and with
-    /// [`CommitError::Refused`] if the model refuses the change (see
-    /// [`Credential::validate_change`]). Returns `UnknownObject` or
-    /// `PeerClosed` as [`Self::read_credential`] does, and `ResourceExhausted`
-    /// once versions run out.
+    /// The change is checked against the credential the holder has when it
+    /// lands (see [`Credential::validate_change`]), so a caller that computes
+    /// `credential` from an earlier read serializes its own changes to the
+    /// holder's credential. Fails with the model's refusal, changing nothing,
+    /// and returns `UnknownObject` or `PeerClosed` as [`Self::read_credential`]
+    /// does.
     pub fn commit_credential(
         &self,
         holder: CredentialRef,
-        version: CredentialVersion,
         scope: CommitScope,
         credential: Credential,
-    ) -> Result<core::result::Result<CredentialVersion, CommitError>> {
-        let current = self.read_credential(holder)?;
-        if current.version != version {
-            return Ok(Err(CommitError::Conflict(current)));
-        }
-        // The proposal is validated against the state read, outside the locks.
-        // A version names one state only, so if the holder still has `version`
-        // at the swap below, it still holds the state the proposal was
-        // validated against.
-        if let Err(error) = credential.validate_change(&current.credential) {
-            return Ok(Err(CommitError::Refused(error)));
-        }
-        let next = HeldCredential {
-            version: self.core.allocate_credential_version()?,
-            credential: Arc::new(credential),
-        };
-        let next_version = next.version;
-        let committed = self.with_credential_holder(holder, |slot| {
-            let mut slot = slot.lock();
+    ) -> Result<core::result::Result<(), SecurityError>> {
+        self.with_credential_holder(holder, |held| {
+            let mut held = held.lock();
             match scope {
-                CommitScope::Holder => CredentialObject::move_slot(&mut slot, version, next),
-                CommitScope::Shared => slot.replace(version, next),
+                CommitScope::Holder => CredentialObject::repoint(&mut held, credential),
+                CommitScope::Shared => held.replace(credential),
             }
-        })?;
-        Ok(committed
-            .map(|()| next_version)
-            .map_err(CommitError::Conflict))
+        })
     }
 
     /// Stops counting `count` of this process's threads against its job's

@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 
 use crate::security::{
     Credential, CredentialCodecError, DomainId, MAX_CREDENTIAL_SIZE, Principal, PrincipalList,
-    PrincipalSet, Privileges, SecurityError, SlotSet, Subject, Term,
+    PrincipalSet, Privileges, SecurityError, Subject, SubjectSet, Term,
 };
 use crate::wire::{Decoder, Wire, WireError};
 
@@ -46,15 +46,15 @@ fn sample_subject() -> Subject {
 }
 
 #[test]
-fn decoding_refuses_an_empty_slot_set() {
-    assert_eq!(wire_decode::<SlotSet>(&[0]), Err(WireError::InvalidTag));
+fn decoding_refuses_an_empty_subject_set() {
+    assert_eq!(wire_decode::<SubjectSet>(&[0]), Err(WireError::InvalidTag));
 }
 
 fn sample_credential() -> Credential {
     Credential {
         user: None,
         term: sample_term(),
-        slots: alloc::vec![
+        subjects: alloc::vec![
             sample_subject(),
             Subject {
                 privileges: Privileges::empty(),
@@ -79,8 +79,8 @@ fn minimal_bytes() -> Vec<u8> {
         bytes.extend(le(&[0]));
     }
     bytes.extend(le(&[0, 0, 0])); // No grantable, no binding, no privileges.
-    bytes.extend([0, 1]); // Elevation allowed; one slot.
-    bytes.extend(le(&[USERS.0, 1, GROUPS.0, 1, 0, 0, 0, 0])); // The slot; no native data.
+    bytes.extend([0, 1]); // Elevation allowed; one subject.
+    bytes.extend(le(&[USERS.0, 1, GROUPS.0, 1, 0, 0, 0, 0])); // The subject; no native data.
     bytes
 }
 
@@ -94,7 +94,7 @@ fn minimal_credential() -> Credential {
             groups: PrincipalSet::principal(group),
             ..Term::default()
         },
-        slots: alloc::vec![Subject::new(owner, group)],
+        subjects: alloc::vec![Subject::new(owner, group)],
         native: Vec::new(),
     }
 }
@@ -133,7 +133,7 @@ fn credentials_round_trip() {
 }
 
 /// A Linux-shaped credential: 4 owners, 4 groups, `n` supplementary groups bound and grantable
-/// with the 4 gids, and 5 slots each holding the `n` groups.
+/// with the 4 gids, and 5 subjects each holding the `n` groups.
 fn linux_credential(n: u32) -> Credential {
     let supplementary = 1000..1000 + n;
     let term = Term {
@@ -151,14 +151,14 @@ fn linux_credential(n: u32) -> Credential {
     Credential {
         user: None,
         term,
-        slots: alloc::vec![subject; 5],
+        subjects: alloc::vec![subject; 5],
         native: Vec::new(),
     }
 }
 
 #[test]
 fn linux_credentials_encode_each_group_list_once() {
-    // 290 bytes plus 8 per supplementary group: the groups once alone (binding and the slots'
+    // 290 bytes plus 8 per supplementary group: the groups once alone (binding and the subjects'
     // identities) and once with the gids (grantable). Owners and groups share the list 0..4.
     for n in [16, 65_536] {
         let credential = linux_credential(n);
@@ -194,7 +194,7 @@ fn decoding_refuses_non_canonical_tables() {
     let mut credential = minimal_credential();
     let group = Principal::new(GROUPS, 2);
     credential.term.groups = PrincipalSet::principal(group);
-    credential.slots[0].group = group;
+    credential.subjects[0].group = group;
     let bytes = credential.to_bytes().unwrap();
     assert_eq!(bytes[..20], le(&[2, 1, 1, 1, 2]));
     assert_eq!(decode(&bytes), Ok(credential));
@@ -211,7 +211,7 @@ fn decoding_refuses_non_canonical_tables() {
     let mut in_set = minimal_credential();
     in_set.term.grantable = PrincipalSet::listed(GROUPS, [2, 3]);
     let mut in_list = minimal_credential();
-    in_list.slots[0].deny_only = groups([2, 3]);
+    in_list.subjects[0].deny_only = groups([2, 3]);
     for credential in [in_set, in_list] {
         let bytes = credential.to_bytes().unwrap();
         assert_eq!(bytes[12..24], le(&[2, 2, 3]));
@@ -281,7 +281,7 @@ fn decoding_refuses_non_canonical_and_invalid_values() {
 #[test]
 fn decoding_refuses_what_the_model_refuses() {
     let mut not_admitted = minimal_credential();
-    not_admitted.slots[0].group = Principal::new(GROUPS, 2);
+    not_admitted.subjects[0].group = Principal::new(GROUPS, 2);
     assert_eq!(
         Credential::from_bytes(&not_admitted.to_bytes().unwrap()),
         Err(CredentialCodecError::Refused(SecurityError::NotAdmitted))

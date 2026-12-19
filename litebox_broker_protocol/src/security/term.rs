@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! Subjects and terms: what a slot holds, what a term admits, and how terms restrict, meet,
+//! Subjects and terms: what a subject holds, what a term admits, and how terms restrict, meet,
 //! release and delegate.
 
 use super::ids;
@@ -90,7 +90,7 @@ impl Term {
         Ok(())
     }
 
-    /// Whether the term admits `subject` as a slot.
+    /// Whether the term admits `subject`.
     pub fn admits(&self, subject: &Subject) -> bool {
         let defaults = [subject.owner, subject.group];
         self.owners.contains(subject.owner)
@@ -158,12 +158,12 @@ impl Term {
         })
     }
 
-    /// The term's release: the memberships one of its slots can lack together, any
+    /// The term's release: the memberships one of its subjects can lack together, any
     /// [`MAX_BINDING`] at once.
     ///
     /// That is `grantable \ binding`, without the credential's `user`, and without the offered
     /// owner (or group) choices if the term offers at most [`MAX_BINDING`] of them, since every
-    /// slot holds `user`, one owner choice and one group choice.
+    /// subject holds `user`, one owner choice and one group choice.
     pub fn release(&self, user: Option<Principal>) -> PrincipalSet {
         let mut release = self.grantable.difference_list(&self.binding);
         if let Some(user) = user {
@@ -192,7 +192,7 @@ impl Term {
     }
 
     /// Whether a placer acting as `placer` under this term, in a credential whose user is `user`,
-    /// may delegate (place) `grant`. `placer` must be a slot the term admits; this is not checked.
+    /// may delegate (place) `grant`. The term must admit `placer`; this is not checked.
     ///
     /// It does iff `grant` is valid and binds nothing, its `owners` are owner choices the term
     /// offers, its `privileges` lie in the term's, its `groups` are group choices the term offers

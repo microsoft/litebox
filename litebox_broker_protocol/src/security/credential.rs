@@ -1,25 +1,13 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! Credential and launch checks: what the broker accepts as a credential, as a change to one,
-//! and as a launch.
-
-use alloc::vec::Vec;
+//! Credential checks: what the broker accepts as a credential, as a change to one, and as a
+//! root process's initial security.
 
 use super::{
-    Credential, IdSet, Launch, MAX_CREDENTIAL_IDS, MAX_CREDENTIAL_SIZE, MAX_NATIVE_SIZE,
-    MAX_PRESENTATION_SIZE, MAX_SLOTS, Principal, PrincipalList, PrincipalSet, SecurityError,
-    Subject, Term,
+    Credential, IdSet, MAX_CREDENTIAL_IDS, MAX_CREDENTIAL_SIZE, MAX_NATIVE_SIZE,
+    MAX_PRESENTATION_SIZE, MAX_SUBJECTS, PrincipalList, PrincipalSet, RootSecurity, SecurityError,
 };
-
-/// The parts of a credential, borrowed from a credential or a launch.
-#[derive(Clone, Copy)]
-pub(crate) struct CredentialParts<'a> {
-    pub(crate) user: Option<Principal>,
-    pub(crate) term: &'a Term,
-    pub(crate) slots: &'a [Subject],
-    pub(crate) native: &'a [u8],
-}
 
 /// Counts the ids one set names, an `AllBut` part's excluded ids included.
 fn set_ids(set: &PrincipalSet) -> usize {
@@ -31,20 +19,20 @@ fn set_ids(set: &PrincipalSet) -> usize {
         .sum()
 }
 
-impl<'a> CredentialParts<'a> {
-    /// The principal lists the credential holds: its term's binding, then each slot's
+impl Credential {
+    /// The principal lists the credential holds: its term's binding, then each subject's
     /// identities and deny-only memberships.
-    pub(crate) fn principal_lists(self) -> impl Iterator<Item = &'a PrincipalList> {
+    pub(crate) fn principal_lists(&self) -> impl Iterator<Item = &PrincipalList> {
         core::iter::once(&self.term.binding).chain(
-            self.slots
+            self.subjects
                 .iter()
-                .flat_map(|slot| [&slot.identities, &slot.deny_only]),
+                .flat_map(|subject| [&subject.identities, &subject.deny_only]),
         )
     }
 
     /// The ids the credential's sets and lists hold in total (see [`MAX_CREDENTIAL_IDS`]).
-    /// Slot owners and groups are not counted.
-    pub(crate) fn id_count(self) -> usize {
+    /// Subject owners and groups are not counted.
+    pub(crate) fn id_count(&self) -> usize {
         [&self.term.owners, &self.term.groups, &self.term.grantable]
             .into_iter()
             .map(set_ids)
@@ -52,29 +40,42 @@ impl<'a> CredentialParts<'a> {
             .sum()
     }
 
-    pub(crate) fn validate(self) -> Result<(), SecurityError> {
-        if self.slots.is_empty() || self.slots.len() > MAX_SLOTS {
-            return Err(SecurityError::SlotCount);
+    /// Checks that the broker may hold the credential.
+    ///
+    /// The credential holds between one and [`MAX_SUBJECTS`] subjects and at most
+    /// [`MAX_NATIVE_SIZE`] bytes of native data; its term is valid (see
+    /// [`Term::validate`](super::Term::validate)), names no `UNMAPPED` principal and admits every
+    /// subject, and no subject names an `UNMAPPED` principal; its sets and lists hold at most
+    /// [`MAX_CREDENTIAL_IDS`] ids, and it encodes in at most [`MAX_CREDENTIAL_SIZE`] bytes; and if
+    /// it has a user, every subject holds the user, which the term offers as an owner choice and
+    /// holds in `grantable`.
+    pub fn validate(&self) -> Result<(), SecurityError> {
+        if self.subjects.is_empty() || self.subjects.len() > MAX_SUBJECTS {
+            return Err(SecurityError::SubjectCount);
         }
         if self.native.len() > MAX_NATIVE_SIZE {
             return Err(SecurityError::NativeTooLarge);
         }
         self.term.validate()?;
-        for slot in self.slots {
-            slot.validate()?;
+        for subject in &self.subjects {
+            subject.validate()?;
         }
         if self.id_count() > MAX_CREDENTIAL_IDS || self.encoded_len() > MAX_CREDENTIAL_SIZE as usize
         {
             return Err(SecurityError::CredentialTooLarge);
         }
-        if !self.slots.iter().all(|slot| self.term.admits(slot)) {
+        if !self
+            .subjects
+            .iter()
+            .all(|subject| self.term.admits(subject))
+        {
             return Err(SecurityError::NotAdmitted);
         }
         if let Some(user) = self.user {
             if user.is_unmapped() {
                 return Err(SecurityError::NamesUnmapped);
             }
-            if !self.slots.iter().all(|slot| slot.holds(user)) {
+            if !self.subjects.iter().all(|subject| subject.holds(user)) {
                 return Err(SecurityError::UserNotHeld);
             }
             if !self.term.offered_owners().contains(user) || !self.term.grantable.contains(user) {
@@ -83,33 +84,10 @@ impl<'a> CredentialParts<'a> {
         }
         Ok(())
     }
-}
-
-impl Credential {
-    pub(crate) fn parts(&self) -> CredentialParts<'_> {
-        CredentialParts {
-            user: self.user,
-            term: &self.term,
-            slots: &self.slots,
-            native: &self.native,
-        }
-    }
-
-    /// Checks that the broker may hold the credential.
-    ///
-    /// The credential holds between one and [`MAX_SLOTS`] slots and at most [`MAX_NATIVE_SIZE`]
-    /// bytes of native data; its term is valid (see [`Term::validate`]), names no `UNMAPPED`
-    /// principal and admits every slot, and no slot names an `UNMAPPED` principal; its sets
-    /// and lists hold at most [`MAX_CREDENTIAL_IDS`] ids, and it encodes in at most
-    /// [`MAX_CREDENTIAL_SIZE`] bytes; and if it has a user, every slot holds the user, which the
-    /// term offers as an owner choice and holds in `grantable`.
-    pub fn validate(&self) -> Result<(), SecurityError> {
-        self.parts().validate()
-    }
 
     /// Checks that the broker accepts `self` as a commit replacing `old`: `self` is valid (see
     /// [`Self::validate`]), keeps `old`'s user, and its term is a restriction of `old`'s (see
-    /// [`Term::is_restriction_of`]).
+    /// [`Term::is_restriction_of`](super::Term::is_restriction_of)).
     pub fn validate_change(&self, old: &Self) -> Result<(), SecurityError> {
         self.validate()?;
         if self.user != old.user {
@@ -122,40 +100,17 @@ impl Credential {
     }
 }
 
-impl Launch {
-    /// Checks the launch: its presentation map holds at most [`MAX_PRESENTATION_SIZE`] bytes,
-    /// and the credential it starts with is valid (see [`Credential::validate`]).
+impl RootSecurity {
+    /// Checks the root security: its presentation map holds at most [`MAX_PRESENTATION_SIZE`]
+    /// bytes, and its credential is valid (see [`Credential::validate`]) and holds exactly one
+    /// subject.
     pub fn validate(&self) -> Result<(), SecurityError> {
         if self.presentation.len() > MAX_PRESENTATION_SIZE {
             return Err(SecurityError::PresentationTooLarge);
         }
-        CredentialParts {
-            user: self.user,
-            term: &self.term,
-            slots: core::slice::from_ref(&self.subject),
-            native: &self.native,
+        if self.credential.subjects.len() != 1 {
+            return Err(SecurityError::SubjectCount);
         }
-        .validate()
-    }
-
-    /// Splits the launch into the credential it starts with and its presentation map.
-    #[must_use]
-    pub fn into_parts(self) -> (Credential, Vec<u8>) {
-        let Self {
-            term,
-            subject,
-            user,
-            native,
-            presentation,
-        } = self;
-        (
-            Credential {
-                user,
-                term,
-                slots: alloc::vec![subject],
-                native,
-            },
-            presentation,
-        )
+        self.credential.validate()
     }
 }

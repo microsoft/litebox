@@ -45,10 +45,10 @@ use alloc::vec::Vec;
 use core::panic::PanicInfo;
 use litebox_bootloader::Kernel;
 use litebox_broker_protocol::process::PidNamespaceOptions;
-use litebox_broker_protocol::security::Launch;
+use litebox_broker_protocol::security::RootSecurity;
 use litebox_broker_smoltcp::Ipv4Config;
 use litebox_broker_vm_kernel::{policy, share};
-use litebox_common_linux::launch::{self, GuestFlavor, PosixDomains};
+use litebox_common_linux::root_security::{self, GuestFlavor, PosixDomains};
 use litebox_common_vm_abi::program::ExitStatus;
 use litebox_hal::{power, serial, serial_println};
 use litebox_platform_vm_kernel::VmKernel;
@@ -100,7 +100,7 @@ fn kernel_main(kernel: Kernel) -> ! {
     let guest_ids = guest_ids(&kernel);
     // Init's runner still takes the IDs too, until the shims read the broker's credential.
     let runner_args = guest_user_args(guest_ids);
-    let root_launch = guest_launch(guest_ids, &guest_groups(&kernel));
+    let root_security = guest_root_security(guest_ids, &guest_groups(&kernel));
     let pod_archive = kernel.boot_info.cmdline_value(init::POD_ARCHIVE_KEY) == Some("1");
     let network = devices.network();
     let ipv4 = payload
@@ -147,7 +147,7 @@ fn kernel_main(kernel: Kernel) -> ! {
         pid_namespace,
         wall_clock,
         events: devices,
-        root_launch,
+        root_security,
     });
     scheduler.start_broker(&broker);
     #[cfg(debug_assertions)]
@@ -244,16 +244,17 @@ fn guest_user_args(ids: Option<(u32, u32)>) -> Vec<CString> {
         .collect()
 }
 
-/// The launch of init's process, a Linux guest's, which runs as `ids` (by default
-/// [`launch::DEFAULT_UID`] and [`launch::DEFAULT_GID`]) with the supplementary groups `groups`.
+/// The security of init's process, a Linux guest's, which runs as `ids` (by default
+/// [`root_security::DEFAULT_UID`] and [`root_security::DEFAULT_GID`]) with the supplementary
+/// groups `groups`.
 ///
 /// # Panics
 ///
-/// If the launch is invalid, e.g., with more than [`launch::MAX_GROUPS`] distinct groups.
-fn guest_launch(ids: Option<(u32, u32)>, groups: &[u32]) -> Launch {
-    let (uid, gid) = ids.unwrap_or((launch::DEFAULT_UID, launch::DEFAULT_GID));
-    launch::posix_launch(GuestFlavor::Linux, PosixDomains::DEFAULT, uid, gid, groups)
-        .unwrap_or_else(|error| panic!("init's launch: {error}"))
+/// If the security is invalid, e.g., with more than [`root_security::MAX_GROUPS`] distinct groups.
+fn guest_root_security(ids: Option<(u32, u32)>, groups: &[u32]) -> RootSecurity {
+    let (uid, gid) = ids.unwrap_or((root_security::DEFAULT_UID, root_security::DEFAULT_GID));
+    root_security::posix_root_security(GuestFlavor::Linux, PosixDomains::DEFAULT, uid, gid, groups)
+        .unwrap_or_else(|error| panic!("init's root security: {error}"))
 }
 
 /// Runs the OP-TEE tests of `payload` (see the crate's docs), and powers off.
@@ -280,7 +281,7 @@ fn run_optee(
         pid_namespace: PidNamespaceOptions::default(),
         wall_clock,
         events: devices,
-        root_launch: launch::default_posix_launch(GuestFlavor::Linux),
+        root_security: root_security::default_posix_root_security(GuestFlavor::Linux),
     });
     scheduler.start_broker(&broker);
     let mut service = service::optee::Optee::new(

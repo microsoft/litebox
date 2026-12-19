@@ -31,7 +31,7 @@ use litebox_broker_host::{
 use litebox_broker_local::BrokerLocal;
 use litebox_broker_protocol::shared_buffer::SHARED_BUFFER_POOL_SIZE;
 use litebox_broker_transport::{channel::LocalCallChannel, shared_memory::HeapSharedMemory};
-use litebox_common_linux::launch;
+use litebox_common_linux::root_security;
 
 use crate::tests::TestPlatform;
 
@@ -59,12 +59,14 @@ fn test_broker() -> TestBroker {
         .expect("a test process may build only one broker core")
 }
 
-/// Returns a test broker builder whose roots use the default POSIX launch.
+/// Returns a test broker builder whose roots use the default POSIX root security.
 fn test_broker_builder() -> TestBrokerBuilder {
     TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
         ObjectRights::all(),
     ))
-    .with_launch(launch::default_posix_launch(launch::GuestFlavor::Linux))
+    .with_root_security(root_security::default_posix_root_security(
+        root_security::GuestFlavor::Linux,
+    ))
 }
 
 /// Like [`litebox`], but the broker fills random requests with a fixed byte pattern.

@@ -26,7 +26,7 @@ use litebox_broker_protocol::{
     shared_buffer::SHARED_BUFFER_POOL_SIZE,
 };
 use litebox_broker_transport::shared_memory::HeapSharedMemory;
-use litebox_common_linux::launch::{self, GuestFlavor};
+use litebox_common_linux::root_security::{self, GuestFlavor};
 use litebox_platform_macos_userland::MacosUserland4K;
 use litebox_shim_linux::LinuxShimBuilder;
 use std::{
@@ -117,7 +117,9 @@ pub(crate) fn setup(
     .with_random_provider(Arc::new(TestRandomProvider))
     .with_file_service(Arc::new(Resolver::<MacosUserland4K, _>::new(fs)))
     .with_host_names(default_host_names())
-    .with_launch(launch::default_posix_launch(GuestFlavor::Linux))
+    .with_root_security(root_security::default_posix_root_security(
+        GuestFlavor::Linux,
+    ))
     .build()
     .map_err(|error| anyhow!("test broker: {error:?}"))?;
     let root = broker

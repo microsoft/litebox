@@ -13,7 +13,7 @@ use core::ops::Deref;
 
 use litebox_broker_protocol::fs::{FileMode, FileType};
 use litebox_broker_protocol::security::{
-    FileRights, ModeDescriptor, Principal, Privileges, SlotSet, Subject, Term,
+    FileRights, ModeDescriptor, Principal, Privileges, Subject, SubjectSet, Term,
 };
 
 /// The owner's standing rights, which a mode grants the owner unless a host macOS or NFSv4 ACL
@@ -672,21 +672,21 @@ pub fn removal(
     }
 }
 
-/// The slots of `slots` whose subject passes `passes`, or `None` if none does.
+/// The subjects of `named` that pass `passes`, or `None` if none does.
 ///
-/// An operation naming several slots evaluates each check for the slots that still pass and keeps
-/// only those, so it succeeds iff one slot alone passes every check. A slot index with no subject
-/// fails.
-pub fn retain_passing_slots(
-    slots: SlotSet,
+/// An operation naming several subjects evaluates each check for the subjects that still pass and
+/// keeps only those, so it succeeds iff one subject alone passes every check. An index past the
+/// end of `subjects` fails.
+pub fn retain_passing_subjects(
+    named: SubjectSet,
     subjects: &[Subject],
     mut passes: impl FnMut(&Subject) -> bool,
-) -> Option<SlotSet> {
-    let kept = slots
+) -> Option<SubjectSet> {
+    let kept = named
         .iter()
         .filter(|&index| subjects.get(index).is_some_and(&mut passes))
         .fold(0, |bits, index| bits | (1 << index));
-    SlotSet::from_bits(kept)
+    SubjectSet::from_bits(kept)
 }
 
 #[cfg(test)]

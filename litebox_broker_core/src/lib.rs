@@ -62,7 +62,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use hashbrown::HashMap;
 use litebox_broker_protocol::process::HostNames;
-use litebox_broker_protocol::security::{CredentialVersion, Launch};
+use litebox_broker_protocol::security::RootSecurity;
 use litebox_broker_protocol::{ObjectHandle, ProcessId};
 use spin::{Mutex, rwlock::RwLock};
 
@@ -463,8 +463,6 @@ pub struct BrokerCore {
     pub(crate) key_ids: Arc<Mutex<id::IdAllocator>>,
     pub(crate) key_bytes: Arc<AtomicU64>,
     pub(crate) system_keys: spin::Once<key::SystemKeys>,
-    /// The next credential version to allocate.
-    pub(crate) next_credential_version: AtomicU64,
     /// Keyed shared segment IDs, byte usage and storage.
     pub(crate) segments: segment::SegmentService,
     /// The next [`PidNamespaceId`](pid_namespace::PidNamespaceId) to allocate.
@@ -539,7 +537,6 @@ impl BrokerCore {
             key_ids: Arc::new(Mutex::new(id::IdAllocator::new(id::MAX_ALLOCATED_ID)?)),
             key_bytes: Arc::default(),
             system_keys: spin::Once::new(),
-            next_credential_version: AtomicU64::new(1),
             segments,
             next_pid_namespace_id: AtomicU64::new(1),
             next_procfs_id: AtomicU64::new(1),
@@ -569,11 +566,6 @@ impl BrokerCore {
     #[must_use]
     pub const fn limits(&self) -> BrokerCoreLimits {
         self.limits
-    }
-
-    /// Takes a credential version that no other credential state has had.
-    pub(crate) fn allocate_credential_version(&self) -> Result<CredentialVersion> {
-        credential::allocate_version(&self.next_credential_version)
     }
 
     pub(crate) fn allocate_reference_handle(&self) -> Result<ObjectHandle> {
@@ -610,10 +602,9 @@ impl BrokerCore {
     /// its root, see [`crate::fs::move_mount`]), and are in
     /// `pid_namespace` or in namespaces nested in it.
     ///
-    /// `launch` comes from the host's trusted launch channel. The initial
-    /// thread holds a credential with its term, user and native data, and its
-    /// subject as the only slot. The process receives its presentation map
-    /// unchanged, and each child its creator's map (see
+    /// `root_security` comes from the host's trusted launch channel. The
+    /// initial thread holds its credential, and the process receives its
+    /// presentation map unchanged, and each child its creator's map (see
     /// [`BrokerProcess::presentation`]).
     ///
     /// If `pid_namespace` has no first process yet, this process becomes it
@@ -624,9 +615,8 @@ impl BrokerCore {
     /// is given, the session acquires it as its controlling terminal (see
     /// [`process_group`]).
     ///
-    /// Returns `InvalidLaunch` if the model refuses `launch` (see
-    /// [`Launch::validate`]), or `ResourceExhausted` if no credential version
-    /// remains, both before creating anything. Returns `PeerClosed` if `job` is
+    /// Returns `InvalidRootSecurity` if the model refuses `root_security` (see
+    /// [`RootSecurity::validate`]) before creating anything. Returns `PeerClosed` if `job` is
     /// terminating. Returns `PolicyDenied` if
     /// `terminal` already controls another session or is assigned to another
     /// PID namespace. It also does so if `terminal` is a pseudo-terminal
@@ -647,11 +637,16 @@ impl BrokerCore {
         job: &Arc<Job>,
         host_names: HostNames,
         terminal: Option<Arc<dyn terminal::TerminalEndpoint>>,
-        launch: Launch,
+        root_security: RootSecurity,
     ) -> Result<Arc<BrokerProcess>> {
-        launch.validate().map_err(BrokerError::InvalidLaunch)?;
-        let (credential, presentation) = launch.into_parts();
-        let credential = CredentialObject::new(self, Arc::new(credential))?;
+        root_security
+            .validate()
+            .map_err(BrokerError::InvalidRootSecurity)?;
+        let RootSecurity {
+            credential,
+            presentation,
+        } = root_security;
+        let credential = CredentialObject::new(Arc::new(credential));
         let presentation = Arc::<[u8]>::from(presentation);
         let host_names = Arc::new(SharedHostNames::new(host_names));
         // Roots in a namespace are created one at a time, so the first one

@@ -41,7 +41,7 @@ use litebox_broker_protocol::fs::{FileMode as Mode, FileUser as UserInfo};
 #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
 use litebox_broker_protocol::process::PidNamespaceOptions;
 #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
-use litebox_broker_protocol::security::Launch;
+use litebox_broker_protocol::security::RootSecurity;
 use litebox_broker_protocol::socket::Port;
 #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
 use litebox_broker_protocol::vsock_socket::VsockCid;
@@ -57,7 +57,7 @@ use litebox_broker_userland::publish::{Publish, parse_ipv4_cidr};
 use litebox_broker_userland::random::UserlandRandomProvider;
 use litebox_broker_userland::stdio::UserlandStdioProvider;
 #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
-use litebox_common_linux::launch;
+use litebox_common_linux::root_security;
 use litebox_platform::sync::RawSyncPrimitivesProvider;
 
 #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
@@ -615,8 +615,8 @@ fn runner_command_arguments(
 /// ones. The processes the root starts get their users from it.
 fn root_runner_arguments(args: &CliArgs) -> Vec<OsString> {
     let mut arguments = Vec::new();
-    // The broker holds the root's credential (see `guest_launch`), but runners still present
-    // their own ids until their shims read the broker's.
+    // The broker holds the root's credential (see `guest_root_security`), but runners still
+    // present their own ids until their shims read the broker's.
     if let (Some(uid), Some(gid)) = (args.guest_uid, args.guest_gid) {
         for (option, id) in [("--guest-uid", uid), ("--guest-gid", gid)] {
             arguments.extend([OsString::from(option), OsString::from(id.to_string())]);
@@ -626,17 +626,17 @@ fn root_runner_arguments(args: &CliArgs) -> Vec<OsString> {
     arguments
 }
 
-/// The root process's launch: a Linux guest's, with the guest ids the arguments name, or the
+/// The root process's security: a Linux guest's, with the guest ids the arguments name, or the
 /// default ones.
 #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
-fn guest_launch(args: &CliArgs) -> Result<Launch, Box<dyn Error>> {
+fn guest_root_security(args: &CliArgs) -> Result<RootSecurity, Box<dyn Error>> {
     let (uid, gid) = args
         .guest_uid
         .zip(args.guest_gid)
-        .unwrap_or((launch::DEFAULT_UID, launch::DEFAULT_GID));
-    launch::posix_launch(
-        launch::GuestFlavor::Linux,
-        launch::PosixDomains::DEFAULT,
+        .unwrap_or((root_security::DEFAULT_UID, root_security::DEFAULT_GID));
+    root_security::posix_root_security(
+        root_security::GuestFlavor::Linux,
+        root_security::PosixDomains::DEFAULT,
         uid,
         gid,
         &args.guest_groups,
@@ -678,7 +678,7 @@ fn run_runner_instance(
         pid_namespace,
         fs,
         terminal,
-        guest_launch(args)?,
+        guest_root_security(args)?,
     )?;
     if !runner_status.success() {
         return Err(IoError::other(format!("runner exited with {runner_status}")).into());
@@ -686,8 +686,8 @@ fn run_runner_instance(
     Ok(())
 }
 
-/// Creates the in-process runner's root process, in a new job, with the launch the
-/// arguments name (see [`guest_launch`]), and runs `run` with it, ending it once
+/// Creates the in-process runner's root process, in a new job, with the security the
+/// arguments name (see [`guest_root_security`]), and runs `run` with it, ending it once
 /// `run` returns. The runner's host-guaranteed control channel authenticates as
 /// this process.
 #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
@@ -706,7 +706,7 @@ fn with_in_process_root(
         &Job::new(None),
         litebox_broker_host::default_host_names(),
         terminal,
-        guest_launch(args)?,
+        guest_root_security(args)?,
     )?;
     let result = run(&root);
     // A failed association, such as one whose worker panicked, keeps the root's IDs from reuse.
@@ -920,7 +920,7 @@ mod cli_tests {
 
     #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
     #[test]
-    fn cli_guest_ids_build_the_root_launch() {
+    fn cli_guest_ids_build_the_root_security() {
         let parse = |extra: &[&str]| {
             CliArgs::try_parse_from(
                 ["litebox-broker-userland"]
@@ -929,13 +929,14 @@ mod cli_tests {
                     .chain(&["--runner", "runner", "guest"]),
             )
         };
-        let launch_of = |extra: &[&str]| guest_launch(&parse(extra).unwrap()).unwrap();
+        let root_security_of =
+            |extra: &[&str]| guest_root_security(&parse(extra).unwrap()).unwrap();
         assert_eq!(
-            launch_of(&[]),
-            launch::default_posix_launch(launch::GuestFlavor::Linux)
+            root_security_of(&[]),
+            root_security::default_posix_root_security(root_security::GuestFlavor::Linux)
         );
         assert_eq!(
-            launch_of(&[
+            root_security_of(&[
                 "--guest-uid",
                 "0",
                 "--guest-gid",
@@ -943,9 +944,9 @@ mod cli_tests {
                 "--guest-groups",
                 "7,3,7"
             ]),
-            launch::posix_launch(
-                launch::GuestFlavor::Linux,
-                launch::PosixDomains::DEFAULT,
+            root_security::posix_root_security(
+                root_security::GuestFlavor::Linux,
+                root_security::PosixDomains::DEFAULT,
                 0,
                 5,
                 &[3, 7],
@@ -953,12 +954,12 @@ mod cli_tests {
             .unwrap()
         );
         assert_eq!(
-            launch_of(&["--guest-groups", "4"]),
-            launch::posix_launch(
-                launch::GuestFlavor::Linux,
-                launch::PosixDomains::DEFAULT,
-                launch::DEFAULT_UID,
-                launch::DEFAULT_GID,
+            root_security_of(&["--guest-groups", "4"]),
+            root_security::posix_root_security(
+                root_security::GuestFlavor::Linux,
+                root_security::PosixDomains::DEFAULT,
+                root_security::DEFAULT_UID,
+                root_security::DEFAULT_GID,
                 &[4],
             )
             .unwrap()

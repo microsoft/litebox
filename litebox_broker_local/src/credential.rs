@@ -1,7 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use litebox_broker_protocol::error::ErrorCode;
@@ -9,9 +8,8 @@ use litebox_broker_protocol::message::{
     BrokerOperation, BrokerResult, CredentialRequest, CredentialResponse,
 };
 use litebox_broker_protocol::security::{
-    CommitCredentialRequest, CommitRejection, CommitScope, Credential, CredentialCodecError,
-    CredentialRef, CredentialSnapshot, CredentialVersion, MAX_CREDENTIAL_SIZE,
-    ReadCredentialRequest,
+    CommitCredentialRequest, CommitScope, Credential, CredentialCodecError, CredentialRef,
+    MAX_CREDENTIAL_SIZE, ReadCredentialRequest, SecurityError,
 };
 use litebox_broker_protocol::shared_buffer::SharedBufferSequence;
 use litebox_broker_transport::channel::LocalCallChannel;
@@ -19,7 +17,7 @@ use litebox_broker_transport::channel::LocalCallChannel;
 use crate::{BrokerLocal, BrokerLocalError, Result};
 
 impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
-    /// Reads the credential `holder` holds, with its version.
+    /// Reads the credential `holder` holds.
     ///
     /// The broker writes the credential into `buffer`, which may be at most
     /// [`MAX_CREDENTIAL_SIZE`] bytes. If it is longer, or the credential does
@@ -34,28 +32,26 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         &self,
         holder: CredentialRef,
         buffer: SharedBufferSequence,
-    ) -> Result<(CredentialVersion, Credential), Channel::Error> {
+    ) -> Result<Credential, Channel::Error> {
         Self::check_credential_buffer(buffer)?;
         match self.request_credential(CredentialRequest::Read(ReadCredentialRequest {
             holder,
             buffer,
         }))? {
-            CredentialResponse::Read(snapshot) => self.decode_credential(buffer, snapshot),
+            CredentialResponse::Read(length) => self.decode_credential(buffer, length),
             response => panic!("broker returned unexpected credential read response: {response:?}"),
         }
     }
 
-    /// Replaces the credential `holder` holds by `credential` in `scope`, if
-    /// `holder` still has `version`, and returns the new version.
+    /// Replaces the credential `holder` holds by `credential` in `scope`.
     ///
-    /// Returns the holder's current credential if it has another version and
-    /// the proposal is valid on its own, and the model's refusal if it refuses
-    /// the change, such as
-    /// [`CredentialTooLarge`](litebox_broker_protocol::security::SecurityError::CredentialTooLarge)
-    /// for a proposal whose encoding exceeds [`MAX_CREDENTIAL_SIZE`]. `buffer` carries the
-    /// credential both ways and may be at most [`MAX_CREDENTIAL_SIZE`] bytes:
-    /// if it is longer, or a proposal within that limit or the conflict
-    /// response does not fit, the call fails with
+    /// The broker checks the change against the credential `holder` has when
+    /// it lands (see [`CommitCredentialRequest`]). Returns the model's refusal
+    /// if it refuses the change, such as [`SecurityError::CredentialTooLarge`]
+    /// for a proposal whose encoding exceeds [`MAX_CREDENTIAL_SIZE`].
+    /// `buffer` carries the new credential and may be at most
+    /// [`MAX_CREDENTIAL_SIZE`] bytes: if it is longer, or a proposal within
+    /// that limit does not fit, the call fails with
     /// [`ErrorCode::ResourceExhausted`]; one of [`MAX_CREDENTIAL_SIZE`] bytes
     /// always suffices.
     ///
@@ -67,17 +63,14 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
     pub fn commit_credential(
         &self,
         holder: CredentialRef,
-        version: CredentialVersion,
         scope: CommitScope,
         credential: &Credential,
         buffer: SharedBufferSequence,
-    ) -> Result<core::result::Result<CredentialVersion, CommitRejection>, Channel::Error> {
+    ) -> Result<core::result::Result<(), SecurityError>, Channel::Error> {
         Self::check_credential_buffer(buffer)?;
         let encoded = match credential.to_bytes() {
             Ok(encoded) => encoded,
-            Err(CredentialCodecError::Refused(error)) => {
-                return Ok(Err(CommitRejection::Refused(error)));
-            }
+            Err(CredentialCodecError::Refused(error)) => return Ok(Err(error)),
             Err(CredentialCodecError::OutOfMemory) => {
                 return Err(BrokerLocalError::Broker(ErrorCode::OutOfMemory));
             }
@@ -90,20 +83,12 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         self.write_shared_buffer_at(buffer, 0, &encoded);
         match self.request_credential(CredentialRequest::Commit(CommitCredentialRequest {
             holder,
-            version,
             scope,
             length,
             buffer,
         }))? {
-            CredentialResponse::Committed(version) => Ok(Ok(version)),
-            CredentialResponse::Conflict(snapshot) => {
-                let (version, credential) = self.decode_credential(buffer, snapshot)?;
-                Ok(Err(CommitRejection::Conflict {
-                    version,
-                    credential: Box::new(credential),
-                }))
-            }
-            CredentialResponse::Refused(error) => Ok(Err(CommitRejection::Refused(error))),
+            CredentialResponse::Committed => Ok(Ok(())),
+            CredentialResponse::Refused(error) => Ok(Err(error)),
             response @ CredentialResponse::Read(_) => {
                 panic!("broker returned unexpected credential commit response: {response:?}")
             }
@@ -118,24 +103,25 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         Ok(())
     }
 
-    /// Decodes the credential the broker wrote into `buffer`.
+    /// Decodes the credential the broker wrote into the first `length` bytes
+    /// of `buffer`.
     fn decode_credential(
         &self,
         buffer: SharedBufferSequence,
-        snapshot: CredentialSnapshot,
-    ) -> Result<(CredentialVersion, Credential), Channel::Error> {
+        length: u32,
+    ) -> Result<Credential, Channel::Error> {
         assert!(
-            snapshot.length <= buffer.length(),
+            length <= buffer.length(),
             "broker returned an oversized credential"
         );
         let mut encoded = Vec::new();
         encoded
-            .try_reserve_exact(snapshot.length as usize)
+            .try_reserve_exact(length as usize)
             .map_err(|_| BrokerLocalError::Broker(ErrorCode::OutOfMemory))?;
-        encoded.resize(snapshot.length as usize, 0);
+        encoded.resize(length as usize, 0);
         self.read_shared_buffer(buffer, &mut encoded);
         match Credential::from_bytes(&encoded) {
-            Ok(credential) => Ok((snapshot.version, credential)),
+            Ok(credential) => Ok(credential),
             Err(CredentialCodecError::OutOfMemory) => {
                 Err(BrokerLocalError::Broker(ErrorCode::OutOfMemory))
             }
@@ -160,9 +146,7 @@ mod tests {
     use alloc::vec;
 
     use litebox_broker_protocol::ThreadId;
-    use litebox_broker_protocol::security::{
-        DomainId, Principal, PrincipalSet, SecurityError, Subject, Term,
-    };
+    use litebox_broker_protocol::security::{DomainId, Principal, PrincipalSet, Subject, Term};
     use litebox_broker_protocol::shared_buffer::{
         MAX_SHARED_BUFFER_SEQUENCE_SLOTS, SHARED_BUFFER_SLOT_SIZE, SharedBufferSlotIndex,
     };
@@ -181,7 +165,7 @@ mod tests {
                 groups: PrincipalSet::principal(group),
                 ..Term::default()
             },
-            slots: vec![Subject::new(owner, group)],
+            subjects: vec![Subject::new(owner, group)],
             native,
         }
     }
@@ -211,7 +195,6 @@ mod tests {
         assert!(matches!(
             local.commit_credential(
                 holder,
-                CredentialVersion(0),
                 CommitScope::Holder,
                 &credential_with_native(Vec::new()),
                 long,
@@ -228,7 +211,6 @@ mod tests {
         let commit = |local: &BrokerLocal<FakeControlChannel>, length| {
             local.commit_credential(
                 CredentialRef::Thread(ThreadId(1)),
-                CredentialVersion(0),
                 CommitScope::Holder,
                 &credential,
                 buffer(length),
@@ -242,40 +224,42 @@ mod tests {
         ));
         assert!(local.channel.sent_request.borrow().is_none());
 
-        let committed =
-            BrokerResult::Credential(CredentialResponse::Committed(CredentialVersion(1)));
-        let local = test_broker_local(
-            FakeControlChannel::new(None, Some(committed)),
-            noop_shared_memory(),
-        );
-        assert!(matches!(
-            commit(&local, length),
-            Ok(Ok(CredentialVersion(1)))
-        ));
+        for (response, result) in [
+            (CredentialResponse::Committed, Ok(())),
+            (
+                CredentialResponse::Refused(SecurityError::NotRestriction),
+                Err(SecurityError::NotRestriction),
+            ),
+        ] {
+            let local = test_broker_local(
+                FakeControlChannel::new(None, Some(BrokerResult::Credential(response))),
+                noop_shared_memory(),
+            );
+            assert!(matches!(commit(&local, length), Ok(committed) if committed == result));
+        }
     }
 
     #[test]
     fn commit_refuses_an_unencodable_credential_before_request() {
-        let mut slots = credential_with_native(Vec::new());
-        slots.slots = vec![slots.slots[0].clone(); 256];
+        let mut too_many = credential_with_native(Vec::new());
+        too_many.subjects = vec![too_many.subjects[0].clone(); 256];
         for (credential, refusal) in [
             (
                 credential_with_native(vec![0; MAX_CREDENTIAL_SIZE as usize]),
                 SecurityError::CredentialTooLarge,
             ),
-            (slots, SecurityError::SlotCount),
+            (too_many, SecurityError::SubjectCount),
         ] {
             let local =
                 test_broker_local(FakeControlChannel::new(None, None), noop_shared_memory());
             assert!(matches!(
                 local.commit_credential(
                     CredentialRef::Thread(ThreadId(1)),
-                    CredentialVersion(0),
                     CommitScope::Holder,
                     &credential,
                     buffer(MAX_CREDENTIAL_SIZE),
                 ),
-                Ok(Err(CommitRejection::Refused(error))) if error == refusal
+                Ok(Err(error)) if error == refusal
             ));
             assert!(local.channel.sent_request.borrow().is_none());
         }

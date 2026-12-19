@@ -19,7 +19,7 @@ use litebox_broker_core::fs::FileService;
 use litebox_broker_core::pid_namespace::PidNamespace;
 use litebox_broker_core::terminal::TerminalEndpoint;
 use litebox_broker_protocol::process::{CpuTime, ProcessExitStatus, ResourceKind, ResourceLimit};
-use litebox_broker_protocol::security::Launch;
+use litebox_broker_protocol::security::RootSecurity;
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -577,17 +577,17 @@ pub fn set_host_user(command: &mut Command, user: (u32, u32)) {
 ///
 /// The root runs in `pid_namespace` and a new job, opening files through `fs`,
 /// with `terminal`, if any, as its controlling terminal. Every process it
-/// starts inherits these. The root starts with `launch`'s credential and
-/// presentation map.
+/// starts inherits these. The root starts with `root_security`'s credential
+/// and presentation map.
 pub fn run_to_completion(
     config: RunnerConfig,
     core: &Arc<BrokerCore>,
     pid_namespace: Arc<PidNamespace>,
     fs: Arc<dyn FileService>,
     terminal: Option<Arc<dyn TerminalEndpoint>>,
-    launch: Launch,
+    root_security: RootSecurity,
 ) -> IoResult<ExitStatus> {
-    UserlandProcessLauncher::run_root(config, core, pid_namespace, fs, terminal, launch)
+    UserlandProcessLauncher::run_root(config, core, pid_namespace, fs, terminal, root_security)
 }
 
 impl Drop for RunnerInstance {
@@ -753,7 +753,7 @@ mod tests {
             Arc::clone(&broker.pid_namespace),
             Arc::clone(&broker.fs),
             None,
-            broker.launch.clone(),
+            broker.root_security.clone(),
         )
         .unwrap_err();
 
@@ -783,7 +783,7 @@ mod tests {
             Arc::clone(&broker.pid_namespace),
             Arc::clone(&broker.fs),
             None,
-            broker.launch.clone(),
+            broker.root_security.clone(),
         )
         .unwrap_err();
 

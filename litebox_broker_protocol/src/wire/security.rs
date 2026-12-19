@@ -11,7 +11,7 @@
 //! sets and lists index:
 //!
 //! - credential: `u32` id-list count, then per id list `u32` id count and ids; the user, as an
-//!   optional principal; the term; `u8` slot count, then the slots as subjects; `u32` native
+//!   optional principal; the term; `u8` subject count, then the subjects; `u32` native
 //!   length, then the native bytes;
 //! - principal list: `u32` domain count, then per domain `u32` domain and `u32` id-list index
 //!   (of a non-empty id list);
@@ -28,17 +28,15 @@
 
 use alloc::vec::Vec;
 
-use crate::security::credential::CredentialParts;
 use crate::security::{
-    Credential, CredentialCodecError, CredentialVersion, DomainId, FileRights, IdSet,
-    MAX_CREDENTIAL_IDS, MAX_CREDENTIAL_SIZE, Principal, PrincipalList, PrincipalSet, Privileges,
-    SecurityError, Subject, Term,
+    Credential, CredentialCodecError, DomainId, FileRights, IdSet, MAX_CREDENTIAL_IDS,
+    MAX_CREDENTIAL_SIZE, Principal, PrincipalList, PrincipalSet, Privileges, SecurityError,
+    Subject, Term,
 };
 
 use super::{Decoder, Encoder, Wire, WireError};
 
 wire_newtype!(DomainId: u32);
-wire_newtype!(CredentialVersion: u64);
 wire_flags!(Privileges: u32);
 wire_flags!(FileRights: u32);
 
@@ -91,13 +89,13 @@ fn part_ids(part: &IdSet) -> &[u32] {
     ids
 }
 
-impl<'a> CredentialParts<'a> {
+impl Credential {
     /// The distinct id lists the credential's sets and lists hold, strictly ascending.
     ///
     /// The table holds at most one reference per domain part of a value the caller already
     /// holds, so it is smaller than that value and needs no separate bound.
-    fn id_lists(self) -> Vec<&'a [u32]> {
-        let term = self.term;
+    fn id_lists(&self) -> Vec<&[u32]> {
+        let term = &self.term;
         let mut lists: Vec<&[u32]> = [&term.owners, &term.groups, &term.grantable]
             .into_iter()
             .flat_map(|set| set.domains().map(|(_, part)| part_ids(part)))
@@ -111,12 +109,7 @@ impl<'a> CredentialParts<'a> {
         lists
     }
 
-    /// The byte length of the credential's payload encoding.
-    pub(crate) fn encoded_len(self) -> usize {
-        self.encoded_len_with(&self.id_lists())
-    }
-
-    fn encoded_len_with(self, lists: &[&[u32]]) -> usize {
+    fn encoded_len_with(&self, lists: &[&[u32]]) -> usize {
         let list_len =
             |list: &PrincipalList| COUNT_SIZE + list.domains().count() * LIST_DOMAIN_SIZE;
         let set_len = |set: &PrincipalSet| COUNT_SIZE + set.domains().count() * SET_DOMAIN_SIZE;
@@ -127,27 +120,27 @@ impl<'a> CredentialParts<'a> {
                 .sum::<usize>();
         let user_len =
             <bool as Wire>::MAX_SIZE + self.user.map_or(0, |_| <Principal as Wire>::MAX_SIZE);
-        let term = self.term;
+        let term = &self.term;
         let term_len = set_len(&term.owners)
             + set_len(&term.groups)
             + set_len(&term.grantable)
             + list_len(&term.binding)
             + <Privileges as Wire>::MAX_SIZE
             + <bool as Wire>::MAX_SIZE;
-        let slots_len = <u8 as Wire>::MAX_SIZE
+        let subjects_len = <u8 as Wire>::MAX_SIZE
             + self
-                .slots
+                .subjects
                 .iter()
-                .map(|slot| {
+                .map(|subject| {
                     SUBJECT_MIN_SIZE - 2 * COUNT_SIZE
-                        + list_len(&slot.identities)
-                        + list_len(&slot.deny_only)
+                        + list_len(&subject.identities)
+                        + list_len(&subject.deny_only)
                 })
                 .sum::<usize>();
-        table_len + user_len + term_len + slots_len + COUNT_SIZE + self.native.len()
+        table_len + user_len + term_len + subjects_len + COUNT_SIZE + self.native.len()
     }
 
-    fn encode(self, lists: &[&[u32]], encoder: &mut Encoder) {
+    fn encode(&self, lists: &[&[u32]], encoder: &mut Encoder) {
         let index = |ids: &[u32]| {
             let index = lists
                 .binary_search(&ids)
@@ -182,25 +175,25 @@ impl<'a> CredentialParts<'a> {
             }
         }
         self.user.encode(encoder);
-        let term = self.term;
+        let term = &self.term;
         encode_set(&term.owners, encoder);
         encode_set(&term.groups, encoder);
         encode_set(&term.grantable, encoder);
         encode_list(&term.binding, encoder);
         term.privileges.encode(encoder);
         term.no_elevation.encode(encoder);
-        u8::try_from(self.slots.len())
+        u8::try_from(self.subjects.len())
             .unwrap_or(u8::MAX)
             .encode(encoder);
-        for slot in self.slots {
-            slot.owner.encode(encoder);
-            slot.group.encode(encoder);
-            encode_list(&slot.identities, encoder);
-            encode_list(&slot.deny_only, encoder);
-            slot.privileges.encode(encoder);
+        for subject in &self.subjects {
+            subject.owner.encode(encoder);
+            subject.group.encode(encoder);
+            encode_list(&subject.identities, encoder);
+            encode_list(&subject.deny_only, encoder);
+            subject.privileges.encode(encoder);
         }
         encode_count(self.native.len(), encoder);
-        encoder.bytes.extend_from_slice(self.native);
+        encoder.bytes.extend_from_slice(&self.native);
     }
 }
 
@@ -311,13 +304,13 @@ impl ListTable {
             privileges: Privileges::decode(decoder)?,
             no_elevation: bool::decode(decoder)?,
         };
-        let slot_count = usize::from(u8::decode(decoder)?);
-        if slot_count > decoder.remaining().len() / SUBJECT_MIN_SIZE {
+        let subject_count = usize::from(u8::decode(decoder)?);
+        if subject_count > decoder.remaining().len() / SUBJECT_MIN_SIZE {
             return Err(CredentialCodecError::Malformed);
         }
-        let mut slots = vec_with_capacity(slot_count)?;
-        for _ in 0..slot_count {
-            slots.push(table.decode_subject(decoder)?);
+        let mut subjects = vec_with_capacity(subject_count)?;
+        for _ in 0..subject_count {
+            subjects.push(table.decode_subject(decoder)?);
         }
         let native_len = decode_count(decoder, 1)?;
         let mut native = vec_with_capacity(native_len)?;
@@ -328,7 +321,7 @@ impl ListTable {
         Ok(Credential {
             user,
             term,
-            slots,
+            subjects,
             native,
         })
     }
@@ -337,30 +330,29 @@ impl ListTable {
 impl Credential {
     /// The byte length of the credential's payload encoding.
     pub fn encoded_len(&self) -> usize {
-        self.parts().encoded_len()
+        self.encoded_len_with(&self.id_lists())
     }
 
     /// Encodes the credential as a payload.
     ///
     /// Fails with [`CredentialCodecError::Refused`] holding [`SecurityError::CredentialTooLarge`]
-    /// if the encoding would exceed [`MAX_CREDENTIAL_SIZE`] or [`SecurityError::SlotCount`] if
-    /// the credential holds more slots than the encoding can count, and with
+    /// if the encoding would exceed [`MAX_CREDENTIAL_SIZE`] or [`SecurityError::SubjectCount`] if
+    /// the credential holds more subjects than the encoding can count, and with
     /// [`CredentialCodecError::OutOfMemory`] if allocating the buffer fails. It does not
     /// otherwise check the credential, so the broker refuses an invalid one when it decodes it.
     pub fn to_bytes(&self) -> Result<Vec<u8>, CredentialCodecError> {
-        let parts = self.parts();
-        if u8::try_from(parts.slots.len()).is_err() {
-            return Err(SecurityError::SlotCount.into());
+        if u8::try_from(self.subjects.len()).is_err() {
+            return Err(SecurityError::SubjectCount.into());
         }
-        let lists = parts.id_lists();
-        let len = parts.encoded_len_with(&lists);
+        let lists = self.id_lists();
+        let len = self.encoded_len_with(&lists);
         if len > MAX_CREDENTIAL_SIZE as usize {
             return Err(SecurityError::CredentialTooLarge.into());
         }
         let mut encoder = Encoder {
             bytes: vec_with_capacity(len)?,
         };
-        parts.encode(&lists, &mut encoder);
+        self.encode(&lists, &mut encoder);
         Ok(encoder.finish())
     }
 

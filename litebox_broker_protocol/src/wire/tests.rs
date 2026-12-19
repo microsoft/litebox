@@ -52,8 +52,8 @@ use crate::readiness_queue::{
     ReadinessQueueEntryFlags, ReadinessQueueError, ReadinessQueueInterest,
 };
 use crate::security::{
-    CommitCredentialRequest, CommitScope, CredentialRef, CredentialSnapshot, CredentialVersion,
-    MAX_CREDENTIAL_SIZE, ReadCredentialRequest, SecurityError,
+    CommitCredentialRequest, CommitScope, CredentialRef, MAX_CREDENTIAL_SIZE,
+    ReadCredentialRequest, SecurityError,
 };
 use crate::segment::{
     AttachedSegment, GetSegmentRequest, ReleaseSegmentRequest, SegmentError, SegmentId,
@@ -714,7 +714,6 @@ fn request_codec_round_trips_all_variants() {
         })),
         BrokerOperation::Credential(CredentialRequest::Commit(CommitCredentialRequest {
             holder: CredentialRef::PendingChild(process_id(6)),
-            version: CredentialVersion(u64::MAX),
             scope: CommitScope::Shared,
             length: 7,
             buffer: sequence(3, 11),
@@ -1337,15 +1336,8 @@ fn response_codec_round_trips_all_variants() {
         BrokerResult::Thread(ThreadResponse::Create(thread_id(17))),
         BrokerResult::Thread(ThreadResponse::Exit),
         BrokerResult::Thread(ThreadResponse::TakeOverInitial),
-        BrokerResult::Credential(CredentialResponse::Read(CredentialSnapshot {
-            version: CredentialVersion(1),
-            length: 300,
-        })),
-        BrokerResult::Credential(CredentialResponse::Committed(CredentialVersion(2))),
-        BrokerResult::Credential(CredentialResponse::Conflict(CredentialSnapshot {
-            version: CredentialVersion(3),
-            length: MAX_CREDENTIAL_SIZE,
-        })),
+        BrokerResult::Credential(CredentialResponse::Read(MAX_CREDENTIAL_SIZE)),
+        BrokerResult::Credential(CredentialResponse::Committed),
         BrokerResult::Credential(CredentialResponse::Refused(SecurityError::NotRestriction)),
         BrokerResult::ObjectClosed,
         BrokerResult::Readiness(ReadinessFlags::READ),

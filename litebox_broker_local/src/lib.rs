@@ -198,8 +198,9 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         self.initial_thread_id
     }
 
-    /// Returns the process's presentation map: bytes its launch gave every
-    /// process descended from it, which the broker does not interpret.
+    /// Returns the process's presentation map: bytes its root started with and
+    /// gave every process descended from it, which the broker does not
+    /// interpret.
     #[must_use]
     pub fn presentation(&self) -> &[u8] {
         &self.presentation
@@ -783,7 +784,7 @@ mod tests {
         }
     }
 
-    /// The presentation map descriptor of a process whose launch has none.
+    /// The presentation map descriptor of a process whose root has none.
     fn empty_presentation() -> SharedBufferSequence {
         SharedBufferSequence::new(&[SharedBufferSlotIndex(1)], 0).unwrap()
     }

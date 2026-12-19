@@ -12,17 +12,14 @@ use litebox_broker_core::{
     random::{RandomProvider, RandomProviderError},
     stdio::{StdioOutputStream, StdioProvider, StdioProviderError},
     test_platform::TestRawMutex,
-    test_support::test_launch,
+    test_support::test_root_security,
 };
 use litebox_broker_in_process::{InProcessBroker, InProcessBrokerBuilder};
 use litebox_broker_protocol::ThreadId;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fs::{FileAccessMode, FileMode, FileOpenFlags};
 use litebox_broker_protocol::key::{KeyFormat, KeyScope, KeyType, MAX_KEY_TRANSFER_SIZE};
-use litebox_broker_protocol::security::{
-    CommitRejection, CommitScope, Credential, CredentialRef, Launch, Privileges, SecurityError,
-    Term,
-};
+use litebox_broker_protocol::security::{CommitScope, Credential, CredentialRef, SecurityError};
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 use litebox_platform::sync::{RawMutexProvider, WaitWakerProvider};
 use litebox_platform::time::{Instant, SystemTime, TimeProvider};
@@ -142,69 +139,51 @@ fn broker(rootfs: &'static [u8], stdio: Arc<RecordingStdio>) -> InProcessBroker<
 #[test]
 fn litebox_reads_and_commits_broker_held_credentials() {
     let broker = broker(tar_with_file("empty", b""), Arc::default());
-    let launch = Launch {
-        presentation: vec![7, 8],
-        ..test_launch()
-    };
-    let (litebox, _process_id, initial) = broker.create_root_process(launch.clone()).unwrap();
+    let mut root_security = test_root_security();
+    root_security.presentation = vec![7, 8];
+    let (litebox, _process_id, initial) =
+        broker.create_root_process(root_security.clone()).unwrap();
     assert_eq!(litebox.presentation(), [7, 8]);
     let initial_holder = CredentialRef::Thread(ThreadId(initial.id()));
-    let (launched, credential) = litebox.read_credential(initial_holder).unwrap();
-    assert_eq!(credential, launch.into_parts().0);
+    let credential = litebox.read_credential(initial_holder).unwrap();
+    assert_eq!(credential, root_security.credential);
 
     // A new thread shares its creator's credential.
     let thread = litebox.create_thread(initial.id()).unwrap();
     let thread_holder = CredentialRef::Thread(ThreadId(thread.id()));
     let read = |holder| litebox.read_credential(holder);
-    assert_eq!(read(thread_holder), Ok((launched, credential.clone())));
+    assert_eq!(read(thread_holder), Ok(credential.clone()));
 
-    let changed = Credential {
+    let mut changed = Credential {
         native: vec![1],
         ..credential.clone()
     };
-    let commit = |version, credential: &Credential| {
+    changed.term.no_elevation = true;
+    let commit = |scope, credential: &Credential| {
         litebox
-            .commit_credential(initial_holder, version, CommitScope::Holder, credential)
+            .commit_credential(initial_holder, scope, credential)
             .unwrap()
     };
-    let committed = commit(launched, &changed).unwrap();
-    assert_eq!(read(initial_holder), Ok((committed, changed.clone())));
-    assert_eq!(read(thread_holder), Ok((launched, credential.clone())));
+    assert_eq!(commit(CommitScope::Holder, &changed), Ok(()));
+    assert_eq!(read(initial_holder), Ok(changed.clone()));
+    assert_eq!(read(thread_holder), Ok(credential.clone()));
+    // The credential read first now widens the holder's.
     assert_eq!(
-        commit(launched, &credential),
-        Err(CommitRejection::Conflict {
-            version: committed,
-            credential: Box::new(changed.clone()),
-        })
-    );
-    assert_eq!(
-        commit(
-            committed,
-            &Credential {
-                term: Term {
-                    privileges: Privileges::READ_ANY,
-                    ..changed.term.clone()
-                },
-                ..changed.clone()
-            }
-        ),
-        Err(CommitRejection::Refused(SecurityError::NotRestriction))
+        commit(CommitScope::Holder, &credential),
+        Err(SecurityError::NotRestriction)
     );
 
     // The initial thread goes on with the thread's credential, which its sibling still shares.
     let sibling = litebox.create_thread(thread.id()).unwrap();
     thread.take_over_initial().unwrap();
-    assert_eq!(read(initial_holder), Ok((launched, credential)));
+    assert_eq!(read(initial_holder), Ok(credential));
     assert_eq!(read(thread_holder), Err(ErrorCode::UnknownObject));
 
     // A shared commit changes the credential of every thread holding it.
-    let shared = litebox
-        .commit_credential(initial_holder, launched, CommitScope::Shared, &changed)
-        .unwrap()
-        .unwrap();
+    assert_eq!(commit(CommitScope::Shared, &changed), Ok(()));
     assert_eq!(
         read(CredentialRef::Thread(ThreadId(sibling.id()))),
-        Ok((shared, changed))
+        Ok(changed)
     );
 }
 
@@ -215,7 +194,7 @@ fn litebox_uses_files_stdio_and_session_keys() {
         tar_with_file("hello.txt", b"hello from the image\n"),
         stdio.clone(),
     );
-    let (litebox, _process_id, _thread) = broker.create_root_process(test_launch()).unwrap();
+    let (litebox, _process_id, _thread) = broker.create_root_process(test_root_security()).unwrap();
     let key = litebox
         .add_key(KeyScope::Session, KeyType::Data, b"name", b"secret")
         .unwrap();
