@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: helper-program = "exec target for multiprocess-exec-child tests, not a sweep test itself"
+
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>

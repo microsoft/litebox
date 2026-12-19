@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: multiprocess-exec-child = "spawns vfork_exec_child to check spawn attributes and child signal state"
+
 // Children created by `posix_spawn`, which uses `clone3`, and by glibc's `clone` wrapper, each with
 // a separate child stack, start like vfork children, as the processes the parent got for them;
 // spawn attributes change their signal state, and `CLONE_CLEAR_SIGHAND` drops the parent's

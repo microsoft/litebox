@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: explicitly-driven-sweep-excluded = "the driver tests clone with both root and unprivileged guest identities"
+
 #include "helpers.h"
 #include <linux/sched.h>
 #include <sys/mount.h>

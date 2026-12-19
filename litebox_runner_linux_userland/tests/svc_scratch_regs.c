@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: explicitly-driven-sweep-excluded = "the AArch64 rewritten-guest test checks x16 and x17 across a syscall"
+
 // Linux AArch64 SVC preserves x16/x17; unlike a function-call veneer, the
 // syscall ABI permits the compiler to keep both registers live across SVC.
 

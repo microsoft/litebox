@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: multiprocess
+
 // A signal one process sends another is pending in the receiver once its `kill` returns, whether
 // or not the receiver has been notified of it yet.
 

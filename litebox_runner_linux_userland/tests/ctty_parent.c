@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: multiprocess
+
 // Checks that sessions acquire pseudo-terminals as controlling terminals, which signal them and
 // hang up, across forked and vforked children.
 

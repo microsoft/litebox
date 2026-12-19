@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: standalone
+
 #include "helpers.h"
 
 static void check_mode(int fd, mode_t mode) {

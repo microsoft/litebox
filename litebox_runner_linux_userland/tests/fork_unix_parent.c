@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: multiprocess-exec-child = "execs vfork_exec_child to check inherited Unix domain sockets"
+
 // Checks that forked and exec'd children share Unix domain sockets with their parent.
 
 #define _GNU_SOURCE

@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: multiprocess
+
 // Linux always provides AT_EXECFN, the filename execve received: possibly
 // relative, and naming a script rather than its interpreter. Some programs
 // (e.g., uutils coreutils) pass it to strlen without a NULL check.

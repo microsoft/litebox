@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: explicitly-driven-sweep-excluded = "the driver toggles whether the broker designates the first process as guest init"
+
 // The guest's first process, which its child tries to kill. If it survives, it exits leaving a child
 // that reports outliving it.
 

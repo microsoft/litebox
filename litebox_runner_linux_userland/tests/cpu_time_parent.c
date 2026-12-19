@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: multiprocess
+
 // Checks that CPU-time clocks, including those from clock_getcpuclockid and pthread_getcpuclockid,
 // getrusage, times, wait4, and SIGCHLD report the CPU time used by a process and by the descendants
 // it waited for, and not the time it slept.

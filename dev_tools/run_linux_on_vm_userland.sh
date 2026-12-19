@@ -77,8 +77,9 @@
 #     `kernel_args`, if any; its console must contain
 #     `expect_console_contains`, or be `expect_console`.
 #   hosted_unlisted: a boot each, with a timeout of UNLISTED_TIMEOUT, of the
-#     programs in none of these files or hosted_skipped.json (known bad), but
-#     build.rs's dedicated and helpers: new ones, for CI not to gate on.
+#     programs in none of these files or hosted_skipped.json (known bad), excluding
+#     those with explicitly-driven-sweep-excluded or helper-program headers in
+#     tests/*.c: new ones, for CI not to gate on.
 # Names of programs that no longer exist are warned of, and skipped.
 # Their root adds dash as /bin/sh, /tmp, and /held/lower (uid 1000).
 #
@@ -291,18 +292,24 @@ def warn(message):
     print(f"warning: {message}", file=sys.stderr)
 
 
-# Program kinds, from build.rs's lists.
-build_rs = tests.parent / "build.rs"
-lists = {
-    name: re.findall(r'"([^"]+\.c)"', body)
-    for name, body in re.findall(
-        r"const (\w+): &\[&str\] = &\[(.*?)\];", build_rs.read_text(), re.S
-    )
-}
-for name in ("DEDICATED_C_TESTS", "HELPER_C_PROGRAMS", "WITH_EXEC_CHILD_C_TESTS"):
-    if not lists.get(name):
-        sys.exit(f"error: no list {name} of C programs in {build_rs}")
-exists = {source.name for source in tests.glob("*.c")}
+# Read only the program kinds that affect the hosted sweep.
+kinds = {kind: set() for kind in (
+    "explicitly-driven-sweep-excluded", "helper-program", "multiprocess-exec-child"
+)}
+exists = set()
+for source in tests.glob("*.c"):
+    if not source.is_file():
+        continue
+    exists.add(source.name)
+    with source.open() as header:
+        for line in header:
+            line = line.strip()
+            if line and not line.startswith("//"):
+                break
+            if line.startswith("// litebox-test:"):
+                kind = line.removeprefix("// litebox-test:").partition("=")[0].strip()
+                if kind in kinds:
+                    kinds[kind].add(source.name)
 
 
 def runnable(text, where):
@@ -344,7 +351,7 @@ for run in dedicated:
 built = set(re.findall(r"/hosted/(\w+)", json.dumps(dedicated) + json.dumps(init)))
 
 # The sweep's programs: gating, unlisted, or skipped as known bad.
-sweep = exists - set(lists["DEDICATED_C_TESTS"] + lists["HELPER_C_PROGRAMS"])
+sweep = exists - kinds["explicitly-driven-sweep-excluded"] - kinds["helper-program"]
 sweep -= {f"{name}.c" for name in elsewhere}
 gating = {line.strip() for line in gating_path.read_text().splitlines()
           if line.strip() and not line.startswith("#")}
@@ -358,7 +365,7 @@ for path, names in ((gating_path, gating), (skipped_path, skipped)):
 
 def run(name):
     argv = [f"/hosted/{name[:-2]}"]
-    if name in lists["WITH_EXEC_CHILD_C_TESTS"]:
+    if name in kinds["multiprocess-exec-child"]:
         argv.append("/hosted/vfork_exec_child")
     return {"argv": argv, "envp": ["HOME=/", "LITEBOX_PIPE_BROKER=1"]}
 

@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: explicitly-driven-sweep-excluded = "the AArch64 driver exercises signals with each rewriter gate kind"
+
 #include "helpers.h"
 
 #include <signal.h>

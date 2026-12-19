@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: multiprocess-exec-child = "execs vfork_exec_child as the peer for the process signal checks"
+
 // `kill` signals other processes, naming its sender and the receiver's user, terminates a child
 // that has only just started, and reports processes that don't exist.
 

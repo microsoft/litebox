@@ -1,6 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: standalone
+// litebox-test: env-litebox = "NONOWNER_DIR=/tmp"
+
 #include "helpers.h"
 
 #include <limits.h>

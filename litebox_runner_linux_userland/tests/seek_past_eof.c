@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: standalone
+
 // A regular file may be positioned past its end, where reads find nothing and a write leaves a
 // hole of zeros, as the GNU assembler relies on when it lays out object files.
 

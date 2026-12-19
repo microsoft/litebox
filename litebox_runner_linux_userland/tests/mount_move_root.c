@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: explicitly-driven-sweep-excluded = "the driver runs mount moves as both root and an unprivileged guest"
+
 // Checks entering a new root by moving its mount onto `/`, which in LiteBox, unlike Linux, also
 // changes the process's root, leaving nothing outside it reachable.
 

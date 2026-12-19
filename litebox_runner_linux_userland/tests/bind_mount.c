@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: explicitly-driven-sweep-excluded = "the driver supplies writable and read-only host directories to bind mount"
+
 // Checks bind mounts of host directories' subdirectories, which the broker serves only from host
 // directories mounted at /rw (writable) and /ro, each with `sub/file`, and with another at
 // /rw/locked. /rw/sub/inside and /rw/sub/outside link to /rw/sub/file and /rw/locked by their

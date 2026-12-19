@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: requires-broker = "checks getrandom as served by the in-process broker"
+
 #include <errno.h>
 #include <string.h>
 #include <sys/mman.h>

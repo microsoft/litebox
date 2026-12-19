@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: explicitly-driven-sweep-excluded = "the AArch64 drivers check thread-pointer handling in different runner modes"
+
 #include "helpers.h"
 
 #include <stdint.h>

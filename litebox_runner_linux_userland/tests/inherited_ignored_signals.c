@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: explicitly-driven-sweep-excluded = "the driver changes the launcher's signal dispositions before starting the guest"
+
 // Tests: the initial program keeps the signals its launcher ignored, as across `execve`.
 
 #include <signal.h>

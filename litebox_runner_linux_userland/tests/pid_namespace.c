@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: explicitly-driven-sweep-excluded = "the driver tests PID namespaces with root and unprivileged guest identities"
+
 // Checks PID namespaces: creating them with `clone` and `unshare`, joining them with `setns`, the
 // IDs processes see in them, orphans, the first process's signal rules and exit, `CLONE_PARENT`,
 // and the segment creator IDs processes see. Runs as guest root, or, with the argument

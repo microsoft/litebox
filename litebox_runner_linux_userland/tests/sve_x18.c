@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: explicitly-driven-sweep-excluded = "the SVE driver rewrites the guest with x18 virtualization enabled"
+
 // SVE instructions with x18 operands keep their native results, faults and
 // signal behavior when the rewriter virtualizes x18. Each asm block sets x18
 // before using it, so every x18 use is a rewritten site.

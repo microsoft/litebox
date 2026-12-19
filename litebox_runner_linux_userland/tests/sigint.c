@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: standalone
+
 // Tests: SIGINT delivery (self-sent via raise/kill)
 
 #define _POSIX_C_SOURCE 200809L

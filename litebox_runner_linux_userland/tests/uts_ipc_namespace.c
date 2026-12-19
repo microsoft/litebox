@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: explicitly-driven-sweep-excluded = "the driver tests UTS and IPC namespaces as root and as an unprivileged guest"
+
 // Checks creating UTS and IPC namespaces with `clone`, `clone3`, and `unshare`, and the host and
 // NIS domain names a UTS namespace holds: setting and reading them, that the processes in a
 // namespace share them, and that a new namespace starts with a copy. Runs as guest root, or, with

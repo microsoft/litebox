@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: standalone
+
 // Tests: setitimer(ITIMER_REAL, ...) — arm, disarm, old_value handoff,
 // EINVAL on out-of-range tv_usec, EINVAL on bad `which`, EFAULT on NULL
 // new_value. State changes are observed via getitimer() so the cross-syscall

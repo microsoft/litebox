@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: explicitly-driven-sweep-excluded = "the dedicated driver checks the guest tmpfs mount result"
+
 #include "helpers.h"
 #include <dirent.h>
 #include <sys/mount.h>

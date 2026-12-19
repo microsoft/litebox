@@ -90,24 +90,6 @@ fn gateway_udp_policy() -> litebox_broker_core::SocketPolicy {
         .unwrap()
 }
 
-/// The variable that has `sendfile.c` check pipes, which in LiteBox need the userland broker.
-#[cfg(target_os = "linux")]
-const PIPE_BROKER_VARIABLE: &str = "LITEBOX_PIPE_BROKER";
-
-#[cfg(target_os = "linux")]
-fn checks_broker_pipes(path: &Path) -> bool {
-    path.file_name().and_then(|name| name.to_str()) == Some("sendfile.c")
-}
-
-#[cfg(target_os = "linux")]
-fn configure_pipe_broker(path: &Path, runner: &mut Runner) {
-    if checks_broker_pipes(path) {
-        runner
-            .use_userland_broker()
-            .env(format!("{PIPE_BROKER_VARIABLE}=1"));
-    }
-}
-
 #[test]
 #[cfg(target_os = "linux")]
 fn test_utimensat_through_broker_mount() {
@@ -456,7 +438,7 @@ fn a_pod_s_container_root_file_system_is_a_mount_of_its_own() {
 
 include!(concat!(env!("OUT_DIR"), "/c_tests.rs"));
 
-/// The program that C tests of the `with_exec_child` kind execute.
+/// The program that C tests of the `multiprocess-exec-child` kind execute.
 const EXEC_CHILD: &str = "./tests/vfork_exec_child.c";
 
 fn c_test_stem(path: &str) -> &str {
@@ -478,30 +460,43 @@ fn build_c_program(path: &str, exec_or_lib: bool) -> PathBuf {
 /// directory they do not own.
 const NONOWNER_DIR: &str = "NONOWNER_DIR=/tmp";
 
-/// Runs a C test in LiteBox, letting it create processes if `allow_duplication`, and passing it
-/// the path of `vfork_exec_child.c`, built like it, if `with_exec_child`.
+enum ProcessMode {
+    Standalone,
+    Multiprocess,
+    MultiprocessExecChild,
+}
+
+/// Runs a C test in LiteBox, allowing process duplication and supplying the exec child as needed.
 fn run_c_test(
     path: &str,
     suffix: &str,
     exec_or_lib: bool,
-    allow_duplication: bool,
-    with_exec_child: bool,
+    process_mode: ProcessMode,
+    env: &[&str],
+    env_litebox: &[&str],
+    userland_broker: bool,
 ) {
     let target = build_c_program(path, exec_or_lib);
     let mut runner = Runner::new(&target, &format!("{}{suffix}", c_test_stem(path)));
     #[cfg(target_os = "linux")]
     {
-        configure_pipe_broker(Path::new(path), &mut runner);
-        if allow_duplication {
+        if userland_broker {
+            runner.use_userland_broker();
+        }
+        if !matches!(process_mode, ProcessMode::Standalone) {
             runner.allow_process_duplication();
         }
     }
     #[cfg(not(target_os = "linux"))]
-    assert!(!allow_duplication, "only Linux runners create processes");
-    if c_test_stem(path) == "fchown" {
-        runner.env(NONOWNER_DIR);
+    assert!(
+        matches!(process_mode, ProcessMode::Standalone),
+        "only Linux runners create processes"
+    );
+    // Without a userland broker, keep the test running but leave broker-dependent checks disabled.
+    if cfg!(target_os = "linux") || !userland_broker {
+        runner.envs(env.iter().chain(env_litebox));
     }
-    if with_exec_child {
+    if matches!(process_mode, ProcessMode::MultiprocessExecChild) {
         let child = build_c_program(EXEC_CHILD, exec_or_lib);
         // The guest finds the child where the host keeps it.
         let child_guest_path = std::path::absolute(&child).unwrap();
@@ -515,38 +510,39 @@ fn run_c_test(
 
 /// Generates a LiteBox sweep test for a C test of the kind `build.rs` gives it.
 macro_rules! c_test {
-    ($kind:ident $stem:ident, $path:literal, ignore_natively = $reason:literal $($rest:tt)*) => {
-        c_test!($kind $stem, $path $($rest)*);
+    ($kind:ident $stem:ident, $path:literal, $env:expr, $env_litebox:expr, $broker:literal
+        $(, ignore_natively = $native_reason:literal)? $(, ignore_on_riscv64 = $reason:literal)?) => {
+        c_test!(@kind $kind $(#[cfg_attr(target_arch = "riscv64", ignore = $reason)])?
+            $stem, $path, $env, $env_litebox, $broker);
     };
-    ($kind:ident $stem:ident, $path:literal, ignore_on_riscv64 = $reason:literal) => {
-        c_test!($kind #[cfg_attr(target_arch = "riscv64", ignore = $reason)] $stem, $path);
-    };
-    (dedicated $stem:ident, $path:literal) => {
-        c_test!(@test #[ignore = "has a dedicated test"] $stem, $path, false, false);
+    (@kind explicitly_driven_sweep_excluded $stem:ident, $($settings:tt)*) => {
+        c_test!(@test #[ignore = "has a dedicated test"] $stem, $($settings)*, Standalone);
     };
     // With `--run-ignored`, these would fail without a broker.
-    (broker $stem:ident, $path:literal) => {
-        c_test!(@test #[ignore = "needs the broker"] $stem, $path, false, false);
+    (@kind requires_broker $stem:ident, $($settings:tt)*) => {
+        c_test!(@test #[ignore = "needs the broker"] $stem, $($settings)*, Standalone);
     };
-    (plain $(#[$attribute:meta])* $stem:ident, $path:literal) => {
-        c_test!(@test $(#[$attribute])* $stem, $path, false, false);
+    (@kind standalone $(#[$attribute:meta])* $stem:ident, $($settings:tt)*) => {
+        c_test!(@test $(#[$attribute])* $stem, $($settings)*, Standalone);
     };
-    (duplicating $(#[$attribute:meta])* $stem:ident, $path:literal) => {
+    (@kind multiprocess $(#[$attribute:meta])* $stem:ident, $($settings:tt)*) => {
         c_test!(@test
             #[cfg_attr(not(target_os = "linux"), ignore = "only Linux runners create processes")]
-            $(#[$attribute])* $stem, $path, true, false);
+            $(#[$attribute])* $stem, $($settings)*, Multiprocess);
     };
-    (with_exec_child $(#[$attribute:meta])* $stem:ident, $path:literal) => {
+    (@kind multiprocess_exec_child $(#[$attribute:meta])* $stem:ident, $($settings:tt)*) => {
         c_test!(@test
             #[cfg_attr(not(target_os = "linux"), ignore = "only Linux runners create processes")]
-            $(#[$attribute])* $stem, $path, true, true);
+            $(#[$attribute])* $stem, $($settings)*, MultiprocessExecChild);
     };
-    (@test $(#[$attribute:meta])* $stem:ident, $path:literal, $allow_duplication:literal,
-        $with_exec_child:literal) => {
+    (@test $(#[$attribute:meta])* $stem:ident, $path:literal, $env:expr, $env_litebox:expr,
+        $broker:literal, $process_mode:ident) => {
         $(#[$attribute])*
         #[test]
         fn $stem() {
-            super::run_c_test($path, SUFFIX, EXEC_OR_LIB, $allow_duplication, $with_exec_child);
+            super::run_c_test(
+                $path, SUFFIX, EXEC_OR_LIB, super::ProcessMode::$process_mode, $env, $env_litebox, $broker,
+            );
         }
     };
 }
@@ -568,13 +564,14 @@ mod test_static_exec_with_rewriter {
 /// Runs a C test natively, as the LiteBox sweeps run it, to check that the test's expectations
 /// hold on Linux and not only under LiteBox.
 #[cfg(target_os = "linux")]
-fn run_native_c_test(path: &str, with_exec_child: bool) {
+fn run_native_c_test(path: &str, with_exec_child: bool, env: &[&str]) {
     let target = build_c_program(path, true);
     let Some(mut native) = Native::new(&target) else {
         return;
     };
-    if checks_broker_pipes(Path::new(path)) {
-        native.env(PIPE_BROKER_VARIABLE, "1");
+    for assignment in env {
+        let (key, value) = assignment.split_once('=').unwrap();
+        native.env(key, value);
     }
     if with_exec_child {
         let child = build_c_program(EXEC_CHILD, true);
@@ -584,28 +581,30 @@ fn run_native_c_test(path: &str, with_exec_child: bool) {
 }
 
 /// Generates a native sweep test for a C test of the kind `build.rs` gives it, which, if it has a
-/// dedicated test or `build.rs` says to skip it natively, runs only when asked to, e.g. with
+/// dedicated test or a `skip-native` directive, runs only when asked to, e.g. with
 /// `--run-ignored`.
 #[cfg(target_os = "linux")]
 macro_rules! native_c_test {
-    ($kind:ident $stem:ident, $path:literal $(, ignore_natively = $reason:literal)?,
-        ignore_on_riscv64 = $riscv64_reason:literal) => {
-        native_c_test!($kind $stem, $path $(, ignore_natively = $reason)?);
+    ($kind:ident $stem:ident, $path:literal, $env:expr, $env_litebox:expr, $broker:literal
+        $(, ignore_natively = $reason:literal)? $(, ignore_on_riscv64 = $riscv64_reason:literal)?) => {
+        // Pass only `env` natively: `env-litebox` values may name guest-only paths, such as
+        // a disposable /tmp, that natively would be host directories.
+        native_c_test!(@kind $kind $(#[ignore = $reason])? $stem, $path, $env);
     };
-    (dedicated $stem:ident, $path:literal) => {
-        native_c_test!(@test #[ignore = "has a dedicated test"] $stem, $path, false);
+    (@kind explicitly_driven_sweep_excluded $stem:ident, $path:literal, $env:expr) => {
+        native_c_test!(@test #[ignore = "has a dedicated test"] $stem, $path, false, $env);
     };
-    (with_exec_child $stem:ident, $path:literal $(, ignore_natively = $reason:literal)?) => {
-        native_c_test!(@test $(#[ignore = $reason])? $stem, $path, true);
+    (@kind multiprocess_exec_child $(#[$attribute:meta])* $stem:ident, $path:literal, $env:expr) => {
+        native_c_test!(@test $(#[$attribute])* $stem, $path, true, $env);
     };
-    ($kind:ident $stem:ident, $path:literal $(, ignore_natively = $reason:literal)?) => {
-        native_c_test!(@test $(#[ignore = $reason])? $stem, $path, false);
+    (@kind $kind:ident $(#[$attribute:meta])* $stem:ident, $path:literal, $env:expr) => {
+        native_c_test!(@test $(#[$attribute])* $stem, $path, false, $env);
     };
-    (@test $(#[$attribute:meta])* $stem:ident, $path:literal, $with_exec_child:literal) => {
+    (@test $(#[$attribute:meta])* $stem:ident, $path:literal, $with_exec_child:literal, $env:expr) => {
         $(#[$attribute])*
         #[test]
         fn $stem() {
-            super::run_native_c_test($path, $with_exec_child);
+            super::run_native_c_test($path, $with_exec_child, $env);
         }
     };
 }

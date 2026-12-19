@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: multiprocess-exec-child = "execs vfork_exec_child to check successful exec, signal death, and exec failure"
+
 // A vfork child's `execve` starts the child's program, as the process the parent got for the child,
 // and resumes the parent, which then waits for the child: one that exits, one that dies of a signal,
 // and one whose `execve` fails, returning the error to the child.

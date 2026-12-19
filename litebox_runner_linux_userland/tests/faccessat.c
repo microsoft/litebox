@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: standalone
+
 #include "helpers.h"
 
 static long raw_faccessat(int dirfd, const char *pathname, int mode) {

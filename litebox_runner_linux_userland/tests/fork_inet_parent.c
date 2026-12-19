@@ -1,6 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: multiprocess-exec-child = "execs vfork_exec_child to check inherited IPv4 sockets"
+// litebox-test: skip-native = "expects LiteBox's initial process to adopt an orphan, which natively the first process of the PID namespace does"
+
 // Checks that forked and exec'd children share IPv4 sockets with their parent.
 
 #define _GNU_SOURCE

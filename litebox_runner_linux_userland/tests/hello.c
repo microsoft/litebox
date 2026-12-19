@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: standalone
+
 #include <stdio.h>
 #include <unistd.h>
 #include <time.h>

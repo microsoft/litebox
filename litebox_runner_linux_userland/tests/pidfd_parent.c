@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: multiprocess
+
 // Checks pidfds: opening them, signalling and polling the process they name, reaping it with
 // waitid(P_PIDFD), getting them from clone and clone3, and inheriting them across fork.
 

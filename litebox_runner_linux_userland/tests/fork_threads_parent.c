@@ -1,6 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: multiprocess
+// litebox-test: skip-riscv64 = "the RISC-V syscall rewriter can't yet reach a trampoline over 1 MiB away, as this test's 4 MiB .bss puts it"
+
 // Forks while sibling threads run guest code, block reading a pipe, and sleep, and forks from
 // several threads at once, checking that each child inherits memory and the siblings go on.
 

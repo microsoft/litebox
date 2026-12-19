@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: standalone
+
 #include "helpers.h"
 
 // Walking from a held directory needs search permission on that directory only, not on its

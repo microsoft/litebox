@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: explicitly-driven-sweep-excluded = "the driver supplies a pod archive and a host volume"
+
 // Checks a pod's archive (the userland broker's `--pod-archive`): a container's root file system
 // is a mount of its own, with `/proc` and `/dev`, which a container's init can move onto `/`.
 // Given a target, a host link at /vol/self, in a host directory, reads back as it, as stored, and

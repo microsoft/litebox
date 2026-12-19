@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: explicitly-driven-sweep-excluded = "the driver enables host networking and reserves a real host port"
+
 // Checks TCP on a broker with `--network host`, where the guest's sockets use real host ports:
 // - Binding the port in argv[1], which a host socket holds, fails with EADDRINUSE.
 // - Binding port 0 gets a free host port.

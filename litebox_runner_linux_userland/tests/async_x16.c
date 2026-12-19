@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: explicitly-driven-sweep-excluded = "the AArch64 signal-resume driver stages and checks the rewritten guest"
+
 // x16 must survive asynchronous entry to a signal handler and rt_sigreturn;
 // neither resume has a rewritten syscall site's outbound stub.
 

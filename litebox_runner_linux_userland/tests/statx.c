@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: standalone
+
 // Tests: statx happy path, AT_EMPTY_PATH on fds, ENOENT/EBADF/EINVAL errno
 // branches. Goes through syscall(SYS_statx, ...) to exercise the raw kernel
 // surface that LiteBox intercepts (not the libc wrapper, which may massage

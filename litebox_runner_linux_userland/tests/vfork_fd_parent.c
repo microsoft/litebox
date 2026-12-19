@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: multiprocess-exec-child = "execs vfork_exec_child to check inherited open file descriptions"
+
 // A vfork child's `execve` keeps the descriptors not marked close-on-exec, which share their open
 // file descriptions, offsets and status flags, with the parent's.
 

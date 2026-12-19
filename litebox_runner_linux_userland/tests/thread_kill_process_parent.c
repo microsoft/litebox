@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: multiprocess
+
 // `tkill` and `tgkill` direct signals to the threads of another process.
 
 #include "helpers.h"

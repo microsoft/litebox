@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: multiprocess
+
 // Checks that every resource limit can be read and set, that fork, vfork, and execve keep the
 // limits and descriptors above a lowered NOFILE limit, that a vfork child's limits are its own,
 // that real-time signals queue, and that the NPROC and CPU limits are enforced.

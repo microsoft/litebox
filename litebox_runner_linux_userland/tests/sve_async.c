@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: explicitly-driven-sweep-excluded = "the SVE driver checks live vector state across asynchronous interruptions"
+
 // Live SVE state survives repeated asynchronous interruptions: signals from the
 // main thread interrupt two threads that hold different live states at once.
 // Each handler finds its thread's state in a full sve_context and clobbers

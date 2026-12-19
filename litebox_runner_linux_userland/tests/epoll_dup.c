@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: standalone
+
 // Tests: an epoll interest survives closing the registered fd as long as a
 // duplicate referring to the same open file description remains open, and is
 // gone once every such descriptor is closed (epoll(7)).

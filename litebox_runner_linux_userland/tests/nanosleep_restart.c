@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: standalone
+
 #define _GNU_SOURCE
 #include <limits.h>
 #include <pthread.h>

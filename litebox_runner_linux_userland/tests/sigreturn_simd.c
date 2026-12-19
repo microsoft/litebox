@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: explicitly-driven-sweep-excluded = "the AArch64 rewritten-guest test checks SIMD state across signal delivery"
+
 #include "helpers.h"
 
 #include <signal.h>

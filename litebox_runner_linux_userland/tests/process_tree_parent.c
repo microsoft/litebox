@@ -1,6 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: multiprocess
+// litebox-test: skip-native = "expects LiteBox's initial process to have no parent and adopt orphans, which natively only the first process of a PID namespace does, but that one also ignores signals it has no handler for"
+
 // Checks parents, orphan adoption, and child subreapers across forked children.
 
 #define _GNU_SOURCE

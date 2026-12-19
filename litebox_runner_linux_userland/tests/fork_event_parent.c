@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: multiprocess
+
 // Checks that forked children share eventfds and timerfds with their parent.
 
 #define _GNU_SOURCE

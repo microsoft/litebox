@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: standalone
+
 // Tests: timerfd_create/timerfd_settime/timerfd_gettime, reads, epoll
 // readiness, and argument validation. Timing checks only use lower bounds on
 // elapsed time or upper bounds on remaining time so that slow hosts cannot

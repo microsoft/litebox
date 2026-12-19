@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: standalone
+
 // Tests: readv/writev/preadv/pwritev reject iovcnt > IOV_MAX (1024) and
 // negative iovcnt with EINVAL, matching Linux's documented behavior. The
 // boundary value IOV_MAX itself must still succeed.

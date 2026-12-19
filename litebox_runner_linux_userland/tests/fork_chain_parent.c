@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: explicitly-driven-sweep-excluded = "the driver supplies the fork or exec mode and chain depth"
+
 // Runs a fork chain, in which each generation forks the next and passes the last one's exit code
 // back up. Usage: fork_chain_parent <fork|exec> <depth>. In "exec" mode each child execs this
 // program to continue the chain.

@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: multiprocess
+
 #include "helpers.h"
 #include <linux/close_range.h>
 #include <sys/eventfd.h>

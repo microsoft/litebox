@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: explicitly-driven-sweep-excluded = "the TTY drivers supply terminal streams and coordinate job control"
+
 #define _GNU_SOURCE
 #include <assert.h>
 #include <errno.h>

@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: multiprocess
+
 // Checks that waitid reports and reaps terminated children selected by PID, process group, or any,
 // including with a NULL infop as glibc's posix_spawn passes when reaping a child whose exec failed,
 // and that it validates its arguments like Linux.

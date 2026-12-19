@@ -1,150 +1,144 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+//! In each `tests/*.c`, put `// litebox-test: <directive>` lines after the license header.
+//!
+//! Declare exactly one kind: bare `standalone` or `multiprocess`, or `multiprocess-exec-child`,
+//! `requires-broker`, `explicitly-driven-sweep-excluded`, or `helper-program` followed by
+//! ` = "reason"` with a nonempty reason.
+//!
+//! Optional directives:
+//! - `skip-native = "reason"` skips the native sweep. `skip-riscv64 = "reason"` skips the
+//!   LiteBox sweeps on RISC-V but leaves the native sweep unchanged.
+//!   Excluded tests and helpers allow neither; `requires-broker` allows only `skip-native`.
+//! - `env = "KEY=VALUE"` (all sweeps) and `env-litebox = "KEY=VALUE"` (LiteBox only) are
+//!   repeatable, but keys must be unique. `HOME`, `LD_LIBRARY_PATH`, and `TMPDIR` are reserved.
+//! - `userland-broker` requires at least one `env` and enables the broker for Linux LiteBox
+//!   sweeps. The flag does not skip the test. Non-Linux LiteBox runs omit both kinds of env
+//!   directives; native Linux runs apply `env` without starting a broker.
+
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::{env, fs};
 
-// Programs with a dedicated test, which the sweeps skip: dedicated fixtures build static binaries
-// concurrently, which would collide with the sweeps' outputs.
-const DEDICATED_C_TESTS: &[&str] = &[
-    "aarch64_hwcaps.c",
-    "async_x16.c",
-    "bind_mount.c",
-    "fork_chain_parent.c",
-    "fork_aarch64_state.c",
-    "fork_shared_futex_parent.c",
-    "gate_signals.c",
-    "held_lower_dir.c",
-    "mount_move_root.c",
-    "mount_namespace_clone.c",
-    "mount_namespace_setns.c",
-    "mount_namespace_unshare.c",
-    "native_tp.c",
-    "inherited_ignored_signals.c",
-    "mount.c",
-    "pid_namespace.c",
-    "pod_rootfs.c",
-    "proc_fd.c",
-    "root_init.c",
-    "sigreturn.c",
-    "sigreturn_simd.c",
-    "svc_scratch_regs.c",
-    "sve_async.c",
-    "sve_signal.c",
-    "sve_syscall_abi.c",
-    "sve_x18.c",
-    "tcp_broker_host_network.c",
-    "tmpfs_shared_mapping.c",
-    "tty.c",
-    "uts_ipc_namespace.c",
-    "vfork_job_control_parent.c",
-    "vfork_shell_parent.c",
-];
+struct TestSettings<'a> {
+    kind: &'a str,
+    skip_native: Option<&'a str>,
+    skip_riscv64: Option<&'a str>,
+    env: Vec<&'a str>,
+    env_litebox: Vec<&'a str>,
+    userland_broker: bool,
+}
 
-// Programs that other tests run, which are no tests themselves.
-const HELPER_C_PROGRAMS: &[&str] = &["vfork_exec_child.c"];
+fn parse_header<'a>(name: &str, source: &'a str) -> TestSettings<'a> {
+    let mut kind = None;
+    let mut skip_native = None;
+    let mut skip_riscv64 = None;
+    let mut env: Vec<&str> = Vec::new();
+    let mut env_litebox = Vec::new();
+    let mut userland_broker = false;
 
-// Programs that create processes, which LiteBox allows only with `--allow-process-duplication`,
-// other than those in `WITH_EXEC_CHILD_C_TESTS`, which do too.
-const DUPLICATING_C_TESTS: &[&str] = &[
-    "auxv_execfn.c",
-    "cpu_time_parent.c",
-    "ctty_parent.c",
-    "file_size_limit.c",
-    "fork_after_leader_exit.c",
-    "fork_epoll_parent.c",
-    "fork_event_parent.c",
-    "fork_flock_parent.c",
-    "fork_interrupt_parent.c",
-    "fork_parent.c",
-    "fork_threads_parent.c",
-    "mkfifo.c",
-    "parent_death_signal.c",
-    "pidfd_parent.c",
-    "prctl_flags.c",
-    "proc_self_exe.c",
-    "process_cwd.c",
-    "process_group_parent.c",
-    "process_tree_parent.c",
-    "rlimit_parent.c",
-    "scm_rights_parent.c",
-    "shared_file_mapping.c",
-    "shared_io_state.c",
-    "shared_memory_segment.c",
-    "signalfd_parent.c",
-    "sigtimedwait_fork_parent.c",
-    "thread_kill_process_parent.c",
-    "vfork_concurrent_spawn_parent.c",
-    "vfork_exit_parent.c",
-    "vfork_fault_parent.c",
-    "waitid_parent.c",
-];
+    for line in source
+        .lines()
+        .map(str::trim)
+        .take_while(|line| line.is_empty() || line.starts_with("//"))
+    {
+        let Some(directive) = line.strip_prefix("// litebox-test:").map(str::trim) else {
+            continue;
+        };
+        let (key, value) = directive
+            .split_once('=')
+            .map_or((directive, None), |(key, value)| {
+                (key.trim(), Some(value.trim()))
+            });
+        let quoted_value = || {
+            value
+                .and_then(|value| value.strip_prefix('"')?.strip_suffix('"'))
+                .filter(|value| !value.contains(['"', '\0']))
+                .unwrap_or_else(|| panic!("{name}: expected a quoted value for {key}"))
+        };
+        match key {
+            "standalone"
+            | "multiprocess"
+            | "multiprocess-exec-child"
+            | "requires-broker"
+            | "explicitly-driven-sweep-excluded"
+            | "helper-program" => {
+                if matches!(key, "standalone" | "multiprocess") {
+                    assert!(value.is_none(), "{name}: {key} does not take a reason");
+                } else {
+                    assert!(
+                        value.is_some() && !quoted_value().trim().is_empty(),
+                        "{name}: {key} requires a nonempty quoted reason"
+                    );
+                }
+                assert!(kind.replace(key).is_none(), "{name}: duplicate test kind");
+            }
+            "skip-native" => {
+                assert!(
+                    skip_native.replace(quoted_value()).is_none(),
+                    "{name}: duplicate skip-native"
+                );
+            }
+            "skip-riscv64" => {
+                assert!(
+                    skip_riscv64.replace(quoted_value()).is_none(),
+                    "{name}: duplicate skip-riscv64"
+                );
+            }
+            "env" | "env-litebox" => {
+                let value = quoted_value();
+                let Some((variable, _)) = value.split_once('=').filter(|(key, _)| !key.is_empty())
+                else {
+                    panic!("{name}: expected KEY=VALUE for {key}");
+                };
+                assert!(
+                    !matches!(variable, "HOME" | "LD_LIBRARY_PATH" | "TMPDIR"),
+                    "{name}: {variable} is reserved by the sweep harness"
+                );
+                assert!(
+                    !env.iter()
+                        .chain(&env_litebox)
+                        .any(|assignment| assignment.split('=').next() == Some(variable)),
+                    "{name}: duplicate environment key {variable}"
+                );
+                if key == "env" {
+                    env.push(value);
+                } else {
+                    env_litebox.push(value);
+                }
+            }
+            "userland-broker" if value.is_none() => {
+                assert!(!userland_broker, "{name}: duplicate userland-broker");
+                userland_broker = true;
+            }
+            _ => panic!("{name}: unknown litebox-test directive {directive:?}"),
+        }
+    }
 
-// Programs that create processes and take, as their only argument, the path of
-// `vfork_exec_child.c` built like them, which they execute.
-const WITH_EXEC_CHILD_C_TESTS: &[&str] = &[
-    "fork_inet_parent.c",
-    "fork_unix_parent.c",
-    "vfork_exec_parent.c",
-    "vfork_fd_ops_parent.c",
-    "vfork_fd_parent.c",
-    "vfork_kill_parent.c",
-    "vfork_pipe_parent.c",
-    "vfork_reap_parent.c",
-    "vfork_sigchld_parent.c",
-    "vfork_signal_parent.c",
-    "vfork_spawn_parent.c",
-];
-
-const BROKER_ONLY_C_TESTS: &[&str] = &[
-    "eventfd.c",
-    "getrandom_broker.c",
-    "pipe_broker.c",
-    "tcp_broker.c",
-    "tcp_broker_server.c",
-    "tcp_broker_states.c",
-    "udp_broker.c",
-    "udp_broker_namespace.c",
-    "urandom_broker.c",
-];
-
-// Programs the native sweep skips, beyond those with a dedicated test, and why.
-const NATIVE_SKIPPED_C_TESTS: &[(&str, &str)] = &[
-    (
-        "fork_inet_parent.c",
-        "expects LiteBox's initial process to adopt an orphan, which natively the first process \
-         of the PID namespace does",
-    ),
-    (
-        "pipe_broker.c",
-        "Linux keeps a writer to a full pipe blocked until a reader frees a whole page; LiteBox \
-         wakes it after a 1-byte read",
-    ),
-    (
-        "process_tree_parent.c",
-        "expects LiteBox's initial process to have no parent and adopt orphans, which natively \
-         only the first process of a PID namespace does, but that one also ignores signals it has \
-         no handler for",
-    ),
-    ("tcp_broker.c", "needs arguments from its broker test"),
-    (
-        "tcp_broker_states.c",
-        "needs arguments from its broker test",
-    ),
-    ("udp_broker.c", "needs arguments from its broker test"),
-    (
-        "udp_broker_namespace.c",
-        "needs arguments from its broker test",
-    ),
-];
-
-// Programs the LiteBox sweeps skip on RISC-V, and why. The native sweep still runs them.
-const RISCV64_SKIPPED_C_TESTS: &[(&str, &str)] = &[(
-    "fork_threads_parent.c",
-    "the RISC-V syscall rewriter can't yet reach a trampoline over 1 MiB away, as this test's \
-     4 MiB .bss puts it",
-)];
+    let kind = kind.unwrap_or_else(|| panic!("{name}: missing test kind"));
+    let excluded = matches!(kind, "explicitly-driven-sweep-excluded" | "helper-program");
+    assert!(
+        !userland_broker || !env.is_empty(),
+        "{name}: userland-broker requires an env directive"
+    );
+    assert!(
+        skip_native.is_none() || !excluded,
+        "{name}: skip-native is not allowed for {kind}"
+    );
+    assert!(
+        skip_riscv64.is_none() || !(excluded || kind == "requires-broker"),
+        "{name}: skip-riscv64 is not allowed for {kind}"
+    );
+    TestSettings {
+        kind,
+        skip_native,
+        skip_riscv64,
+        env,
+        env_litebox,
+        userland_broker,
+    }
+}
 
 fn main() -> std::io::Result<()> {
     println!("cargo:rerun-if-changed=tests");
@@ -157,13 +151,21 @@ fn main() -> std::io::Result<()> {
         }
     }
     files.sort();
-    check_lists(&files);
 
     let mut generated =
         String::from("macro_rules! for_each_c_test {\n    ($callback:ident) => {\n");
     for path in files {
         let name = path.file_name().unwrap().to_str().unwrap();
-        if HELPER_C_PROGRAMS.contains(&name) {
+        let contents = fs::read_to_string(&path)?;
+        let TestSettings {
+            kind,
+            skip_native,
+            skip_riscv64,
+            env,
+            env_litebox,
+            userland_broker,
+        } = parse_header(name, &contents);
+        if kind == "helper-program" {
             continue;
         }
         let stem = path.file_stem().unwrap().to_str().unwrap();
@@ -173,79 +175,22 @@ fn main() -> std::io::Result<()> {
                 && stem.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
             "cannot use C test file {name:?} as a Rust test identifier"
         );
-        // Each sweep maps the kind to its own ignore policy.
-        let kind = if DEDICATED_C_TESTS.contains(&name) {
-            "dedicated"
-        } else if BROKER_ONLY_C_TESTS.contains(&name) {
-            "broker"
-        } else if DUPLICATING_C_TESTS.contains(&name) {
-            "duplicating"
-        } else if WITH_EXEC_CHILD_C_TESTS.contains(&name) {
-            "with_exec_child"
-        } else {
-            "plain"
-        };
+        let kind = kind.replace('-', "_");
         let source = format!("./tests/{name}");
-        let native_skip = NATIVE_SKIPPED_C_TESTS
-            .iter()
-            .find(|(skipped, _)| *skipped == name)
-            .map_or_else(String::new, |(_, reason)| {
-                format!(", ignore_natively = {reason:?}")
-            });
-        let riscv64_skip = RISCV64_SKIPPED_C_TESTS
-            .iter()
-            .find(|(skipped, _)| *skipped == name)
-            .map_or_else(String::new, |(_, reason)| {
-                format!(", ignore_on_riscv64 = {reason:?}")
-            });
-        writeln!(
+        write!(
             generated,
-            "        $callback!({kind} r#{stem}, {source:?}{native_skip}{riscv64_skip});"
+            "        $callback!({kind} r#{stem}, {source:?}, &{env:?}, &{env_litebox:?}, {userland_broker}"
         )
         .unwrap();
+        if let Some(reason) = skip_native {
+            write!(generated, ", ignore_natively = {reason:?}").unwrap();
+        }
+        if let Some(reason) = skip_riscv64 {
+            write!(generated, ", ignore_on_riscv64 = {reason:?}").unwrap();
+        }
+        generated.push_str(");\n");
     }
     generated.push_str("    };\n}\n");
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     fs::write(out_dir.join("c_tests.rs"), generated)
-}
-
-/// Checks that each listed program is one of `files`, in at most one list of kinds, and, if
-/// skipped natively or on RISC-V, not of a kind that sweep already skips, which would give it two
-/// ignore reasons.
-fn check_lists(files: &[PathBuf]) {
-    let kinds = [
-        DEDICATED_C_TESTS,
-        HELPER_C_PROGRAMS,
-        DUPLICATING_C_TESTS,
-        WITH_EXEC_CHILD_C_TESTS,
-        BROKER_ONLY_C_TESTS,
-    ];
-    let skipped = NATIVE_SKIPPED_C_TESTS
-        .iter()
-        .chain(RISCV64_SKIPPED_C_TESTS)
-        .map(|(name, _)| name);
-    for name in kinds.iter().flat_map(|list| list.iter()).chain(skipped) {
-        assert!(
-            files.iter().any(|path| path.file_name().unwrap() == *name),
-            "listed C program {name:?} doesn't exist"
-        );
-    }
-    for name in kinds.iter().flat_map(|list| list.iter()) {
-        let lists = kinds.iter().filter(|list| list.contains(name)).count();
-        assert_eq!(lists, 1, "C program {name:?} is in {lists} lists of kinds");
-    }
-    for (name, _) in NATIVE_SKIPPED_C_TESTS {
-        assert!(
-            !DEDICATED_C_TESTS.contains(name) && !HELPER_C_PROGRAMS.contains(name),
-            "C program {name:?} is skipped natively but has no sweep test"
-        );
-    }
-    for (name, _) in RISCV64_SKIPPED_C_TESTS {
-        assert!(
-            !DEDICATED_C_TESTS.contains(name)
-                && !HELPER_C_PROGRAMS.contains(name)
-                && !BROKER_ONLY_C_TESTS.contains(name),
-            "C program {name:?} is skipped on RISC-V but the LiteBox sweeps never run it"
-        );
-    }
 }

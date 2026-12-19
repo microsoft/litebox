@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: multiprocess-exec-child = "execs vfork_exec_child to check which signal state survives exec"
+
 // A vfork child has its own signal state: its handlers, dispositions, mask, alternate stack, and
 // pending signals change without affecting its parent's, and carry over to its `execve` as on
 // Linux.

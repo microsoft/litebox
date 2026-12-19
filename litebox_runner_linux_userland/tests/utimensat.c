@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: standalone
+
 #include "helpers.h"
 #include <linux/stat.h>
 #include <sys/mman.h>

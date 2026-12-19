@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// litebox-test: standalone
+
 // Tests: fd-duplication errno behavior around RLIMIT_NOFILE.
 
 #define _GNU_SOURCE
