@@ -100,6 +100,13 @@ fn fits(socket: &udp::Socket, size: usize) -> bool {
     socket.can_send() && (queued == 0 || free >= 2 * size)
 }
 
+/// Whether `socket` has datagrams waiting to go out. (Empty ones take a
+/// packet slot each, but no payload: smoltcp shows them only once they fill
+/// the queue.)
+pub(super) fn waits(socket: &udp::Socket) -> bool {
+    socket.send_queue() != 0 || !socket.can_send()
+}
+
 /// Out of memory fails rather than panics.
 fn new_socket(payload: usize) -> BrokerResult<udp::Socket<'static>> {
     let buffer = || -> BrokerResult<PacketBuffer<'static>> {
@@ -141,10 +148,24 @@ impl Udp {
         }
         let address = binding.local_address();
         if has_network && (binding.is_wildcard() || *address.ip() == GUEST_IPV4_ADDRESS) {
-            if sockets.room() < 2 * EXTERNAL_PAYLOAD {
+            // Unlike on Linux, a retired socket's datagrams still to send on
+            // the port are dropped, as smoltcp would give it the port's; its
+            // buffers are taken over.
+            let retired = (sockets.unsent.iter()).position(|&(handle, _)| {
+                sockets.set.get::<udp::Socket>(handle).endpoint().port == address.port()
+            });
+            let mut socket = if let Some(index) = retired {
+                let (handle, _) = sockets.unsent.swap_remove(index);
+                let smoltcp::socket::Socket::Udp(mut socket) = sockets.set.remove(handle) else {
+                    unreachable!("a UDP socket");
+                };
+                socket.close();
+                socket
+            } else if sockets.room() < 2 * EXTERNAL_PAYLOAD {
                 return Err(BrokerError::OutOfMemory);
-            }
-            let mut socket = new_socket(EXTERNAL_PAYLOAD)?;
+            } else {
+                new_socket(EXTERNAL_PAYLOAD)?
+            };
             let endpoint = if binding.is_wildcard() {
                 IpListenEndpoint::from(address.port())
             } else {
@@ -415,11 +436,9 @@ impl Udp {
             return;
         };
         let socket = sockets.udp(handle);
-        // Empty datagrams take a packet slot each, but no payload: smoltcp
-        // shows them only once they fill the queue. Fewer wait unseen, but
-        // a datagram behind them, with a payload, is seen.
-        let waiting = socket.send_queue() != 0 || !socket.can_send();
-        if !waiting {
+        // Fewer empty datagrams wait unseen (see `waits`), but a datagram
+        // behind them, with a payload, is seen.
+        if !waits(socket) {
             self.unsent = None;
         } else if self.unsent.is_none()
             || run.sent_udp.binary_search(&socket.endpoint().port).is_ok()
@@ -478,10 +497,20 @@ impl Udp {
         flags
     }
 
-    pub(super) fn retire(self, sockets: &mut Sockets) {
+    /// As on Linux, where they wait for their neighbor, not the socket, the
+    /// datagrams the socket queued still go out, as if it were open (see
+    /// [`UNSENT_TIMEOUT`]), empty ones as smoltcp shows them (see [`waits`]);
+    /// but its port is free (see [`Self::bind`]).
+    pub(super) fn retire(self, sockets: &mut Sockets, now: Duration) {
         sockets.queued -= self.received_bytes;
         if let Some(handle) = self.external {
-            sockets.set.remove(handle);
+            if waits(sockets.udp(handle)) {
+                let deadline =
+                    (self.unsent_deadline()).unwrap_or_else(|| now.saturating_add(UNSENT_TIMEOUT));
+                sockets.unsent.push((handle, deadline));
+            } else {
+                sockets.set.remove(handle);
+            }
         }
     }
 }

@@ -3436,8 +3436,107 @@ fn datagrams_to_a_neighbor_that_never_answers_are_dropped() {
     assert_eq!(got, [b"later".to_vec()]);
 }
 
+/// As on Linux, a closed UDP socket's datagrams still go out once their neighbor answers, or are
+/// dropped as an open one's would be.
+#[test]
+fn a_closed_udp_socket_s_datagrams_still_go_out() {
+    let wire: &'static Wire = Box::leak(Box::default());
+    let test = Test::new(Some(wire));
+    let mut host = Host::new(wire, &test.clock);
+    let host_udp = host_udp(&mut host, 53);
+    let process = test.process();
+    let send_and_close = |destination| {
+        let socket = test.socket(&process, SocketType::Datagram);
+        assert_eq!(
+            core_socket::send_to(
+                &process,
+                socket,
+                b"sent",
+                SendFlags::NONE,
+                Some(destination)
+            ),
+            Ok(SocketOutcome::Completed(4))
+        );
+        process.close_object_reference(socket).unwrap();
+    };
+    // Before the host answers ARP.
+    send_and_close(SocketAddrV4::new(HOST_GATEWAY_IPV4_ADDRESS, 53));
+    pump(&test, &mut host, |host| {
+        !host_received(host, host_udp).is_empty()
+    });
+    send_and_close(address([10, 0, 2, 77], 9));
+    run_for(
+        &test,
+        &mut host,
+        udp::UNSENT_TIMEOUT,
+        Duration::from_millis(100),
+    );
+    assert_eq!(test.provider.0.stack.lock().sockets.unsent.len(), 0);
+}
+
+/// As on Linux, a closed UDP socket's port is free at once, though its datagrams wait to go out,
+/// and its memory too.
+#[test]
+fn a_closed_udp_socket_s_port_is_free_at_once() {
+    let wire: &'static Wire = Box::leak(Box::default());
+    let test = Test::new(Some(wire));
+    let process = test.process();
+    let bound = address([0, 0, 0, 0], 5000);
+    let bind = || {
+        let socket = test.socket(&process, SocketType::Datagram);
+        assert_eq!(
+            core_socket::bind(&process, socket, bound),
+            Ok(SocketOutcome::Completed(bound))
+        );
+        socket
+    };
+    let closed = bind();
+    // Nothing answers ARP for it.
+    let unanswered = address([10, 0, 2, 77], 9);
+    assert_eq!(
+        core_socket::send_to(&process, closed, b"lost", SendFlags::NONE, Some(unanswered)),
+        Ok(SocketOutcome::Completed(4))
+    );
+    process.close_object_reference(closed).unwrap();
+    let room = {
+        let mut stack = test.provider.0.stack.lock();
+        let room = stack.sockets.room();
+        stack.sockets.queued += room;
+        room
+    };
+    let socket = bind();
+    test.provider.0.stack.lock().sockets.queued -= room;
+    let gateway = SocketAddrV4::new(HOST_GATEWAY_IPV4_ADDRESS, 53);
+    // It takes datagrams from where it sent.
+    assert_eq!(
+        core_socket::send_to(&process, socket, b"query", SendFlags::NONE, Some(gateway)),
+        Ok(SocketOutcome::Completed(5))
+    );
+    let guest = SocketAddrV4::new(GUEST_IPV4_ADDRESS, 5000);
+    wire.to_guest
+        .lock()
+        .push_back(udp_frame(wire, gateway, guest, b"for the new one"));
+    test.provider.poll();
+    let SocketOutcome::Completed(datagram) =
+        receive_data_from(&process, socket, 64, ReceiveFromFlags::NONE).unwrap()
+    else {
+        panic!("receive failed");
+    };
+    assert_eq!(datagram.data, b"for the new one");
+}
+
 #[test]
 fn udp_timeout_precedes_the_next_arp_retry() {
+    udp_timeout_precedes_the_next_arp_retry_if(false);
+}
+
+/// As if it were open.
+#[test]
+fn udp_timeout_precedes_the_next_arp_retry_after_a_close() {
+    udp_timeout_precedes_the_next_arp_retry_if(true);
+}
+
+fn udp_timeout_precedes_the_next_arp_retry_if(close: bool) {
     let wire: &'static Wire = Box::leak(Box::default());
     let test = Test::new(Some(wire));
     let mut host = Host::new(wire, &test.clock);
@@ -3457,6 +3556,9 @@ fn udp_timeout_precedes_the_next_arp_retry() {
     );
     assert_eq!(send(b"lost"), Ok(SocketOutcome::Completed(4)));
     let queued = test.clock.now();
+    if close {
+        process.close_object_reference(socket).unwrap();
+    }
     // The next ARP retry is now later than the timeout.
     run_for(
         &test,
@@ -3473,6 +3575,16 @@ fn udp_timeout_precedes_the_next_arp_retry() {
 
 #[test]
 fn sending_an_empty_datagram_restarts_the_timeout() {
+    sending_an_empty_datagram_restarts_the_timeout_if(false);
+}
+
+/// As if it were open.
+#[test]
+fn sending_an_empty_datagram_restarts_the_timeout_after_a_close() {
+    sending_an_empty_datagram_restarts_the_timeout_if(true);
+}
+
+fn sending_an_empty_datagram_restarts_the_timeout_if(close: bool) {
     let wire: &'static Wire = Box::leak(Box::default());
     let test = Test::new(Some(wire));
     let mut host = Host::new(wire, &test.clock);
@@ -3493,6 +3605,9 @@ fn sending_an_empty_datagram_restarts_the_timeout() {
         core_socket::send_to(&process, socket, b"B", SendFlags::NONE, Some(neighbor)),
         Ok(SocketOutcome::Completed(1))
     );
+    if close {
+        process.close_object_reference(socket).unwrap();
+    }
     test.clock.advance(Duration::from_millis(2900));
     *wire.budget.lock() = None;
     test.provider.poll();
