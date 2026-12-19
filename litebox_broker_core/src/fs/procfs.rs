@@ -1,12 +1,13 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! Read-only process directories with links to process state and open descriptors.
+//! Read-only process directories, links to process state, and generated files.
 
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 
 use hashbrown::HashMap;
 use litebox_broker_protocol::{ProcessId, fd::GuestFd, fs::FileError};
@@ -36,6 +37,7 @@ use crate::{BrokerProcess, ProcessKey};
 pub struct ProcFs {
     root: NodeInfo,
     self_link: NodeInfo,
+    meminfo_inode: NodeInfo,
     allocator: InodeAllocator,
     // Per mount: a process can appear in several procfs mounts.
     pid_inodes: Mutex<HashMap<ProcessKey, (Weak<BrokerProcess>, ProcessInodes)>>,
@@ -105,6 +107,74 @@ pub enum Symlink {
     Process(Weak<BrokerProcess>, ProcessLink),
     /// A descriptor number in a process's fd table.
     Fd(Weak<BrokerProcess>, GuestFd),
+}
+
+/// Identity of a procfs file.
+#[derive(Clone)]
+pub enum ProcFile {
+    /// A symbolic link.
+    Link(Symlink),
+    /// A regular file whose contents are generated on read.
+    Generated(GeneratedFile),
+}
+
+impl ProcFile {
+    fn attributes(&self) -> (FileType, Mode) {
+        match self {
+            Self::Link(Symlink::Fd(..)) => (FileType::SymbolicLink, Mode::RWXU),
+            Self::Link(_) => (FileType::SymbolicLink, LINK_MODE),
+            Self::Generated(_) => (FileType::RegularFile, GENERATED_MODE),
+        }
+    }
+}
+
+/// A generated file in the procfs root.
+#[derive(Clone, Copy)]
+pub enum GeneratedFile {
+    /// Synthetic memory and swap statistics.
+    Meminfo,
+}
+
+impl GeneratedFile {
+    const ALL: &'static [(&'static str, Self)] = &[("meminfo", Self::Meminfo)];
+
+    fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().find(|(n, _)| *n == name).map(|(_, f)| *f)
+    }
+
+    fn inode(self, procfs: &ProcFs) -> NodeInfo {
+        match self {
+            Self::Meminfo => procfs.meminfo_inode,
+        }
+    }
+
+    fn contents(self) -> String {
+        match self {
+            Self::Meminfo => {
+                // XXX: Duplicated from litebox_common_linux::SYNTHETIC_*_RAM_BYTES; keep in sync.
+                const SYNTHETIC_TOTAL_RAM_BYTES: usize = 4 * 1024 * 1024 * 1024;
+                const SYNTHETIC_FREE_RAM_BYTES: usize = 2 * 1024 * 1024 * 1024;
+                let mut contents = String::new();
+                let total_kb = SYNTHETIC_TOTAL_RAM_BYTES / 1024;
+                let free_kb = SYNTHETIC_FREE_RAM_BYTES / 1024;
+                for (name, value) in [
+                    ("MemTotal:", total_kb),
+                    ("MemFree:", free_kb),
+                    ("MemAvailable:", free_kb),
+                    ("Buffers:", 0),
+                    ("Cached:", 0),
+                    ("SwapTotal:", 0),
+                    ("SwapFree:", 0),
+                    ("Shmem:", 0),
+                    ("CommitLimit:", 0),
+                    ("Committed_AS:", 0),
+                ] {
+                    writeln!(contents, "{name:<16}{value:>8} kB").unwrap();
+                }
+                contents
+            }
+        }
+    }
 }
 
 /// Identity of a procfs directory, including the process's lifetime rather than just its PID.
@@ -202,14 +272,16 @@ const DIR_MODE: Mode = Mode::RUSR
     .union(Mode::ROTH)
     .union(Mode::XOTH);
 const LINK_MODE: Mode = Mode::RWXU.union(Mode::RWXG).union(Mode::RWXO);
+const GENERATED_MODE: Mode = Mode::RUSR.union(Mode::RGRP).union(Mode::ROTH);
 
 impl ProcFs {
-    /// Constructs an empty procfs view. Processes are discovered from each request's caller.
+    /// Constructs a procfs view. Processes are discovered from each request's caller.
     #[must_use]
     pub fn new(allocator: InodeAllocator) -> Self {
         Self {
             root: allocator.next(),
             self_link: allocator.next(),
+            meminfo_inode: allocator.next(),
             allocator,
             pid_inodes: Mutex::new(HashMap::new()),
         }
@@ -221,6 +293,11 @@ impl ProcFs {
 
     fn resolved_dir<'a>(dir: Directory) -> ResolvedDir<'a> {
         ResolvedDir::from_typed::<Self>(dir, permissions(DIR_MODE))
+    }
+
+    fn resolved_file<'a>(file: ProcFile) -> ResolvedFile<'a> {
+        let (file_type, mode) = file.attributes();
+        ResolvedFile::from_typed::<Self>(file, permissions(mode), file_type)
     }
 
     fn process_inodes(&self, process: &Arc<BrokerProcess>) -> ProcessInodes {
@@ -266,35 +343,35 @@ impl ProcFs {
         })
     }
 
-    fn symlink_status(
+    fn file_status(
         &self,
         caller: Caller<'_>,
-        link: &Symlink,
+        file: &ProcFile,
     ) -> Result<FileStatus, FileStatusError> {
-        let (node_info, size, mode) = match link {
-            Symlink::SelfLink => (
+        let (file_type, mode) = file.attributes();
+        let (node_info, size) = match file {
+            ProcFile::Link(Symlink::SelfLink) => (
                 self.self_link,
                 requester(caller)?.id().0.to_string().len() as u64,
-                LINK_MODE,
             ),
-            Symlink::Process(process, link) => (
+            ProcFile::Link(Symlink::Process(process, link)) => (
                 self.process_inodes(&Directory::live_process(process)?)
                     .link(*link),
                 0,
-                LINK_MODE,
             ),
-            Symlink::Fd(process, number) => {
+            ProcFile::Link(Symlink::Fd(process, number)) => {
                 let process = Directory::own_process(process, caller)?;
                 let id = process
                     .initial_task()
                     .and_then(|task| task.fd_slot_id(*number))
                     .map_err(|_| PathError::NoSuchFileOrDirectory)?;
                 let fd_dir = self.process_inodes(&process).fd_dir;
-                (fd_inode(fd_dir, id), 0, Mode::RWXU)
+                (fd_inode(fd_dir, id), 0)
             }
+            ProcFile::Generated(file) => (file.inode(self), 0),
         };
         Ok(FileStatus {
-            file_type: FileType::SymbolicLink,
+            file_type,
             mode,
             size,
             owner: UserInfo::ROOT,
@@ -307,9 +384,9 @@ impl ProcFs {
 
 impl BackendHandles for ProcFs {
     type ResolvedDir<'a> = Directory;
-    type ResolvedFile<'a> = Symlink;
+    type ResolvedFile<'a> = ProcFile;
     type DirHandle = Directory;
-    type FileHandle = Symlink;
+    type FileHandle = ProcFile;
 }
 
 impl Backend for ProcFs {
@@ -334,9 +411,9 @@ impl Backend for ProcFs {
                 unreachable!()
             };
             authorize_dir_lookup(info).map_err(fail)?;
-            let link = match current.get_typed::<Self>() {
+            let file = match current.get_typed::<Self>() {
                 Directory::Root if name == "self" && caller.process().is_some() => {
-                    Some(Symlink::SelfLink)
+                    Some(ProcFile::Link(Symlink::SelfLink))
                 }
                 Directory::Root => {
                     if let Some(target) = caller.process().and_then(|process| {
@@ -348,7 +425,7 @@ impl Backend for ProcFs {
                         current = Self::resolved_dir(Directory::Process(Arc::downgrade(&target)));
                         continue;
                     }
-                    None
+                    GeneratedFile::from_name(name).map(ProcFile::Generated)
                 }
                 Directory::Process(target) => {
                     Directory::visible_process(target, caller)
@@ -359,7 +436,8 @@ impl Backend for ProcFs {
                         current = Self::resolved_dir(Directory::Fds(target.clone()));
                         continue;
                     }
-                    ProcessLink::from_name(name).map(|link| Symlink::Process(target.clone(), link))
+                    ProcessLink::from_name(name)
+                        .map(|link| ProcFile::Link(Symlink::Process(target.clone(), link)))
                 }
                 Directory::Fds(target) => {
                     let process = Directory::own_process(target, caller)
@@ -371,26 +449,19 @@ impl Backend for ProcFs {
                                 .and_then(|task| task.fd_handle(number))
                                 .is_ok()
                         })
-                        .map(|number| Symlink::Fd(target.clone(), number))
+                        .map(|number| ProcFile::Link(Symlink::Fd(target.clone(), number)))
                 }
             };
-            if let Some(link) = link {
+            if let Some(file) = file {
                 if index + 1 < components.len() {
                     return Err(ResolutionError {
                         component: Some(index + 1),
                         error: PathError::ComponentNotADirectory.into(),
                     });
                 }
-                let mode = match link {
-                    Symlink::Fd(..) => Mode::RWXU,
-                    _ => LINK_MODE,
-                };
-                let file = ResolvedFile::from_typed::<Self>(
-                    link,
-                    permissions(mode),
-                    FileType::SymbolicLink,
-                );
-                return Ok(Resolution::Found(ResolvedTarget::File(file)));
+                return Ok(Resolution::Found(ResolvedTarget::File(
+                    Self::resolved_file(file),
+                )));
             }
             return if index + 1 == components.len() {
                 Ok(Resolution::MissingFinal { parent: current })
@@ -540,17 +611,33 @@ impl Backend for ProcFs {
     }
 
     fn open_file(&self, file: ResolvedFile<'_>, flags: OFlags) -> Result<FileHandle, OpenError> {
-        assert!(flags.contains(OFlags::PATH | OFlags::NOFOLLOW));
-        Ok(FileHandle::from_typed::<Self>(file.into_typed::<Self>()))
+        let file = file.into_typed::<Self>();
+        match file {
+            ProcFile::Link(_) => assert!(flags.contains(OFlags::PATH | OFlags::NOFOLLOW)),
+            ProcFile::Generated(_) => {
+                if flags.contains(OFlags::DIRECTORY) {
+                    return Err(PathError::ComponentNotADirectory.into());
+                }
+                if flags.intersects(OFlags::WRONLY | OFlags::RDWR | OFlags::TRUNC) {
+                    return Err(OpenError::ReadOnlyFileSystem);
+                }
+            }
+        }
+        Ok(FileHandle::from_typed::<Self>(file))
     }
 
     fn reopen_file(&self, file: FileHandle, flags: OFlags) -> Result<FileHandle, OpenError> {
-        // This handle names the symlink itself, not its target. Linux returns ELOOP when
-        // an fd link lands directly on a symlink and the open is not O_PATH.
-        if !flags.contains(OFlags::PATH) {
-            return Err(PathError::TooManySymlinks.into());
+        match *file.get_typed::<Self>() {
+            // This handle names the symlink itself, not its target. Linux returns ELOOP when
+            // an fd link lands directly on a symlink and the open is not O_PATH.
+            ProcFile::Link(_) if !flags.contains(OFlags::PATH) => {
+                Err(PathError::TooManySymlinks.into())
+            }
+            ProcFile::Link(_) => Ok(file),
+            ProcFile::Generated(generated) => {
+                self.open_file(Self::resolved_file(ProcFile::Generated(generated)), flags)
+            }
         }
-        Ok(file)
     }
 
     fn list_dir_at(
@@ -594,25 +681,30 @@ impl Backend for ProcFs {
             }
             Directory::Root => {}
         }
-        let Some(process) = caller.process() else {
-            return Ok(Vec::new());
-        };
-        let namespace = process.pid_namespace();
-        let mut entries = vec![DirEntry {
-            name: String::from("self"),
-            file_type: FileType::SymbolicLink,
-            ino_info: Some(self.self_link),
-        }];
-        entries.extend(namespace.registered_processes().into_iter().map(|process| {
-            DirEntry {
-                name: process
-                    .process_id_in_namespace(namespace)
-                    .expect("registered in namespace")
-                    .0
-                    .to_string(),
-                file_type: FileType::Directory,
-                ino_info: Some(self.process_inodes(&process).dir),
-            }
+        let mut entries = Vec::new();
+        if let Some(process) = caller.process() {
+            let namespace = process.pid_namespace();
+            entries.push(DirEntry {
+                name: String::from("self"),
+                file_type: FileType::SymbolicLink,
+                ino_info: Some(self.self_link),
+            });
+            entries.extend(namespace.registered_processes().into_iter().map(|process| {
+                DirEntry {
+                    name: process
+                        .process_id_in_namespace(namespace)
+                        .expect("registered in namespace")
+                        .0
+                        .to_string(),
+                    file_type: FileType::Directory,
+                    ino_info: Some(self.process_inodes(&process).dir),
+                }
+            }));
+        }
+        entries.extend(GeneratedFile::ALL.iter().map(|(name, file)| DirEntry {
+            name: String::from(*name),
+            file_type: FileType::RegularFile,
+            ino_info: Some(file.inode(self)),
         }));
         Ok(entries)
     }
@@ -620,7 +712,7 @@ impl Backend for ProcFs {
     fn status(&self, caller: Caller<'_>, h: HandleRef<'_>) -> Result<FileStatus, FileStatusError> {
         match h {
             HandleRef::Dir(dir) => self.directory_status(dir.get_typed::<Self>()),
-            HandleRef::File(file) => self.symlink_status(caller, file.get_typed::<Self>()),
+            HandleRef::File(file) => self.file_status(caller, file.get_typed::<Self>()),
         }
     }
 
@@ -637,17 +729,28 @@ impl Backend for ProcFs {
                 }
                 self.directory_status(dir)
             }
-            ResolvedTarget::File(file) => self.symlink_status(caller, file.get_typed::<Self>()),
+            ResolvedTarget::File(file) => self.file_status(caller, file.get_typed::<Self>()),
         }
     }
 
     fn read(
         &self,
-        _h: &FileHandle,
-        _buf: &mut dyn ReadBuffer,
-        _offset: usize,
+        h: &FileHandle,
+        buf: &mut dyn ReadBuffer,
+        offset: usize,
     ) -> Result<usize, ReadError> {
-        Err(ReadError::NotForReading)
+        let ProcFile::Generated(file) = h.get_typed::<Self>() else {
+            return Err(ReadError::NotForReading);
+        };
+        let contents = file.contents();
+        let Some(remaining) = contents.as_bytes().get(offset..) else {
+            return Ok(0);
+        };
+        let len = remaining.len().min(buf.len());
+        if len != 0 {
+            buf.copy_from_slice_at(0, &remaining[..len])?;
+        }
+        Ok(len)
     }
 
     fn write(
@@ -673,8 +776,11 @@ impl Backend for ProcFs {
         Err(SyncError::NotSyncable)
     }
 
-    fn seek_behavior(&self, _h: &FileHandle) -> SeekBehavior {
-        SeekBehavior::NonSeekable
+    fn seek_behavior(&self, h: &FileHandle) -> SeekBehavior {
+        match h.get_typed::<Self>() {
+            ProcFile::Link(_) => SeekBehavior::NonSeekable,
+            ProcFile::Generated(_) => SeekBehavior::PositionBased,
+        }
     }
 
     fn create_file_at(

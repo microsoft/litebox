@@ -176,11 +176,15 @@ static void check_procfs_in_child(int proc) {
             } else if (strcmp(entry->d_name, "1") == 0) {
                 CHECK(entry->d_type == DT_DIR);
                 seen |= 2;
+            } else if (strcmp(entry->d_name, "meminfo") == 0) {
+                CHECK(entry->d_type == DT_REG);
+                seen |= 4;
             } else {
-                CHECK(strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0);
+                // Other procfs entries are fine, but no other PID should be visible yet.
+                CHECK(strspn(entry->d_name, "0123456789") != strlen(entry->d_name));
             }
         }
-        CHECK(seen == 3);
+        CHECK(seen == 7);
         closedir(listing);
     }
 

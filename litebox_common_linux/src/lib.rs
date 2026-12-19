@@ -2482,6 +2482,11 @@ pub enum MadviseBehavior {
     DontNeedLocked = 24,
 }
 
+/// Synthetic total RAM, in bytes, reported by `sysinfo`.
+pub const SYNTHETIC_TOTAL_RAM_BYTES: usize = 4 * 1024 * 1024 * 1024;
+/// Synthetic free RAM, in bytes, reported by `sysinfo`.
+pub const SYNTHETIC_FREE_RAM_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
 /// Linux's `struct sysinfo`.
 #[repr(C)]
 #[derive(Clone, Debug, Default, FromBytes, IntoBytes)]

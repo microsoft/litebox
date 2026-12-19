@@ -12,7 +12,9 @@ use litebox::user_pointers::{UserPtr, UserPtrMut};
 use litebox::utils::TruncateExt as _;
 use litebox_broker_protocol::ProcessId;
 use litebox_broker_protocol::process::{HostName, HostNameKind};
-use litebox_common_linux::{IoReadVec, UTS_NAME_LENGTH, errno::Errno};
+use litebox_common_linux::{
+    IoReadVec, SYNTHETIC_FREE_RAM_BYTES, SYNTHETIC_TOTAL_RAM_BYTES, UTS_NAME_LENGTH, errno::Errno,
+};
 use litebox_platform::buffer::Buffer as _;
 use litebox_platform::time::Instant as _;
 
@@ -158,9 +160,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
             uptime: now.duration_since(&self.global.boot_time).as_secs().trunc(),
             // TODO: Populate these fields with actual values
             loads: [0; 3],
-            #[cfg(target_arch = "x86_64")]
-            totalram: 4 * 1024 * 1024 * 1024,
-            freeram: 2 * 1024 * 1024 * 1024,
+            totalram: SYNTHETIC_TOTAL_RAM_BYTES,
+            freeram: SYNTHETIC_FREE_RAM_BYTES,
             sharedram: 0, // We don't support shared memory
             bufferram: 0,
             totalswap: 0,
