@@ -321,6 +321,7 @@ impl Drop for GuestPortBinding {
 /// Broker-authorized guest binding passed to a platform provider.
 #[derive(Clone)]
 pub struct GuestSocketBinding {
+    implicit: bool,
     guest: GuestIpv4,
     local_address: SocketAddrV4,
     transport: GuestTransport,
@@ -330,11 +331,18 @@ pub struct GuestSocketBinding {
 impl GuestSocketBinding {
     fn new(binding: &GuestPortBinding) -> Self {
         Self {
+            implicit: false,
             guest: binding.ports.guest,
             local_address: binding.local_address(),
             transport: binding.transport,
             automatic: binding.automatic,
         }
+    }
+
+    /// Whether the socket acquired its port for an outgoing connect or send.
+    #[must_use]
+    pub const fn is_implicit(&self) -> bool {
+        self.implicit
     }
 
     /// Whether the broker chose the port, for a bind to port 0 or an unbound socket's first use.
@@ -1379,14 +1387,13 @@ fn transport_connect(
     // With host addressing, the platform binds an unbound stream as it
     // connects, as a host socket's connect does.
     if needs_bind && !host_addressing {
-        let binding =
-            match reserve_and_bind(process, create_request, &resource, DEFAULT_LOCAL_ADDRESS) {
-                Ok(binding) => binding,
-                Err(error) => {
-                    abandon_connect(object);
-                    return Err(error);
-                }
-            };
+        let binding = match reserve_and_bind(process, create_request, &resource, None) {
+            Ok(binding) => binding,
+            Err(error) => {
+                abandon_connect(object);
+                return Err(error);
+            }
+        };
         match binding {
             ReserveAndBindOutcome::Completed(local_address, port_binding) => {
                 attach_binding(object, local_address, port_binding)?;
@@ -1525,7 +1532,7 @@ fn transport_bind(
         socket.configuration_in_flight = true;
         (Arc::clone(&socket.resource), socket.create_request)
     };
-    match reserve_and_bind(process, create_request, &resource, address) {
+    match reserve_and_bind(process, create_request, &resource, Some(address)) {
         Ok(ReserveAndBindOutcome::Completed(local_address, port_binding)) => {
             finish_configuration(object, Some(local_address), port_binding, false)?;
             Ok(SocketOutcome::Completed(local_address))
@@ -1606,13 +1613,14 @@ fn transport_listen(
             SocketAddressing::Isolated => DEFAULT_TCP_LISTEN_ADDRESS,
             SocketAddressing::Host => DEFAULT_LOCAL_ADDRESS,
         };
-        let binding = match reserve_and_bind(process, create_request, &resource, default_address) {
-            Ok(binding) => binding,
-            Err(error) => {
-                finish_configuration(object, None, None, false)?;
-                return Err(error);
-            }
-        };
+        let binding =
+            match reserve_and_bind(process, create_request, &resource, Some(default_address)) {
+                Ok(binding) => binding,
+                Err(error) => {
+                    finish_configuration(object, None, None, false)?;
+                    return Err(error);
+                }
+            };
         match binding {
             ReserveAndBindOutcome::Completed(address, binding) => {
                 local_address = Some(address);
@@ -2084,7 +2092,7 @@ fn prepare_datagram_send(
         )
     };
     if needs_bind {
-        match reserve_and_bind(process, create_request, &resource, DEFAULT_LOCAL_ADDRESS) {
+        match reserve_and_bind(process, create_request, &resource, None) {
             Ok(ReserveAndBindOutcome::Completed(local_address, port_binding)) => {
                 finish_configuration(object, Some(local_address), port_binding, false)?;
             }
@@ -3121,8 +3129,9 @@ fn reserve_and_bind(
     process: &BrokerProcess,
     create_request: CreateSocketRequest,
     resource: &SocketResource,
-    requested_address: SocketAddrV4,
+    requested: Option<SocketAddrV4>,
 ) -> Result<ReserveAndBindOutcome> {
+    let requested_address = requested.unwrap_or(DEFAULT_LOCAL_ADDRESS);
     if process.core.socket_addressing == SocketAddressing::Host {
         return host_bind(resource, requested_address);
     }
@@ -3134,7 +3143,8 @@ fn reserve_and_bind(
         SocketOutcome::Completed(binding) => binding,
         SocketOutcome::Failed(error) => return Ok(ReserveAndBindOutcome::Failed(error)),
     };
-    let binding = GuestSocketBinding::new(&port_binding);
+    let mut binding = GuestSocketBinding::new(&port_binding);
+    binding.implicit = requested.is_none();
     match resource
         .platform_socket
         .bind(SocketBindRequest::Isolated(binding))?
@@ -3215,14 +3225,13 @@ fn transport_connect_datagram(
         )
     };
     if needs_bind {
-        let binding =
-            match reserve_and_bind(process, create_request, &resource, DEFAULT_LOCAL_ADDRESS) {
-                Ok(binding) => binding,
-                Err(error) => {
-                    finish_datagram_connect(object, previous_status);
-                    return Err(error);
-                }
-            };
+        let binding = match reserve_and_bind(process, create_request, &resource, None) {
+            Ok(binding) => binding,
+            Err(error) => {
+                finish_datagram_connect(object, previous_status);
+                return Err(error);
+            }
+        };
         match binding {
             ReserveAndBindOutcome::Completed(local_address, port_binding) => {
                 attach_datagram_binding(object, local_address, port_binding)?;

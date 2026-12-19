@@ -17,9 +17,8 @@
 //! the userland broker; a SYN beyond the backlog or the memory budget is
 //! dropped, as Linux drops it, as is a retransmitted one that the listening
 //! socket takes ahead of its client's socket. A client is accepted once
-//! connected; one whose handshake fails is dropped. As on the userland
-//! broker, a listener on a port the broker chose is published too, unlike a
-//! UDP socket. Unlike Linux, a connection in TIME-WAIT that smoltcp puts
+//! connected; one whose handshake fails is dropped. A listener on a port
+//! the broker chose can be published too. Unlike Linux, a connection in TIME-WAIT that smoltcp puts
 //! ahead of the listening socket drops a new SYN from its client's port
 //! until TIME-WAIT ends.
 
@@ -216,15 +215,6 @@ impl Listener {
         });
         dropped
     }
-}
-
-/// For a listener on a published port (see [`super::Publishing`]), the port.
-fn published_port(tcp: &Tcp, ports: &[u16]) -> Option<u16> {
-    let Phase::Listening(_) = tcp.phase else {
-        return None;
-    };
-    let local = tcp.binding.as_ref()?.local_address();
-    (ports.contains(&local.port()) && !local.ip().is_loopback()).then_some(local.port())
 }
 
 /// Fails if the stack's memory budget (see `MAX_BUFFER_BYTES`), with `room`
@@ -1057,7 +1047,10 @@ impl Stack {
     /// listens anew, as the memory budget allows. Returns whether it dropped
     /// a handshake.
     pub(super) fn serve_published(&mut self) -> bool {
-        if self.publishing.tcp_ports.is_empty() {
+        if !self.has_network()
+            || self.publishing.tcp_sources.is_empty()
+            || matches!(&self.publishing.tcp, super::Served::Ports(ports) if ports.is_empty())
+        {
             return false;
         }
         let (mut dropped, mut handshaking) = (false, false);
@@ -1073,20 +1066,21 @@ impl Stack {
             let Kind::Tcp(tcp) = &mut entry.kind else {
                 continue;
             };
-            let port = published_port(tcp, &publishing.tcp_ports);
             let Phase::Listening(listener) = &mut tcp.phase else {
                 continue;
             };
             // A reset handshake's socket listens again: out of the queue before it takes a client.
             dropped |= listener.settle(sockets);
             handshaking |= !listener.queue.iter().all(Queued::connected);
-            if let Some(port) = port
+            if let Some(local) = tcp.binding.as_ref().map(GuestSocketBinding::local_address)
+                && !local.ip().is_loopback()
+                && publishing.tcp.contains(local.port())
                 && listener.external.is_none_or(|handle| {
                     let socket = sockets.tcp(handle);
                     socket.state() != State::Listen || socket.recv_capacity() == 0
                 })
             {
-                unserved.push((id, port));
+                unserved.push((id, local.port()));
             }
         }
         self.handshaking = handshaking;

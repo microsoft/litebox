@@ -70,20 +70,38 @@ use spin::Mutex;
 use device::{Ethernet, Heard};
 use socket_pair::SocketPair;
 
-/// The guest ports that the network device's clients reach, and from which
-/// sources (as the device shows them), as the userland broker's `--publish`,
-/// `--allow-tcp-source` and `--allow-udp-source`; the device's other end
-/// (e.g., a VMM) forwards their host ports. A port is served while a guest
-/// socket listens on, or is bound to, it at the guest's IP.
+/// Which guest ports a network device serves for one transport.
+#[derive(Clone, Debug)]
+pub enum Served {
+    /// Direct attachment: all TCP listeners or explicitly bound UDP sockets, including
+    /// sockets bound to port zero. Implicit UDP client bindings remain private.
+    All,
+    /// Forwarded ports. A UDP port chosen by the broker is never forwarded.
+    Ports(Vec<u16>),
+}
+
+impl Default for Served {
+    fn default() -> Self {
+        Self::Ports(Vec::new())
+    }
+}
+
+impl Served {
+    fn contains(&self, port: u16) -> bool {
+        match self {
+            Self::All => true,
+            Self::Ports(ports) => ports.contains(&port),
+        }
+    }
+}
+
+/// Ingress rules use guest ports and source addresses as seen by the network
+/// device, after any forwarding by the VMM. Loopback sockets stay private.
 #[derive(Clone, Debug, Default)]
 pub struct Publishing {
-    /// Guest ports.
-    pub tcp_ports: Vec<u16>,
-    /// Guest ports.
-    pub udp_ports: Vec<u16>,
-    /// The networks of the clients admitted to [`Self::tcp_ports`].
+    pub tcp: Served,
+    pub udp: Served,
     pub tcp_sources: Vec<litebox_broker_core::Ipv4Cidr>,
-    /// The networks of the clients admitted to [`Self::udp_ports`].
     pub udp_sources: Vec<litebox_broker_core::Ipv4Cidr>,
 }
 
@@ -707,7 +725,7 @@ impl Stack {
             received += 1;
             let datagram = device.take_datagram();
             let published = (device.take_segment()).is_some_and(|(port, syn)| {
-                (syn || self.handshaking) && self.publishing.tcp_ports.contains(&port)
+                (syn || self.handshaking) && self.publishing.tcp.contains(port)
             });
             if published {
                 self.serve_published();

@@ -13,7 +13,7 @@ use litebox_broker_core::{
     SocketPolicyError,
 };
 use litebox_broker_protocol::socket::{Ipv4Address, Port};
-use litebox_broker_smoltcp::Publishing;
+use litebox_broker_smoltcp::{Publishing, Served};
 
 /// Why [`parse`] rejected a `policy`.
 #[derive(Debug)]
@@ -114,13 +114,19 @@ pub fn parse(policy: &[u8]) -> Result<Policy, PolicyError> {
                 if tcp_rule { &mut tcp } else { &mut udp }.push(rule);
             }
             "publish" => {
-                let port = parse_port(value).map_err(invalid("PORT"))?;
-                let ports = if tcp_rule {
-                    &mut publishing.tcp_ports
+                let served = if tcp_rule {
+                    &mut publishing.tcp
                 } else {
-                    &mut publishing.udp_ports
+                    &mut publishing.udp
                 };
-                ports.push(port);
+                if value == "*" {
+                    *served = Served::All;
+                } else {
+                    let port = parse_port(value).map_err(invalid("PORT or *"))?;
+                    if let Served::Ports(ports) = served {
+                        ports.push(port);
+                    }
+                }
             }
             "ingress" => {
                 let source = parse_cidr(value).map_err(invalid("CIDR"))?;
@@ -281,6 +287,10 @@ mod tests {
 
     #[test]
     fn malformed_policies_are_rejected() {
+        assert!(matches!(
+            parse(b"publish tcp *\npublish tcp 0\n"),
+            Err(PolicyError::Value { line: 2, .. })
+        ));
         for (policy, bad) in [
             (&b"egress tcp"[..], 1),
             (b"tcp 10.0.2.100/32:7", 1),

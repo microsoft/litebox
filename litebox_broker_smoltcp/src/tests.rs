@@ -4407,12 +4407,12 @@ fn publishing(protocol: IpProtocol, port: u16, source: [u8; 4]) -> Publishing {
     let sources = vec![Ipv4Cidr::new(Ipv4Address(source), 32).unwrap()];
     match protocol {
         IpProtocol::Tcp => Publishing {
-            tcp_ports: vec![port],
+            tcp: Served::Ports(vec![port]),
             tcp_sources: sources,
             ..Publishing::default()
         },
         _ => Publishing {
-            udp_ports: vec![port],
+            udp: Served::Ports(vec![port]),
             udp_sources: sources,
             ..Publishing::default()
         },
@@ -4420,10 +4420,40 @@ fn publishing(protocol: IpProtocol, port: u16, source: [u8; 4]) -> Publishing {
 }
 
 #[test]
+fn publishing_without_a_device_leaves_the_buffer_budget_for_guest_connections() {
+    let mut publishing = publishing(IpProtocol::Tcp, 80, HOST_GATEWAY_IPV4_ADDRESS.octets());
+    publishing.tcp = Served::All;
+    let test = Test::with(
+        None,
+        &BrokerCoreLimits::DEFAULT,
+        publishing,
+        &SocketPolicy::guest_network(),
+    );
+    let _listener = listener(&test, address([0; 4], 80), 4);
+    test.provider.poll();
+    assert_eq!(
+        test.provider.0.stack.lock().sockets.room(),
+        MAX_BUFFER_BYTES
+    );
+}
+
+#[test]
 fn a_published_port_serves_its_sources_clients() {
+    check_tcp_ingress(false);
+}
+
+#[test]
+fn direct_tcp_serves_only_admitted_clients_and_never_loopback_listeners() {
+    check_tcp_ingress(true);
+}
+
+fn check_tcp_ingress(direct: bool) {
     let wire: &'static Wire = Box::leak(Box::default());
     let gateway = HOST_GATEWAY_IPV4_ADDRESS.octets();
-    let publishing = publishing(IpProtocol::Tcp, 80, gateway);
+    let mut publishing = publishing(IpProtocol::Tcp, 80, gateway);
+    if direct {
+        publishing.tcp = Served::All;
+    }
     let policy = SocketPolicy::guest_network();
     let test = Test::with(Some(wire), &BrokerCoreLimits::DEFAULT, publishing, &policy);
     let mut host = Host::new(wire, &test.clock);
@@ -4431,14 +4461,16 @@ fn a_published_port_serves_its_sources_clients() {
     host.interface.update_ip_addrs(|addresses| {
         addresses.push(IpCidr::new(stranger.into(), 24)).unwrap();
     });
-    let _unpublished = listener(&test, address([0, 0, 0, 0], 81), 4);
+    let _other = listener(&test, address([0, 0, 0, 0], 81), 4);
+    let _loopback = listener(&test, address([127, 0, 0, 1], 82), 4);
     let (server, listener) = listener(&test, address([0, 0, 0, 0], 80), 4);
     // A client of another source, or of a port not published, is reset; one right after another
     // finds the port listening.
     let clients = [
         (stranger, 80, false),
         (HOST_GATEWAY_IPV4_ADDRESS, 80, true),
-        (HOST_GATEWAY_IPV4_ADDRESS, 81, false),
+        (HOST_GATEWAY_IPV4_ADDRESS, 81, direct),
+        (HOST_GATEWAY_IPV4_ADDRESS, 82, false),
     ]
     .map(|(source, port, served)| {
         let mut client = tcp::Socket::new(
@@ -4447,7 +4479,11 @@ fn a_published_port_serves_its_sources_clients() {
         );
         let guest = SocketAddrV4::new(GUEST_IPV4_ADDRESS, port);
         client
-            .connect(host.interface.context(), guest, (source, 40000 + port))
+            .connect(
+                host.interface.context(),
+                guest,
+                (source, 40000u16.wrapping_add(port)),
+            )
             .unwrap();
         (host.sockets.add(client), served)
     });
@@ -4489,7 +4525,7 @@ fn a_published_udp_port_takes_its_sources_datagrams_and_may_answer_them() {
     let wire: &'static Wire = Box::leak(Box::default());
     let gateway = HOST_GATEWAY_IPV4_ADDRESS.octets();
     let publishing = Publishing {
-        udp_ports: (1..=u16::MAX).collect(),
+        udp: Served::Ports((1..=u16::MAX).collect()),
         udp_sources: vec![Ipv4Cidr::new(Ipv4Address(gateway), 32).unwrap()],
         ..Publishing::default()
     };
@@ -4554,6 +4590,56 @@ fn a_published_udp_port_takes_its_sources_datagrams_and_may_answer_them() {
         send(address(gateway, 5354)),
         Ok(SocketOutcome::Failed(SocketError::PolicyDenied))
     );
+}
+
+#[test]
+fn direct_udp_distinguishes_a_bind_to_zero_from_an_implicit_bind() {
+    let wire: &'static Wire = Box::leak(Box::default());
+    let publishing = Publishing {
+        udp: Served::All,
+        udp_sources: vec![
+            Ipv4Cidr::new(Ipv4Address(HOST_GATEWAY_IPV4_ADDRESS.octets()), 32).unwrap(),
+        ],
+        ..Publishing::default()
+    };
+    let test = Test::with(
+        Some(wire),
+        &BrokerCoreLimits::DEFAULT,
+        publishing,
+        &anywhere(),
+    );
+    let process = test.process();
+    let server = test.socket(&process, SocketType::Datagram);
+    let client = test.socket(&process, SocketType::Datagram);
+    let SocketOutcome::Completed(bound) =
+        core_socket::bind(&process, server, address([0; 4], 0)).unwrap()
+    else {
+        panic!("bind failed")
+    };
+    send_to_host(&process, client, 53, b"query");
+    let automatic = core_socket::status(&process, client)
+        .unwrap()
+        .local_address
+        .unwrap();
+    let allowed = SocketAddrV4::new(HOST_GATEWAY_IPV4_ADDRESS, 5353);
+    let denied = address([10, 0, 2, 2], 5353);
+    for (source, port) in [
+        (denied, bound.port()),
+        (allowed, automatic.port()),
+        (allowed, bound.port()),
+    ] {
+        let destination = SocketAddrV4::new(GUEST_IPV4_ADDRESS, port);
+        wire.to_guest
+            .lock()
+            .push_back(udp_frame(wire, source, destination, b"request"));
+        test.provider.poll();
+    }
+    let receive = |socket| receive_data_from(&process, socket, 100, ReceiveFromFlags::NONE);
+    let SocketOutcome::Completed(request) = receive(server).unwrap() else {
+        panic!("no request");
+    };
+    assert_eq!(request.source_address, allowed);
+    assert_eq!(receive(client), Err(BrokerError::WouldBlock));
 }
 
 /// A TCP segment without data from `source` to the guest's `port`, as the host would send it.
@@ -4637,8 +4723,8 @@ fn published_listener(
 ) -> (Test, Arc<BrokerProcess>, ObjectHandle) {
     let host = vec![Ipv4Cidr::new(Ipv4Address(HOST_GATEWAY_IPV4_ADDRESS.octets()), 32).unwrap()];
     let publishing = Publishing {
-        tcp_ports: vec![80],
-        udp_ports: vec![53],
+        tcp: Served::Ports(vec![80]),
+        udp: Served::Ports(vec![53]),
         tcp_sources: host.clone(),
         udp_sources: host,
     };
