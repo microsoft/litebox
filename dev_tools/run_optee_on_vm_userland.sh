@@ -3,7 +3,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT license.
 
-# Run OP-TEE TAs from litebox_runner_optee_on_linux_userland/tests under QEMU
+# Run dev_tools/build_optee_fixtures.sh first. Test the OP-TEE TAs under QEMU
 # or Cloud Hypervisor (VMM) with stacked runners: litebox_runner_vm_kernel as
 # the guest kernel and litebox_runner_optee_on_vm_userland as a ring-3 process
 # per TA instance. ldelf and each TA are syscall-rewritten ahead of time
@@ -68,6 +68,7 @@ while getopts "t:urvh" opt; do
     esac
 done
 [[ ${#tas[@]} -gt 0 ]] || mapfile -t tas < <(default_tas "$VM_TESTS_DIR")
+ldelf=$(optee_elf ldelf)
 
 # The userland runner has its own target directory.
 KERNEL="$(target_dir "$KERNEL_DIR")/x86_64-unknown-none/$profile/litebox_runner_vm_kernel"
@@ -149,11 +150,11 @@ for ta in "${tas[@]}"; do
     fi
     mkdir -p "$WORK/$ta/tas"
     cp "$USERLAND" "$WORK/$ta/runner.elf"
-    prepare "$TESTS_DIR/ldelf.elf" "$WORK/$ta/ldelf.elf"
+    prepare "$ldelf" "$WORK/$ta/ldelf.elf"
     files=(runner.elf ldelf.elf)
     for t in "${test_tas[@]}"; do
-        [[ -f "$TESTS_DIR/$t.elf" ]] || { echo "error: no TA $TESTS_DIR/$t.elf" >&2; exit 2; }
-        prepare "$TESTS_DIR/$t.elf" "$WORK/$ta/tas/$t.elf"
+        ta_elf=$(optee_elf "$t")
+        prepare "$ta_elf" "$WORK/$ta/tas/$t.elf"
         files+=("tas/$t.elf")
     done
     if [[ $ta != *@default && -f "$cmds" ]]; then

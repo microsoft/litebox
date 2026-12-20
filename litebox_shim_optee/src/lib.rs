@@ -2033,8 +2033,9 @@ mod dynamic_ta_tests {
     };
     use zerocopy::IntoBytes;
 
-    const HELLO_TA: &[u8] =
-        include_bytes!("../../litebox_runner_optee_on_linux_userland/tests/hello-ta.elf");
+    fn test_ta() -> Vec<u8> {
+        include_bytes!("../../litebox_runner_optee_on_linux_userland/tests/kmpp-ta.elf").to_vec()
+    }
 
     /// SplitMix64: deterministic, as the tests need only well-distributed bits
     /// for a throwaway key, not secrecy (and test platforms have no CRNG).
@@ -2070,20 +2071,21 @@ mod dynamic_ta_tests {
 
     #[test]
     fn raw_elf_requires_unsigned_feature_and_matching_uuid() {
-        let uuid = litebox_common_optee::parse_ta_head(HELLO_TA).unwrap().uuid;
+        let elf = test_ta();
+        let uuid = litebox_common_optee::parse_ta_head(&elf).unwrap().uuid;
         for cert in [&[][..], b"invalid certificate".as_slice()] {
             let shim = crate::syscalls::tests::shim_builder()
                 .with_ta_signing_cert(cert)
                 .build();
             assert!(
                 shim.0
-                    .verify_dynamic_ta(&TeeUuid::NIL, HELLO_TA.to_vec())
+                    .verify_dynamic_ta(&TeeUuid::NIL, elf.clone())
                     .is_none()
             );
-            let ta = shim.0.verify_dynamic_ta(&uuid, HELLO_TA.to_vec());
+            let ta = shim.0.verify_dynamic_ta(&uuid, elf.clone());
             if cfg!(feature = "allow-unsigned-dynamic-ta") {
                 let ta = ta.unwrap();
-                assert_eq!(&*ta.elf, HELLO_TA);
+                assert_eq!(&*ta.elf, elf);
                 assert_eq!(ta.ta_svn, 0);
             } else {
                 assert!(ta.is_none());
@@ -2094,9 +2096,10 @@ mod dynamic_ta_tests {
     #[test]
     fn rejects_malformed_signed_container() {
         let shim = crate::syscalls::tests::shim_builder().build();
-        let uuid = litebox_common_optee::parse_ta_head(HELLO_TA).unwrap().uuid;
+        let elf = test_ta();
+        let uuid = litebox_common_optee::parse_ta_head(&elf).unwrap().uuid;
         let mut signed_like = SHDR_MAGIC.to_le_bytes().to_vec();
-        signed_like.extend_from_slice(HELLO_TA);
+        signed_like.extend_from_slice(&elf);
         assert!(shim.0.verify_dynamic_ta(&uuid, signed_like).is_none());
     }
 
@@ -2119,12 +2122,13 @@ mod dynamic_ta_tests {
         .build_with_rng(&mut rng)
         .unwrap();
         let cert = Box::leak(certificate.to_der().unwrap().into_boxed_slice());
-        let uuid = litebox_common_optee::parse_ta_head(HELLO_TA).unwrap().uuid;
+        let elf = test_ta();
+        let uuid = litebox_common_optee::parse_ta_head(&elf).unwrap().uuid;
         let svn = 7u32;
         let header = Shdr {
             magic: SHDR_MAGIC,
             img_type: SHDR_BOOTSTRAP_TA,
-            img_size: u32::try_from(HELLO_TA.len()).unwrap(),
+            img_size: u32::try_from(elf.len()).unwrap(),
             algo: TEE_ALG_RSASSA_PKCS1_PSS_MGF1_SHA256,
             hash_size: 32,
             sig_size: u16::try_from(private_key.size()).unwrap(),
@@ -2133,7 +2137,7 @@ mod dynamic_ta_tests {
         hasher.update(header.as_bytes());
         hasher.update(uuid.to_bytes());
         hasher.update(svn.to_le_bytes());
-        hasher.update(HELLO_TA);
+        hasher.update(&elf);
         let digest = hasher.finalize();
         let signature = private_key
             .sign_with_rng(&mut rng, rsa::Pss::new::<Sha256>(), &digest)
@@ -2143,7 +2147,7 @@ mod dynamic_ta_tests {
         signed_ta.extend_from_slice(&signature);
         signed_ta.extend_from_slice(&uuid.to_bytes());
         signed_ta.extend_from_slice(&svn.to_le_bytes());
-        signed_ta.extend_from_slice(HELLO_TA);
+        signed_ta.extend_from_slice(&elf);
 
         for missing_or_invalid_cert in [&[][..], b"invalid certificate".as_slice()] {
             let shim = crate::syscalls::tests::shim_builder()
@@ -2164,12 +2168,12 @@ mod dynamic_ta_tests {
         assert!(shim.0.verify_dynamic_ta(&uuid, signed_ta.clone()).is_none());
         signed_ta[sig_offset] ^= 1;
         let ta = shim.0.verify_dynamic_ta(&uuid, signed_ta.clone()).unwrap();
-        assert_eq!(&*ta.elf, HELLO_TA);
+        assert_eq!(&*ta.elf, elf);
         assert_eq!(ta.ta_svn, svn);
         // The signed header stays in front of the ELF.
         assert!(matches!(&ta.elf, TaImage::Dynamic { bin, .. } if *bin == signed_ta));
         assert_eq!(
-            shim.0.verify_dynamic_ta(&uuid, HELLO_TA.to_vec()).is_some(),
+            shim.0.verify_dynamic_ta(&uuid, elf).is_some(),
             cfg!(feature = "allow-unsigned-dynamic-ta")
         );
     }

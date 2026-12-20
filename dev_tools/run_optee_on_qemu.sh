@@ -3,7 +3,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT license.
 
-# Run the OP-TEE TAs in litebox_runner_optee_on_linux_userland/tests under
+# Run dev_tools/build_optee_fixtures.sh first. Test the OP-TEE TAs under
 # QEMU with litebox_runner_optee_on_qemu. Each TA is packed with ldelf and its
 # *-cmds.json into a tar passed as the initrd.
 #
@@ -49,6 +49,7 @@ while getopts "t:rvh" opt; do
     esac
 done
 [[ ${#tas[@]} -gt 0 ]] || mapfile -t tas < <(default_tas "$TESTS_DIR")
+ldelf=$(optee_elf ldelf)
 
 KERNEL="$(target_dir "$RUNNER_DIR")/x86_64-unknown-none/$profile/litebox_runner_optee_on_qemu"
 
@@ -64,10 +65,10 @@ describe_vm
 
 for ta in "${tas[@]}"; do
     name=${ta%@default}
-    [[ -f "$TESTS_DIR/$name.elf" ]] || { echo "error: no TA $TESTS_DIR/$name.elf" >&2; exit 2; }
+    ta_elf=$(optee_elf "$name")
     mkdir -p "$WORK/$ta"
-    cp "$TESTS_DIR/ldelf.elf" "$WORK/$ta/ldelf.elf"
-    cp "$TESTS_DIR/$name.elf" "$WORK/$ta/ta.elf"
+    cp "$ldelf" "$WORK/$ta/ldelf.elf"
+    cp "$ta_elf" "$WORK/$ta/ta.elf"
     files=(ldelf.elf ta.elf)
     if [[ $ta != *@default && -f "$TESTS_DIR/$name-cmds.json" ]]; then
         cp "$TESTS_DIR/$name-cmds.json" "$WORK/$ta/cmds.json"

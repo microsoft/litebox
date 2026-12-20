@@ -94,6 +94,22 @@ build_guest_service_and_client() {
     (cd "$REPO_DIR" && $CARGO_BUILD "$@" -p guest_service_test_client)
 }
 
+# KMPP and local TAs live alongside their command files.
+optee_elf() {
+    local file="$TESTS_DIR/$1.elf" hint=''
+    case $1 in
+        ldelf|aes-ta|random-ta|hello-ta|hello3seg-ta)
+            file="$REPO_DIR/target/optee-fixtures/$1.elf"
+            hint='; run dev_tools/build_optee_fixtures.sh'
+            ;;
+    esac
+    if [[ ! -f $file ]]; then
+        echo "error: missing $file$hint" >&2
+        return 1
+    fi
+    echo "$file"
+}
+
 # Every TA with a *-cmds.json in the given directories, plus hello-ta@default.
 default_tas() {
     local dir f

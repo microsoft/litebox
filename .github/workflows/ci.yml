@@ -22,12 +22,34 @@ env:
   NEXTEST_VERSION: 0.9.152
 
 jobs:
+  build_optee_fixtures:
+    name: Build OP-TEE test fixtures
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./dev_tools/build_optee_fixtures.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: optee-fixtures
+          path: target/optee-fixtures
+          if-no-files-found: error
+          retention-days: 30
+
   build_and_test:
     name: Build and Test
+    needs: build_optee_fixtures
+    # Fail required checks rather than skipping them if the fixture build fails.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     env:
       RUSTFLAGS: -Dwarnings
     steps:
+      - &check-optee-fixtures
+        name: Check OP-TEE fixture build result
+        if: needs.build_optee_fixtures.result != 'success'
+        run: exit 1
       - name: Check out repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Use Node.js
@@ -52,6 +74,12 @@ jobs:
         with:
           shared-key: linux-x86_64-stable
           save-if: false
+      - &download-optee-fixtures
+        name: Download OP-TEE test fixtures
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: optee-fixtures
+          path: target/optee-fixtures
       - run: ./.github/tools/github_actions_run_cargo fmt
       - run: |
           ./.github/tools/github_actions_run_cargo clippy --all-targets --all-features --workspace --exclude litebox_runner_lvbs --exclude litebox_runner_optee_on_qemu --exclude litebox_runner_optee_on_vm_userland --exclude litebox_runner_linux_on_vm_userland --exclude litebox_runner_vm_kernel --exclude litebox_runner_snp --exclude litebox_runner_optee_on_linux_userland --exclude litebox_runner_linux_on_macos_userland --exclude litebox_runner_magnetar
@@ -216,6 +244,8 @@ jobs:
 
   test_vmm_optee_and_shim:
     name: Build and Test OP-TEE and containerd shim on VMMs (KVM)
+    needs: build_optee_fixtures
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -226,6 +256,7 @@ jobs:
       PASST_VERSION: 2026_10_02.cba3570
       PASST_COMMIT: cba357068dc586e7540971eb40bb56c5e62c4de1
     steps:
+      - *check-optee-fixtures
       - name: Check out repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Rust
@@ -297,6 +328,7 @@ jobs:
           make -C ~/passt passt passt.avx2
       - name: Put passt on the PATH
         run: echo "$HOME/passt" >> "$GITHUB_PATH"
+      - *download-optee-fixtures
       - name: Run OP-TEE TAs in a QEMU VM (KVM)
         # Also builds the runner.
         run: |
@@ -351,6 +383,8 @@ jobs:
 
   test_vmm_cloud_hypervisor:
     name: Build and Test on Cloud Hypervisor (KVM)
+    needs: build_optee_fixtures
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -358,6 +392,7 @@ jobs:
       CLOUD_HYPERVISOR_VERSION: v54.1
       CLOUD_HYPERVISOR_SHA256: f9ffb9646783233d1f0fb09e77db1fca66499d1041e63bc011b90683c0d49933
     steps:
+      - *check-optee-fixtures
       - name: Check out repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Rust
@@ -390,6 +425,7 @@ jobs:
           echo "$CLOUD_HYPERVISOR_SHA256  $HOME/cloud-hypervisor/cloud-hypervisor" | sha256sum -c -
           chmod +x ~/cloud-hypervisor/cloud-hypervisor
           echo "$HOME/cloud-hypervisor" >> "$GITHUB_PATH"
+      - *download-optee-fixtures
       - name: Run Linux programs, with the userland runner's C tests, and OP-TEE TAs in a Cloud Hypervisor VM with stacked runners on 2 CPUs
         # TIMEOUT: the hosted test's one boot takes some 70s.
         run: |

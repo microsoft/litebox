@@ -40,13 +40,28 @@ fn run(name: &str) {
         broker_path.display()
     );
 
-    // Create a temporary directory for the hooked binaries
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/optee-fixtures");
+    let ldelf_input = fixtures.join("ldelf.elf");
+    let ta_input = match name {
+        "aes-ta" | "random-ta" | "hello-ta" | "hello3seg-ta" => {
+            fixtures.join(format!("{name}.elf"))
+        }
+        _ => PathBuf::from(format!("tests/{name}.elf")),
+    };
+    for input in [&ldelf_input, &ta_input] {
+        if !input.is_file() {
+            let hint = if input.starts_with(&fixtures) {
+                "; run dev_tools/build_optee_fixtures.sh"
+            } else {
+                ""
+            };
+            panic!("missing {}{hint}", input.display());
+        }
+    }
+
     let temp_dir = std::env::temp_dir().join(format!("litebox_test_{name}_{}", std::process::id()));
     std::fs::create_dir_all(&temp_dir).expect("Failed to create temp directory");
-
-    let ldelf_input = PathBuf::from("tests/ldelf.elf");
     let ldelf_hooked = temp_dir.join("ldelf.elf.hooked");
-    let ta_input = PathBuf::from(format!("tests/{name}.elf"));
     let ta_hooked = temp_dir.join(format!("{name}.elf.hooked"));
 
     // Generate hooked binaries on the fly
