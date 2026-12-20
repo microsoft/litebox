@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Delegate the common ancestor needed to migrate the guardian, not the host hierarchy.
+set -euo pipefail
+export LITEBOX_TEST_CGROUP="/litebox-test-$$"
+dir=/sys/fs/cgroup$LITEBOX_TEST_CGROUP
+sudo mkdir "$dir" "$dir/step"
+# A failed attempt can leave empty leaves behind even if a retry passes.
+trap 'find "$dir" -depth -type d -exec sudo rmdir -- {} +' EXIT
+sudo chown "$(id -u):$(id -g)" "$dir" "$dir/cgroup.procs" "$dir/cgroup.subtree_control"
+echo '+cpu +memory +pids' >"$dir/cgroup.subtree_control"
+(
+    pid=$BASHPID
+    echo "$pid" | sudo tee "$dir/step/cgroup.procs" >/dev/null
+    exec "$@"
+)

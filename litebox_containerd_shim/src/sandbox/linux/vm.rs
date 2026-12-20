@@ -113,6 +113,9 @@ pub fn check(vmm: Vmm, plan: &Plan) -> Result<()> {
     Ok(())
 }
 
+/// Host memory for the VMM, page tables and device daemons besides guest RAM.
+pub(super) const VMM_OVERHEAD_MIB: u64 = 256;
+
 /// The guest's vsock CID, local to its VM.
 const GUEST_CID: &str = "3";
 

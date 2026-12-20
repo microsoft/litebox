@@ -5,6 +5,7 @@
 //! daemon, in the container's network namespace; LiteBox's Linux runner; and containerd's root
 //! file system, [`mount`]ed.
 
+mod cgroup;
 mod guardian;
 mod mount;
 mod vm;
@@ -642,17 +643,16 @@ impl Tree {
     }
 }
 
-/// Unmounts a dead daemon's root file system. A failure is only reported: without the bundle's
-/// lock, it may follow a successful unmount.
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "the platforms' contract: Windows' can fail"
-)]
+/// Cgroup errors leave state for retry. Unmount errors may follow a successful unmount
+/// without the bundle lock, so they are only reported.
 pub fn remove_leftovers(state: &StateDir, bundle: &Path) -> std::result::Result<(), String> {
-    if state.lock.is_some()
-        && let Err(error) = RootMount::unmount_leftovers(bundle)
-    {
-        crate::report(format!("{error:?}"));
+    if state.lock.is_some() {
+        if let Err(error) = RootMount::unmount_leftovers(bundle) {
+            crate::report(format!("{error:?}"));
+        }
+        state
+            .cleanup_cgroup()
+            .map_err(|err| format!("cannot remove cgroup: {err}"))?;
     }
     Ok(())
 }
@@ -667,6 +667,11 @@ impl DnsSource for Network {
 impl Broker {
     /// Fails if the broker of `backend` cannot run `plan`.
     pub fn check(backend: Backend, plan: &Plan) -> Result<()> {
+        if plan.cgroup.is_some() {
+            cgroup::check().map_err(|err| {
+                crate::error(crate::ttrpc::Code::FAILED_PRECONDITION, err.to_string())
+            })?;
+        }
         match backend {
             Backend::Userland => Ok(()),
             Backend::Vm(vmm) => vm::check(vmm, plan),
@@ -691,6 +696,7 @@ impl Broker {
         // The child's own link to the daemon's executable, which it can follow after `setresuid`.
         let mut command = Command::new("/proc/self/exe");
         let mut attachment = None;
+        let mut ram = None;
         match backend {
             Backend::Userland => {
                 // Runners of another user cannot follow the guardian's `/proc/<pid>/fd`: they get
@@ -745,7 +751,7 @@ impl Broker {
                     guardian::send_tap(&lifeline, &device.tap).map_err(failed)?;
                     attachment = Some(device);
                 }
-                vm::guardian_arguments(
+                ram = Some(vm::guardian_arguments(
                     vmm,
                     &mut command,
                     state,
@@ -753,7 +759,7 @@ impl Broker {
                     binds,
                     plan,
                     attachment.as_ref(),
-                )?;
+                )?);
             }
         }
         let (stderr, stderr_end) = io::pipe().map_err(failed)?;
@@ -795,10 +801,16 @@ impl Broker {
         } else {
             None
         };
+        let procs = cgroup::create(state, plan, ram)?;
         // SAFETY: only system calls on borrowed or owned descriptors and data prepared before
         // fork. NEWNET does not unshare the file descriptor table.
         unsafe {
             command.pre_exec(move || {
+                if let Some(procs) = &procs
+                    && libc::write(procs.as_raw_fd(), c"0".as_ptr().cast(), 1) < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
                 // Before the privilege drop: both need `CAP_SYS_ADMIN`. Call setns directly:
                 // rustix's libc backend can use dlsym, which may take a lock after fork.
                 if let Some(joined) = &joined
