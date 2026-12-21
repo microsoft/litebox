@@ -199,11 +199,11 @@ impl Udp {
             return false;
         };
         let port = binding.local_address().port();
-        // A port the broker chose is a client's, as on the userland broker.
-        self.external.is_some()
-            && !binding.is_automatic()
-            && publishing.udp_ports.contains(&port)
-            && admits(&publishing.udp_sources, source)
+        let served = match &publishing.udp {
+            super::Served::All => !binding.is_implicit(),
+            super::Served::Ports(ports) => !binding.is_automatic() && ports.contains(&port),
+        };
+        self.external.is_some() && served && admits(&publishing.udp_sources, source)
     }
 
     /// Whether the guest datagrams sent to `destination` are this socket's.

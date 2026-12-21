@@ -61,7 +61,9 @@
 //!   [`litebox_broker_core::MAX_DESTINATION_RULES`] a protocol.
 //! - `publish tcp|udp PORT` publishes the guest port `PORT` to the network
 //!   device's clients, as the userland broker's `--publish` does a host
-//!   port's; the VMM forwards a host port to it.
+//!   port's; the VMM forwards a host port to it. On a directly attached
+//!   network, `*` in place of `PORT` serves all TCP listeners or explicitly
+//!   bound UDP sockets, still subject to `ingress`.
 //! - `ingress tcp|udp CIDR`, as the userland broker's `--allow-tcp-source`
 //!   and `--allow-udp-source`, admits the published ports' clients from
 //!   `CIDR`, as the network device shows them.

@@ -295,6 +295,7 @@ fn guest_binding_namespaces_support_exact_and_wildcard_guest_addresses() {
             local_address: private,
             transport: GuestTransport::Tcp,
             automatic: false,
+            implicit: false,
         }
         .source_address_for_destination(external),
         Some(private)
