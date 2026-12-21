@@ -10,7 +10,11 @@
 //! `litebox_broker_vm_kernel`'s docs). Directory binds, which need mount privilege, are served by
 //! one `virtiofsd` (see [`share`]); `virtiofsd` runs without its sandbox, which needs user
 //! namespaces, as the broker's user.
-//! The VMM forwards each published host endpoint to its guest port through its NAT. So a UDP port
+//!
+//! For direct attachment, the VMM inherits the TAP (see [`network`]) and the
+//! kernel reads the pod's IPv4 configuration from the payload's `network` file.
+//!
+//! Otherwise the VMM forwards each published host endpoint through its NAT. So a UDP port
 //! is published only at a host IP, as replies from the unspecified one would leave from another IP
 //! than the client sent to; TCP clients on loopback addresses other than 127.0.0.1 also appear as
 //! 10.0.2.1, and UDP ones do through passt, but QEMU passes them on as they are, a source that the
@@ -26,6 +30,7 @@
 //! this executable, on the `PATH`, or in `/usr/libexec`, where distributions install `virtiofsd`.
 
 mod cloud_hypervisor;
+pub(super) mod network;
 mod qemu;
 mod share;
 
@@ -151,16 +156,19 @@ fn cpus(requested: Option<u32>, host: usize) -> usize {
         .clamp(1, host.clamp(1, MAX_CPUS))
 }
 
+enum NetworkDevice<'a> {
+    None,
+    Nat(&'a [Publish]),
+    Tap(&'a network::Attachment),
+}
+
 /// What the VMM runs (see [`guardian_arguments`]).
 struct Vm<'a> {
     state: &'a StateDir,
     kernel: PathBuf,
     memory_mib: u64,
     cpus: usize,
-    /// Whether the guest has a network device: with a nonempty `policy` only.
-    network: bool,
-    /// The ports the VMM forwards.
-    publish: &'a [Publish],
+    network: NetworkDevice<'a>,
     /// The share's `virtiofsd`'s socket, with directory binds.
     share: Option<PathBuf>,
 }
@@ -175,6 +183,7 @@ pub fn guardian_arguments(
     archive: File,
     binds: &[Bind],
     plan: &Plan,
+    attachment: Option<&network::Attachment>,
 ) -> Result<u64> {
     // TODO: serve binds live, and file binds through the share too: they are copies in the root
     // archive.
@@ -187,13 +196,28 @@ pub fn guardian_arguments(
         )));
     }
     let runner = program("LITEBOX_VM_RUNNER", RUNNER);
-    let policy = policy(&plan.egress, &plan.publish, &plan.ingress);
+    let mut policy = policy(&plan.egress, &plan.publish, &plan.ingress);
+    let network = match attachment {
+        Some(link) => {
+            policy.push_str("publish tcp *\npublish udp *\n");
+            NetworkDevice::Tap(link)
+        }
+        None if policy.is_empty() => NetworkDevice::None,
+        None => NetworkDevice::Nat(&plan.publish),
+    };
     let kernel_binds = if binds.is_empty() {
         Vec::new()
     } else {
         share::mount(state, binds)?
     };
-    let payload_size = pack_payload(state, archive, &runner, policy.as_bytes(), &kernel_binds)?;
+    let payload_size = pack_payload(
+        state,
+        archive,
+        &runner,
+        policy.as_bytes(),
+        &kernel_binds,
+        attachment.map(|a| a.network.as_bytes()),
+    )?;
     let host_cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
     let vm = Vm {
         state,
@@ -203,8 +227,7 @@ pub fn guardian_arguments(
         // `setup`).
         memory_mib: memory_mib(plan.resources.memory, payload_size),
         cpus: cpus(plan.resources.cpus, host_cpus),
-        network: !policy.is_empty(),
-        publish: &plan.publish,
+        network,
         share: (!binds.is_empty()).then(|| state.device_socket("virtiofs")),
     };
     command.env("PATH", search_path()?);
@@ -285,6 +308,7 @@ fn pack_payload(
     runner: &Path,
     policy: &[u8],
     binds: &[u8],
+    network: Option<&[u8]>,
 ) -> Result<u64> {
     let path = state.payload();
     let failed = |error: io::Error| internal(format!("cannot write {}: {error}", path.display()));
@@ -316,7 +340,10 @@ fn pack_payload(
             .len();
         append_file(&mut writer, name, Box::new(file), size).map_err(failed)?;
     }
-    for (name, content) in [("policy", policy), ("binds", binds)] {
+    for (name, content) in [("policy", policy), ("binds", binds)]
+        .into_iter()
+        .chain(network.map(|text| ("network", text)))
+    {
         let size = u64::try_from(content.len()).expect("small");
         append_file(&mut writer, name, Box::new(content), size).map_err(failed)?;
     }
@@ -377,7 +404,7 @@ mod tests {
         std::fs::write(&secret, "secret").unwrap();
         std::fs::remove_file(state.archive()).unwrap();
         std::os::unix::fs::symlink(&secret, state.archive()).unwrap();
-        pack_payload(&state, archive, &runner, b"", b"").unwrap();
+        pack_payload(&state, archive, &runner, b"", b"", None).unwrap();
         let payload = std::fs::read(state.payload()).unwrap();
         let holds = |bytes: &[u8]| payload.windows(bytes.len()).any(|window| window == bytes);
         assert!(holds(b"archive") && holds(b"RUNNER") && !holds(b"secret"));
@@ -393,7 +420,7 @@ mod tests {
         let victim = dir.path().join("victim");
         std::fs::write(&victim, "victim").unwrap();
         std::os::unix::fs::symlink(&victim, state.payload()).unwrap();
-        assert!(pack_payload(&state, archive, &runner, b"", b"").is_err());
+        assert!(pack_payload(&state, archive, &runner, b"", b"", None).is_err());
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "victim");
     }
 

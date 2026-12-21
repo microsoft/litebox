@@ -5,9 +5,9 @@
 //! guardian's, bridges its vsock device. QEMU is `qemu-system-x86_64` unless `LITEBOX_QEMU` names
 //! it; the daemon is next to this executable unless `LITEBOX_VHOST_DEVICE_VSOCK` names it.
 //!
-//! With a nonempty `policy`, guest sockets reach QEMU's user network, which NATs them, as far as
+//! Without a pod TAP, a nonempty `policy` enables QEMU's user network, which NATs sockets as far as
 //! the egress rules let them (see [`Egress`](crate::spec::Egress)), and forwards the published
-//! ports (`hostfwd`); without, the VM has no network device. QEMU's NAT keeps
+//! ports (`hostfwd`). QEMU's NAT keeps
 //! one destination per guest UDP port, the last: an unconnected UDP socket that sends to 10.0.2.1
 //! or 10.0.2.3 and to other destinations may lose the replies of those it sent to earlier. It
 //! reports no ICMP errors: a connected guest UDP socket gets no `ECONNREFUSED`, and a datagram that
@@ -20,8 +20,8 @@ use std::process::Command;
 
 use litebox_broker_core::socket::GUEST_IPV4_ADDRESS;
 
-use super::super::guardian::DEVICE_FD;
-use super::{GUEST_CID, SHARE_TAG, Vm};
+use super::super::guardian::{DEVICE_FD, TAP_FD};
+use super::{GUEST_CID, NetworkDevice, SHARE_TAG, Vm};
 use crate::sandbox::program;
 
 const QEMU: &str = "qemu-system-x86_64";
@@ -62,20 +62,33 @@ pub(super) fn command(command: &mut Command, vm: &Vm) {
         .args(["-device", "virtio-serial-pci,id=vs0,disable-legacy=on"])
         .args(["-chardev", "file,id=con0,path=/proc/self/fd/2"])
         .args(["-device", "virtconsole,chardev=con0,bus=vs0.0"]);
-    // TODO: a NAT that keeps each UDP flow (passt, or a TAP device) (see the module's docs).
-    if vm.network {
-        let mut netdev = String::from("user,id=n0,net=10.0.2.0/24,host=10.0.2.1,ipv6=off");
-        for rule in vm.publish {
-            let (protocol, host, guest_port) = (rule.protocol, rule.host, rule.guest_port);
-            write!(
-                netdev,
-                ",hostfwd={protocol}:{host}-{GUEST_IPV4_ADDRESS}:{guest_port}"
-            )
-            .expect("a `String` takes it");
+    match vm.network {
+        NetworkDevice::None => {}
+        NetworkDevice::Tap(link) => {
+            command
+                .arg("-netdev")
+                .arg(format!("tap,id=n0,fd={TAP_FD}"))
+                .arg("-device")
+                .arg(format!(
+                    "virtio-net-pci,netdev=n0,disable-legacy=on,mac={},host_mtu={}",
+                    link.mac, link.mtu
+                ));
         }
-        command
-            .args(["-netdev", &netdev])
-            .args(["-device", "virtio-net-pci,netdev=n0,disable-legacy=on"]);
+        // TODO: a NAT that keeps each UDP flow (see the module's docs).
+        NetworkDevice::Nat(publish) => {
+            let mut netdev = String::from("user,id=n0,net=10.0.2.0/24,host=10.0.2.1,ipv6=off");
+            for rule in publish {
+                let (protocol, host, guest_port) = (rule.protocol, rule.host, rule.guest_port);
+                write!(
+                    netdev,
+                    ",hostfwd={protocol}:{host}-{GUEST_IPV4_ADDRESS}:{guest_port}"
+                )
+                .expect("a `String` takes it");
+            }
+            command
+                .args(["-netdev", &netdev])
+                .args(["-device", "virtio-net-pci,netdev=n0,disable-legacy=on"]);
+        }
     }
     if let Some(socket) = &vm.share {
         let mut chardev = OsString::from("socket,id=fs,path=");

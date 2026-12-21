@@ -33,6 +33,12 @@ tar = { version = "0.4", default-features = false }
 tar-core = { version = "0.1", default-features = false }
 url = "2.5.8"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+netlink-packet-core = "0.9.0"
+netlink-packet-route = "0.34.0"
+netlink-sys = "0.9.0"
+serde = { version = "1", features = ["derive"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2.177", default-features = false }
 signal-hook = "0.3.18"

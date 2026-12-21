@@ -25,7 +25,6 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 
-use litebox_broker_core::socket::SocketAddressing;
 use serde_json::{Value, json};
 use windows_sys::Win32::Foundation::{ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, WIN32_ERROR};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -46,7 +45,7 @@ use super::{
     stable_name,
 };
 use crate::rootfs::{Dns, DnsSource};
-use crate::spec::{Bind, Guid, Network, Plan};
+use crate::spec::{Bind, Guid, Network, NetworkMode, Plan};
 use crate::{Backend, Result, internal};
 
 const RUNNER: &str = "litebox_runner_linux_on_windows_userland.exe";
@@ -469,14 +468,14 @@ impl DnsSource for Network {
 /// The broker's network, read once for a Create, so that what Create decides from it holds for the
 /// broker.
 pub struct BrokerNetwork {
-    addressing: SocketAddressing,
+    pub mode: NetworkMode,
 }
 
 impl BrokerNetwork {
     /// Reads `network` for the broker. An HCN namespace is the container's own (or its pod's)
     /// unless it is the host's default, which is the host's network, as the daemon's namespace is
     /// on Linux. Without a namespace, the container has no network.
-    pub fn open(_: Backend, network: &Network) -> Result<Self> {
+    pub fn open(_: Backend, network: &Network, _: bool) -> Result<Self> {
         let own = match *network {
             Network::Hcn(namespace) => !hcn::is_host_default(namespace).map_err(|error| {
                 crate::error(
@@ -486,18 +485,12 @@ impl BrokerNetwork {
             })?,
             Network::Daemon | Network::Join(_) | Network::New => false,
         };
-        let addressing = if own {
-            SocketAddressing::Host
+        let mode = if own {
+            NetworkMode::Host
         } else {
-            SocketAddressing::Isolated
+            NetworkMode::Isolated
         };
-        Ok(Self { addressing })
-    }
-
-    /// How the broker addresses guest sockets: as the namespace's own in a namespace of the
-    /// container's own, else in a private network.
-    pub fn addressing(&self) -> SocketAddressing {
-        self.addressing
+        Ok(Self { mode })
     }
 }
 
@@ -548,7 +541,7 @@ impl Broker {
             _ => None,
         };
         let mut arguments = Vec::new();
-        if opened.addressing == SocketAddressing::Host {
+        if opened.mode == NetworkMode::Host {
             // Guest sockets are the namespace's, at the addresses and ports the guests bind, so
             // its port mappings (WinNAT's) reach guest servers.
             arguments.extend(["--network", "host"].map(OsString::from));

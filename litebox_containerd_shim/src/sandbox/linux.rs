@@ -23,7 +23,6 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use litebox_broker_core::socket::SocketAddressing;
 use litebox_guest_service_protocol::VOLUMES;
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
 use rustix::thread::{Gid, Uid, UnshareFlags};
@@ -35,7 +34,7 @@ use super::{
     log_lines, program, stable_name,
 };
 use crate::rootfs::{Dns, DnsSource, check_below};
-use crate::spec::{Bind, Network, Plan};
+use crate::spec::{Bind, Network, NetworkMode, Plan};
 use crate::{Result, internal, unsupported};
 
 /// The installed name of LiteBox's Linux runner, which the broker runs once per guest process.
@@ -128,12 +127,12 @@ pub struct BrokerNetwork {
     /// Whether it is the container's own: a new one, or a joined one other than the daemon's.
     /// Joined by path, the daemon's is still the daemon's, whose sysctls runc refuses.
     own: bool,
-    addressing: SocketAddressing,
+    pub mode: NetworkMode,
 }
 
 impl BrokerNetwork {
     /// Opens the namespace of `network` for the broker of `backend`.
-    pub fn open(backend: Backend, network: &Network) -> Result<Self> {
+    pub fn open(backend: Backend, network: &Network, pod: bool) -> Result<Self> {
         let joined = match network {
             Network::Join(path) => Some(open_network_namespace(path).map_err(|error| {
                 crate::error(
@@ -152,21 +151,12 @@ impl BrokerNetwork {
             })?,
             None => *network == Network::New,
         };
-        let addressing = match backend {
-            Backend::Userland if own => SocketAddressing::Host,
-            Backend::Userland | Backend::Vm(_) => SocketAddressing::Isolated,
+        let mode = match backend {
+            Backend::Userland if own => NetworkMode::Host,
+            Backend::Vm(_) if pod && own && joined.is_some() => NetworkMode::Direct,
+            Backend::Userland | Backend::Vm(_) => NetworkMode::Isolated,
         };
-        Ok(Self {
-            joined,
-            own,
-            addressing,
-        })
-    }
-
-    /// How the broker addresses guest sockets: as the namespace's own for the userland backend in
-    /// a namespace of the container's own, else in a private network.
-    pub fn addressing(&self) -> SocketAddressing {
-        self.addressing
+        Ok(Self { joined, own, mode })
     }
 }
 
@@ -639,9 +629,14 @@ pub struct Tree {
     lifeline: UnixStream,
     /// Whether connections through the bridge may start (see `vm::VSOCK_STARTED`).
     vsock_started: Arc<AtomicBool>,
+    attachment: Mutex<Option<vm::network::Attachment>>,
 }
 
 impl Tree {
+    pub(super) fn detach(&self) {
+        self.attachment.lock().expect("lock poisoned").take();
+    }
+
     pub(super) fn bridge_open(&self) -> bool {
         self.vsock_started.load(Ordering::Relaxed)
     }
@@ -691,13 +686,11 @@ impl Broker {
     ) -> Result<Self> {
         let failed = |error: io::Error| internal(format!("cannot start the broker: {error}"));
         let network = &plan.network;
-        let BrokerNetwork {
-            joined,
-            own,
-            addressing,
-        } = opened;
+        let BrokerNetwork { joined, own, mode } = opened;
+        let (lifeline, guardian_socket) = UnixStream::pair().map_err(failed)?;
         // The child's own link to the daemon's executable, which it can follow after `setresuid`.
         let mut command = Command::new("/proc/self/exe");
+        let mut attachment = None;
         match backend {
             Backend::Userland => {
                 // Runners of another user cannot follow the guardian's `/proc/<pid>/fd`: they get
@@ -723,7 +716,7 @@ impl Broker {
                 if let Deprivileged::Runners(uid, gid) = state.deprivileged {
                     command.arg("--runner-user").arg(format!("{uid}:{gid}"));
                 }
-                if addressing == SocketAddressing::Host {
+                if mode == NetworkMode::Host {
                     // Guest sockets are the namespace's, at the addresses and ports the guests
                     // bind, so its port mappings (Docker's, CNI's) reach guest servers.
                     command.args(["--network", "host"]);
@@ -741,10 +734,28 @@ impl Broker {
             }
             Backend::Vm(vmm) => {
                 command.arg(VM_GUARDIAN_MODE);
-                vm::guardian_arguments(vmm, &mut command, state, archive, binds, plan)?;
+                if mode == NetworkMode::Direct {
+                    let namespace = joined
+                        .as_ref()
+                        .ok_or_else(|| internal("direct VM needs a pod network namespace"))?;
+                    let device = vm::network::Attachment::new(namespace).map_err(|error| {
+                        internal(format!("cannot attach the VM to the pod network: {error}"))
+                    })?;
+                    command.args(["tap", "--"]);
+                    guardian::send_tap(&lifeline, &device.tap).map_err(failed)?;
+                    attachment = Some(device);
+                }
+                vm::guardian_arguments(
+                    vmm,
+                    &mut command,
+                    state,
+                    archive,
+                    binds,
+                    plan,
+                    attachment.as_ref(),
+                )?;
             }
         }
-        let (lifeline, guardian_socket) = UnixStream::pair().map_err(failed)?;
         let (stderr, stderr_end) = io::pipe().map_err(failed)?;
         if let (Backend::Vm(_), Deprivileged::Broker(uid, gid)) = (backend, state.deprivileged) {
             vm::give_stderr(&stderr_end, uid, gid).map_err(failed)?;
@@ -854,9 +865,16 @@ impl Broker {
                 Err(rustix::io::Errno::INTR)
             ) {}
             let _ = rustix::process::kill_process_group(group, Signal::KILL);
-            let status = guardian.wait();
+            // Serialize releasing the PID with stop's last check before signaling the group.
+            // waitid above has already observed the exit without reaping it.
+            let status = {
+                let mut done = reaper.ended.lock().expect("lock poisoned");
+                let status = guardian.wait();
+                *done = true;
+                reaper.changed.notify_all();
+                status
+            };
             log::info!("the broker exited: {status:?}");
-            reaper.set();
             // After `ended`, which callers wait for while they hold the shim's locks.
             exited();
         });
@@ -869,6 +887,7 @@ impl Broker {
                 guardian: group,
                 lifeline,
                 vsock_started,
+                attachment: Mutex::new(attachment),
             },
         };
         (&broker.tree.lifeline)
@@ -891,8 +910,13 @@ impl Broker {
     pub fn stop(&self) {
         let _ = self.tree.lifeline.shutdown(Shutdown::Both);
         if !self.wait(STOP_TIMEOUT) {
-            log::error!("the broker's guardian did not exit in time; killing its group");
+            let done = self.ended.ended.lock().expect("lock poisoned");
+            if *done {
+                return;
+            }
             let _ = rustix::process::kill_process_group(self.tree.guardian, Signal::KILL);
+            drop(done);
+            log::error!("the broker's guardian did not exit in time; killing its group");
             self.wait(STOP_TIMEOUT);
         }
     }

@@ -620,6 +620,7 @@ struct Ended {
 }
 
 impl Ended {
+    #[cfg(windows)]
     fn set(&self) {
         *self.ended.lock().expect("lock poisoned") = true;
         self.changed.notify_all();
@@ -635,6 +636,15 @@ impl Ended {
 }
 
 impl Broker {
+    /// Before `poststop` on failed creation or the last container's deletion. Other references
+    /// to the broker may outlive the hook, but the pod's network redirect must not.
+    pub fn teardown(&self, state: &StateDir) {
+        self.stop();
+        #[cfg(target_os = "linux")]
+        self.tree.detach();
+        state.clear();
+    }
+
     /// The host PID of the broker, or of the VM's VMM, which containerd knows as the pid of every
     /// process.
     pub fn pid(&self) -> u32 {

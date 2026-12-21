@@ -242,6 +242,7 @@ on_both_backends! {
         a_vm_that_boots_late_starts;
     vm only as root: with_litebox_user_the_vm_runs_as_that_user,
         as_root_a_vm_takes_back_a_state_directory_another_user_owns,
+        as_root_a_pod_serves_its_own_ip_without_publishing_ports,
 }
 
 /// containerd runs a runtime type's shim by the type's name, and checks the name the shim reports.
@@ -948,6 +949,122 @@ fn as_root_guest_sockets_are_those_of_the_container_s_own_network_namespace() {
     assert_eq!(hello, "hello");
     assert_eq!(shim.wait(""), 0);
     shim.finish(broker);
+}
+
+/// A veth pair stands in for a pod link. The gateway doesn't own its advertised address:
+/// even a neighbor in the pod's /24 is reached through a permanent neighbor entry.
+fn as_root_a_pod_serves_its_own_ip_without_publishing_ports(backend: Backend) {
+    let namespace = || {
+        let holder = Command::new("unshare")
+            .args(["--net", "cat"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_until("network namespace", || {
+            std::fs::read_to_string(format!("/proc/{}/comm", holder.id())).unwrap() == "cat\n"
+        });
+        holder
+    };
+    let run = |pid: u32, script: &str| {
+        assert!(
+            Command::new("nsenter")
+                .args(["-t", &pid.to_string(), "-n", "sh", "-ec", script])
+                .status()
+                .unwrap()
+                .success(),
+            "{script}"
+        );
+    };
+    let mut pod = namespace();
+    let mut gateway = namespace();
+    run(
+        pod.id(),
+        &format!(
+            "ip link add eth0 type veth peer name gw netns {}; \
+         ip link set eth0 up; ip addr add 10.244.1.9/24 dev eth0 noprefixroute; \
+         ip route add 169.254.1.1 dev eth0; ip route add default via 169.254.1.1 mtu 1450; \
+         ip neigh add 169.254.1.1 lladdr 02:00:00:00:00:01 nud permanent dev eth0",
+            gateway.id()
+        ),
+    );
+    run(
+        gateway.id(),
+        "ip link set gw address 02:00:00:00:00:01 up; ip addr add 10.244.1.1/24 dev gw",
+    );
+    let mut shim = Shim::launch_as(
+        backend,
+        &process(&["guest", "serve"]),
+        &[
+            ("LITEBOX_USER", "4242:4243"),
+            ("LITEBOX_PASST", "/no-passt"),
+        ],
+        0o022,
+    );
+    let path = format!("/proc/{}/ns/net", pod.id());
+    shim.configure(|spec| {
+        spec["linux"] = serde_json::json!({"namespaces": [{"type": "network", "path": path}]});
+        spec["annotations"] =
+            serde_json::json!({SANDBOX_ID: "c", "io.litebox.ingress.tcp": "10.244.1.1/32"});
+    });
+    // An existing CNI qdisc must survive a failed attachment.
+    run(pod.id(), "tc qdisc add dev eth0 clsact");
+    let error = shim.create().unwrap_err();
+    assert!(
+        error.to_string().contains("cannot add ingress qdisc"),
+        "{error}"
+    );
+    run(
+        pod.id(),
+        "tc qdisc show dev eth0 | grep -q clsact; tc qdisc del dev eth0 clsact",
+    );
+    // A failure after attachment must leave the interface usable for a retry.
+    let kernel = shim.path(backend.broker_program());
+    let target = std::fs::read_link(&kernel).unwrap();
+    std::fs::remove_file(&kernel).unwrap();
+    let error = shim.create().unwrap_err();
+    assert!(error.to_string().contains("VM kernel"), "{error}");
+    std::os::unix::fs::symlink(target, kernel).unwrap();
+    let check = r#"
+        taps=$(ip -o link show type tun)
+        qdiscs=$(tc qdisc show dev eth0)
+        test -z "$taps"
+        case "$qdiscs" in *ingress*) exit 1;; esac
+        echo clean >> "$1"
+    "#;
+    shim.configure(|spec| {
+        spec["hooks"] = serde_json::json!({
+            "createRuntime": [{"path": "/bin/false"}],
+            "poststop": [{"path": "/usr/bin/nsenter", "args": [
+                "nsenter", "-t", pod.id().to_string(), "-n", "sh", "-ec", check, "sh", shim.path("poststop")
+            ]}]
+        });
+    });
+    let error = shim.create().unwrap_err();
+    assert!(error.to_string().contains("createRuntime"), "{error}");
+    assert_eq!(shim.output("poststop"), "clean\n");
+    shim.configure(|spec| spec["hooks"]["createRuntime"] = serde_json::json!([]));
+    let broker = shim.create().unwrap();
+    run(pod.id(), "ip -o link show dev lbxtap | grep -q 'mtu 1500 '");
+    shim.start("").unwrap();
+    shim.wait_output("c.out", "listening\n");
+    let net = File::open(format!("/proc/{}/ns/net", gateway.id())).unwrap();
+    let hello = std::thread::spawn(move || {
+        move_into_link_name_space(net.as_fd(), Some(LinkNameSpaceType::Network)).unwrap();
+        let stream =
+            std::net::TcpStream::connect_timeout(&"10.244.1.9:80".parse().unwrap(), TIMEOUT)
+                .unwrap();
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        std::io::read_to_string(stream).unwrap()
+    })
+    .join()
+    .unwrap();
+    assert_eq!(hello, "hello");
+    assert_eq!(shim.wait(""), 0);
+    assert!(shim.output("c.out").contains("accepted at 10.244.1.9:80"));
+    shim.finish(broker);
+    assert_eq!(shim.output("poststop"), "clean\nclean\n");
+    pod.wait().unwrap();
+    gateway.wait().unwrap();
 }
 
 /// A CRI pod's application container is on its sandbox's network, here a namespace of the

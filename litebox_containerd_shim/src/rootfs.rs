@@ -23,7 +23,7 @@ use tar_core::builder::{EntryBuilder, ExtensionMode, HeaderBuilder};
 
 #[cfg(unix)]
 use self::directory::Directory;
-use crate::spec::{Bind, SERVED_PATHS};
+use crate::spec::{Bind, NetworkMode, SERVED_PATHS};
 use crate::{Result, internal, invalid, unsupported};
 
 /// The guest user and group, guest root, which own everything in the archive. The guest service
@@ -463,14 +463,14 @@ impl RootFs {
     /// refused ones before the host changes. `dns` gives the guest's `/etc/resolv.conf` unless a
     /// bind supplies one, when it is not looked up (see [`Dns::resolv_conf`]); a file bound there is
     /// rewritten (see [`rewrite_resolv_conf`]). Both keep only the nameservers that guests reach
-    /// with the broker's `addressing` (see [`reachable`]).
+    /// in `network_mode` (see [`reachable`]).
     pub fn build(
         image: &Path,
         guest_service: &Path,
         binds: &[Bind],
         cwd: &str,
         dns: &impl DnsSource,
-        addressing: SocketAddressing,
+        network_mode: NetworkMode,
         writable: WritableBinds,
     ) -> Result<Self> {
         let mut nodes = BTreeMap::new();
@@ -486,9 +486,9 @@ impl RootFs {
         };
         let mut bound = Vec::with_capacity(binds.len());
         for bind in binds {
-            bound.push(fs.bind(bind, addressing, writable)?);
+            bound.push(fs.bind(bind, network_mode, writable)?);
         }
-        fs.set_resolv_conf(&bound, dns, addressing)?;
+        fs.set_resolv_conf(&bound, dns, network_mode)?;
         fs.cwd = fs.resolve(cwd, true)?;
         let covering = (fs.binds.iter())
             .filter(|bind| is_at_or_below(&fs.cwd, &bind.destination))
@@ -595,13 +595,13 @@ impl RootFs {
         &mut self,
         bound: &[String],
         dns: &impl DnsSource,
-        addressing: SocketAddressing,
+        network_mode: NetworkMode,
     ) -> Result<()> {
         let target = self.resolve("/etc/resolv.conf", true);
         if (target.as_ref()).is_ok_and(|target| bound.iter().any(|at| is_at_or_below(target, at))) {
             return Ok(());
         }
-        let Some(content) = dns.dns()?.and_then(|dns| dns.resolv_conf(addressing)) else {
+        let Some(content) = dns.dns()?.and_then(|dns| dns.resolv_conf(network_mode)) else {
             return Ok(());
         };
         let path = self.resolve("/etc/resolv.conf", false)?;
@@ -630,7 +630,7 @@ impl RootFs {
     fn bind(
         &mut self,
         bind: &Bind,
-        addressing: SocketAddressing,
+        network_mode: NetworkMode,
         writable: WritableBinds,
     ) -> Result<String> {
         let at = &bind.destination;
@@ -717,7 +717,7 @@ impl RootFs {
                         Vec::new()
                     }
                 };
-                Source::Data(rewrite_resolv_conf(&content, addressing, fallback))
+                Source::Data(rewrite_resolv_conf(&content, network_mode, fallback))
             } else {
                 Source::Host(bind.source.clone())
             };
@@ -1056,11 +1056,10 @@ pub trait DnsSource {
 }
 
 impl Dns {
-    /// The guest's `/etc/resolv.conf`, with the servers it reaches with the broker's `addressing`
-    /// (see [`reachable`]); `None` if there are none.
-    fn resolv_conf(&self, addressing: SocketAddressing) -> Option<Vec<u8>> {
+    /// The guest's `/etc/resolv.conf`, or `None` if no nameserver is reachable.
+    fn resolv_conf(&self, network_mode: NetworkMode) -> Option<Vec<u8>> {
         let servers: Vec<&IpAddr> = (self.servers.iter())
-            .filter(|server| reachable(**server, addressing, true))
+            .filter(|server| reachable(**server, network_mode, true))
             .collect();
         if servers.is_empty() {
             return None;
@@ -1078,34 +1077,35 @@ impl Dns {
     }
 }
 
-/// Whether guests reach the nameserver `ip`, from a list written for the broker's own network
-/// namespace if `local`, or for another one (such as the daemon's fallback) if not. It must be
-/// IPv4 (guests have no IPv6 yet) and a destination the broker of `addressing` accepts whatever the
-/// egress policy. Loopback and unspecified addresses qualify only for host-addressed guests reading
-/// a `local` list: a private network's loopback is the broker's own, and another namespace's
-/// loopback is not the broker's. Nor does a private network's gateway or guest address (10.0.2.1,
-/// 10.0.2.15) qualify: guests reach the namespace's loopback and themselves there, not the
-/// namespace's hosts at those addresses.
-fn reachable(ip: IpAddr, addressing: SocketAddressing, local: bool) -> bool {
+/// Whether the nameserver is reachable before applying egress policy. Only host mode shares
+/// loopback, and only with a resolver list from the same namespace (`local`). Direct attachment
+/// shares the pod interface but has its own loopback. Unlike isolated mode, it does not reserve
+/// 10.0.2.1 and 10.0.2.15 for the host gateway and guest.
+fn reachable(ip: IpAddr, network_mode: NetworkMode, local: bool) -> bool {
     let IpAddr::V4(ip) = ip else {
         return false;
     };
-    if addressing == SocketAddressing::Isolated
+    if network_mode == NetworkMode::Isolated
         && [HOST_GATEWAY_IPV4_ADDRESS, GUEST_IPV4_ADDRESS].contains(&ip)
     {
         return false;
     }
-    let loopback_reaches = local && addressing == SocketAddressing::Host;
-    (addressing.normalize_destination(SocketAddrV4::new(ip, 53)))
+    let loopback_reaches = local && network_mode == NetworkMode::Host;
+    let broker = if network_mode == NetworkMode::Host {
+        SocketAddressing::Host
+    } else {
+        SocketAddressing::Isolated
+    };
+    (broker.normalize_destination(SocketAddrV4::new(ip, 53)))
         .is_ok_and(|destination| loopback_reaches || !destination.ip().is_loopback())
 }
 
 /// The guest's copy of a bound `resolv.conf`: with only the nameservers that guests reach with the
-/// broker's `addressing` (see [`reachable`]), those of `fallback` (systemd-resolved's list on
+/// broker's network mode (see [`reachable`]), those of `fallback` (systemd-resolved's list on
 /// Linux, for the daemon's namespace) if none is left, and [`IPV4_ONLY`].
 fn rewrite_resolv_conf(
     content: &[u8],
-    addressing: SocketAddressing,
+    network_mode: NetworkMode,
     fallback: impl FnOnce() -> Vec<u8>,
 ) -> Vec<u8> {
     let nameserver = |line: &str| -> Option<IpAddr> {
@@ -1122,7 +1122,7 @@ fn rewrite_resolv_conf(
     let mut kept = 0;
     for line in String::from_utf8_lossy(content).lines() {
         match nameserver(line) {
-            Some(ip) if !reachable(ip, addressing, true) => continue,
+            Some(ip) if !reachable(ip, network_mode, true) => continue,
             // glibc and musl read only the lines that start with the keyword, and musl only those
             // that its 256-byte buffer holds whole.
             Some(_) if line.starts_with("nameserver") && line.len() < 255 => kept += 1,
@@ -1133,7 +1133,7 @@ fn rewrite_resolv_conf(
     }
     if kept == 0 {
         for line in String::from_utf8_lossy(&fallback()).lines() {
-            if nameserver(line).is_some_and(|ip| reachable(ip, addressing, false)) {
+            if nameserver(line).is_some_and(|ip| reachable(ip, network_mode, false)) {
                 rewritten.push_str(line.trim());
                 rewritten.push('\n');
             }
@@ -1235,7 +1235,7 @@ mod tests {
             &[],
             "/bin/work",
             &Network::Daemon,
-            SocketAddressing::Isolated,
+            NetworkMode::Isolated,
             WritableBinds::Taken(None),
         )
         .unwrap();
@@ -1295,7 +1295,7 @@ mod tests {
             &[],
             "/",
             &Network::Daemon,
-            SocketAddressing::Isolated,
+            NetworkMode::Isolated,
             WritableBinds::Taken(None),
         )
         .unwrap();
@@ -1350,7 +1350,7 @@ mod tests {
             &[],
             "/",
             &Network::Daemon,
-            SocketAddressing::Isolated,
+            NetworkMode::Isolated,
             WritableBinds::Taken(None),
         )
         .unwrap();
@@ -1377,7 +1377,7 @@ mod tests {
             &[],
             "/",
             &Network::Daemon,
-            SocketAddressing::Isolated,
+            NetworkMode::Isolated,
             WritableBinds::Taken(None),
         )
         .unwrap();
@@ -1390,7 +1390,7 @@ mod tests {
                 &[],
                 "/",
                 &Network::Daemon,
-                SocketAddressing::Isolated,
+                NetworkMode::Isolated,
                 WritableBinds::Taken(None),
             );
             assert_eq!(code(built), crate::ttrpc::Code::INTERNAL, "{length}");
@@ -1418,7 +1418,7 @@ mod tests {
             &[bind],
             "/",
             &Network::Daemon,
-            SocketAddressing::Isolated,
+            NetworkMode::Isolated,
             WritableBinds::Taken(None),
         )
         .unwrap();
@@ -1467,7 +1467,7 @@ mod tests {
                 &binds,
                 "/data/locked/work",
                 &Network::Daemon,
-                SocketAddressing::Isolated,
+                NetworkMode::Isolated,
                 WritableBinds::Taken(None),
             );
             std::fs::set_permissions(&locked, permissions(0o755)).unwrap();
@@ -1508,7 +1508,7 @@ mod tests {
             &binds,
             "/data/work",
             &Network::Daemon,
-            SocketAddressing::Isolated,
+            NetworkMode::Isolated,
             WritableBinds::Refused("is not supported here"),
         );
         assert_eq!(code(built), crate::ttrpc::Code::UNIMPLEMENTED);
@@ -1546,7 +1546,7 @@ mod tests {
                 &binds,
                 cwd,
                 &Network::Daemon,
-                SocketAddressing::Isolated,
+                NetworkMode::Isolated,
                 writable,
             )
         };
@@ -1586,7 +1586,7 @@ mod tests {
                 &[bind],
                 "/",
                 &Network::Daemon,
-                SocketAddressing::Isolated,
+                NetworkMode::Isolated,
                 WritableBinds::Taken(None),
             );
             assert_eq!(code(built), crate::ttrpc::Code::UNIMPLEMENTED, "{at}");
@@ -1618,7 +1618,7 @@ mod tests {
             &[bind],
             "/",
             &Network::Daemon,
-            SocketAddressing::Isolated,
+            NetworkMode::Isolated,
             WritableBinds::Taken(None),
         )
         .unwrap();
@@ -1660,7 +1660,7 @@ mod tests {
                 &binds,
                 "/",
                 &Network::Daemon,
-                SocketAddressing::Isolated,
+                NetworkMode::Isolated,
                 WritableBinds::Taken(None),
             );
             match expected {
@@ -1699,15 +1699,15 @@ mod tests {
             ),
         ];
         std::fs::write(&image, archive(&image_entries)).unwrap();
-        let isolated = SocketAddressing::Isolated;
-        let resolv_conf = |binds: &[Bind], lookup: Lookup, addressing, output: &str| {
+        let isolated = NetworkMode::Isolated;
+        let resolv_conf = |binds: &[Bind], lookup: Lookup, network_mode, output: &str| {
             let fs = RootFs::build(
                 &image,
                 &guest,
                 binds,
                 "/",
                 &lookup,
-                addressing,
+                network_mode,
                 WritableBinds::Taken(None),
             )
             .unwrap();
@@ -1738,7 +1738,7 @@ mod tests {
         let (_, _, host) = resolv_conf(
             &[],
             Lookup::Given(dns(&given)),
-            SocketAddressing::Host,
+            NetworkMode::Host,
             "host.tar",
         );
         let servers = given.map(|ip| format!("nameserver {ip}\n")).concat();
@@ -1763,7 +1763,7 @@ mod tests {
     #[test]
     fn a_resolv_conf_keeps_the_nameservers_guests_reach() {
         let options = "# Added by the LiteBox shim: IPv4 only, for glibc.\noptions no-aaaa\n";
-        let isolated = SocketAddressing::Isolated;
+        let isolated = NetworkMode::Isolated;
         // A private network's loopback, gateway and guest address are the broker's.
         let kept = rewrite_resolv_conf(
             b"search x\nnameserver 127.0.0.53\nnameserver 10.0.2.1\nnameserver 192.0.2.1\nnameserver 10.0.2.15\n",
@@ -1797,10 +1797,21 @@ mod tests {
                 format!("{ignored}\nnameserver 192.0.2.2 # upstream\n{options}")
             );
         }
+        #[cfg(target_os = "linux")]
+        {
+            let replaced =
+                rewrite_resolv_conf(b"nameserver 127.0.0.53\n", NetworkMode::Direct, || {
+                    b"nameserver 10.0.2.1\nnameserver 10.0.2.15\n".to_vec()
+                });
+            assert_eq!(
+                String::from_utf8(replaced).unwrap(),
+                format!("nameserver 10.0.2.1\nnameserver 10.0.2.15\n{options}")
+            );
+        }
         // Host-addressed guests reach their namespace's loopback, Docker's DNS at 127.0.0.11, say,
         // and 10.0.2.1 there is a host's, but no multicast address, nor the daemon's loopback,
         // which systemd-resolved's list names.
-        let host = SocketAddressing::Host;
+        let host = NetworkMode::Host;
         let kept = rewrite_resolv_conf(
             b"nameserver 127.0.0.11\nnameserver 0.0.0.0\nnameserver 10.0.2.1\nnameserver 224.0.0.1\nnameserver ::1\nnameserver fe80::1%lo\n",
             host,

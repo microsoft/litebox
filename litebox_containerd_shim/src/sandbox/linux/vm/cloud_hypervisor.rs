@@ -2,8 +2,8 @@
 // Licensed under the MIT license.
 
 //! Cloud Hypervisor, with KVM: its own vsock device bridges the guest's vsock sockets to the
-//! bridge's socket, and passt, over vhost-user, is its network device, which forwards the
-//! published ports. They are `cloud-hypervisor` and `passt` unless `LITEBOX_CLOUD_HYPERVISOR` and
+//! bridge's socket. Without a pod TAP, passt forwards published ports over vhost-user.
+//! They are `cloud-hypervisor` and `passt` unless `LITEBOX_CLOUD_HYPERVISOR` and
 //! `LITEBOX_PASST` name them.
 
 use std::ffi::OsString;
@@ -12,7 +12,8 @@ use std::process::Command;
 
 use litebox_broker_core::socket::{GUEST_IPV4_ADDRESS, HOST_GATEWAY_IPV4_ADDRESS};
 
-use super::{GUEST_CID, SHARE_TAG, Vm};
+use super::super::guardian::TAP_FD;
+use super::{GUEST_CID, NetworkDevice, SHARE_TAG, Vm};
 use crate::spec::{Plan, Protocol};
 use crate::{Result, error, invalid};
 
@@ -45,13 +46,13 @@ pub(super) fn check(plan: &Plan) -> Result<()> {
     Ok(())
 }
 
-/// Adds passt, the network device of `vm` if it has one, to the guardian's arguments `command`.
+/// Adds passt to the guardian's arguments `command` for NAT.
 /// passt must be able to sandbox itself in a user namespace and to create its socket in the socket
 /// directory.
 pub(super) fn daemons(command: &mut Command, vm: &Vm) {
-    if !vm.network {
+    let NetworkDevice::Nat(publish) = vm.network else {
         return;
-    }
+    };
     command
         .arg("run")
         .arg(std::env::var_os("LITEBOX_PASST").unwrap_or_else(|| PASST.into()))
@@ -66,7 +67,7 @@ pub(super) fn daemons(command: &mut Command, vm: &Vm) {
         // The guest's addresses are fixed; 10.0.2.1:53 is the namespace's, whatever the host's
         // resolver.
         .args(["--no-dhcp", "--no-ndp", "--no-ra", "--dns", "none"]);
-    for rule in vm.publish {
+    for rule in publish {
         let option = match rule.protocol {
             Protocol::Tcp => "-t",
             Protocol::Udp => "-u",
@@ -105,12 +106,23 @@ pub(super) fn command(command: &mut Command, vm: &Vm) {
         fs.push(socket);
         command.arg("--fs").arg(fs);
     }
-    if vm.network {
-        // passt drops IPv4 fragments: at its MTU, only UDP datagrams over 65,492 bytes are.
-        let mut net = OsString::from(format!(
-            "vhost_user=true,mac={GUEST_MAC},mtu={PASST_MTU},socket="
-        ));
-        net.push(vm.state.device_socket(NET_SOCKET));
-        command.arg("--net").arg(net);
+    match vm.network {
+        NetworkDevice::None => {}
+        NetworkDevice::Tap(link) => {
+            // The TAP already has the pod's MTU. Setting it again needs CAP_NET_ADMIN.
+            command.arg("--net").arg(format!(
+                "fd=[{TAP_FD}],mac={},num_queues=2,\
+                 offload_tso=off,offload_ufo=off,offload_csum=off",
+                link.mac
+            ));
+        }
+        NetworkDevice::Nat(_) => {
+            // passt drops IPv4 fragments: at its MTU, only UDP datagrams over 65,492 bytes are.
+            let mut net = OsString::from(format!(
+                "vhost_user=true,mac={GUEST_MAC},mtu={PASST_MTU},socket="
+            ));
+            net.push(vm.state.device_socket(NET_SOCKET));
+            command.arg("--net").arg(net);
+        }
     }
 }
