@@ -231,8 +231,7 @@ fn test_fchown_through_broker_mount() {
     );
 }
 
-/// A held directory from the read-only lower layer, once its entry and then itself are removed,
-/// must not bring back the entry the lower layer still holds.
+/// A removed held directory must not bring back entries the lower layer still holds.
 #[test]
 #[cfg(target_os = "linux")]
 fn test_held_lower_directory_removal() {
@@ -248,6 +247,7 @@ fn test_held_lower_directory_removal() {
             // Under a staged parent, since the guest does not own `/`.
             std::fs::create_dir_all(root.join("held/lower")).unwrap();
             std::fs::write(root.join("held/lower/entry"), b"").unwrap();
+            std::fs::write(root.join("held/lower/target"), b"").unwrap();
         })
         .output();
     assert!(String::from_utf8_lossy(&output).contains("held lower directory ok"));

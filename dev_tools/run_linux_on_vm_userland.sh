@@ -577,8 +577,9 @@ if [[ $hosted -ne 0 ]]; then
     # For held_lower_dir.c.
     mkdir -p "$WORK/held/held/lower"
     : >"$WORK/held/held/lower/entry"
+    : >"$WORK/held/held/lower/target"
     tar --format=ustar --owner=1000 --group=1000 --no-recursion -rf "$WORK/rootfs.tar" \
-        -C "$WORK/held" held held/lower held/lower/entry
+        -C "$WORK/held" held held/lower held/lower/entry held/lower/target
     # For pod_rootfs.c: a container's root file system, on its own with litebox.pod_archive=1.
     pod=run/containers/a/rootfs
     mkdir -p "$WORK/pod/$pod/etc" "$WORK/pod/$pod/data"

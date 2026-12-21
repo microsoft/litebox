@@ -91,6 +91,14 @@ int main(int argc, char **argv) {
             _exit(0);
         }
         TEST_ASSERT(reap(child, 1) == 0, "child failed");
+        TEST_ASSERT(unlink(renamed) == 0, "unlink running executable");
+        struct stat st;
+        TEST_ASSERT(stat("/proc/self/exe", &st) == 0 && st.st_nlink == 0,
+                    "unlinked executable has no links");
+        int fd = open("/proc/self/exe", O_RDONLY);
+        TEST_ASSERT(fd >= 0, "reopen unlinked executable");
+        TEST_ASSERT(fstat(fd, &st) == 0 && st.st_nlink == 0, "reopened executable has no links");
+        TEST_ASSERT(close(fd) == 0, "close reopened executable");
         return 0;
     }
     ssize_t length = readlink("/proc/self/exe", original, sizeof original - 1);

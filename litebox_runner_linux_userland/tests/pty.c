@@ -142,6 +142,9 @@ int main(void) {
     assert(read(manager, &byte, 1) == -1 && errno == EAGAIN);
 
     // Closing the manager hangs up the subsidiary and removes its name.
+    int path = open(name, O_PATH);
+    assert(path >= 0);
+    assert(fstat(path, &status) == 0 && status.st_nlink == 1);
     close(manager);
     assert((poll_events(subsidiary) & (POLLIN | POLLHUP)) == (POLLIN | POLLHUP));
     assert(read(subsidiary, &byte, 1) == 0);
@@ -149,7 +152,13 @@ int main(void) {
     assert(tcgetattr(subsidiary, &attributes) == -1 && errno == EIO);
     assert(stat(name, &status) == -1 && errno == ENOENT);
     assert(!listed(name + strlen("/dev/pts/")));
+    assert(fstat(subsidiary, &status) == 0 && status.st_nlink == 0);
     close(subsidiary);
+    int next = posix_openpt(O_RDWR | O_NOCTTY);
+    assert(next >= 0);
+    assert(fstat(path, &status) == 0 && status.st_nlink == 0);
+    close(next);
+    close(path);
 
     puts("pty ok");
     return 0;

@@ -44,6 +44,7 @@ fn stat_conversions_preserve_optional_signed_timestamps() {
                 ino: 42,
                 rdev: None,
             },
+            link_count: 3,
             blksize: 4096,
             times,
         };
@@ -60,6 +61,8 @@ fn stat_conversions_preserve_optional_signed_timestamps() {
         }
 
         let statx = Statx::try_from(status).unwrap();
+        assert_eq!({ stat.st_nlink }, 3);
+        assert_eq!(statx.stx_nlink, 3);
         assert_eq!(
             statx.stx_mask,
             if times.is_some() {

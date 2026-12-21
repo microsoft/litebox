@@ -1328,6 +1328,7 @@ fn response_codec_round_trips_all_variants() {
                 ino: 0,
                 rdev: None
             },
+            link_count: 1,
             blksize: 4096,
             times: None,
         })),
@@ -1440,6 +1441,7 @@ fn response_codec_round_trips_all_variants() {
                 ino: 0,
                 rdev: None
             },
+            link_count: 1,
             blksize: 4096,
             times: None,
         })),
@@ -1483,6 +1485,7 @@ fn response_codec_round_trips_all_variants() {
                 ino: u64::MAX,
                 rdev: Some(NonZeroU64::MAX)
             },
+            link_count: u64::MAX,
             blksize: u64::MAX,
             times: Some(FileTimestamps {
                 accessed: FileTimestamp {
@@ -1512,6 +1515,7 @@ fn response_codec_round_trips_all_variants() {
                 ino: u64::MAX,
                 rdev: Some(NonZeroU64::MAX)
             },
+            link_count: 1,
             blksize: u64::MAX,
             times: None,
         })),
@@ -1688,7 +1692,7 @@ fn response_codec_round_trips_all_variants() {
             Err(WireError::WrongMessagePhase)
         );
     }
-    assert_eq!(maximum_encoded_size, 100);
+    assert_eq!(maximum_encoded_size, 1 + BrokerResponse::MAX_SIZE);
 }
 
 #[test]
@@ -2240,6 +2244,7 @@ fn decode_rejects_invalid_file_status_times() {
             ino: 2,
             rdev: None,
         },
+        link_count: 1,
         blksize: 4096,
         times,
     };
@@ -2377,6 +2382,7 @@ fn decode_rejects_malformed_fs_response_frames() {
                 ino: 7,
                 rdev: None,
             },
+            link_count: 1,
             blksize: 4096,
             times: None,
         })),

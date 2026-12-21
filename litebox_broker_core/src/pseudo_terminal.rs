@@ -144,6 +144,10 @@ impl PseudoTerminal {
         self.state.lock()
     }
 
+    pub(crate) fn manager_open(&self) -> bool {
+        self.lock().manager_open
+    }
+
     /// Opens a file on the subsidiary. Fails if the manager has closed, or
     /// with [`OpenError::Io`] if the subsidiary is locked.
     pub(crate) fn open_subsidiary(self: &Arc<Self>) -> Result<SubsidiaryFile, OpenError> {
@@ -477,8 +481,7 @@ impl PseudoTerminals {
     /// The pair whose subsidiary `index` names, unless its manager has closed.
     pub(crate) fn get(&self, index: u32) -> Option<Arc<PseudoTerminal>> {
         let pair = self.0.lock().get(usize::try_from(index).ok()?)?.upgrade()?;
-        let manager_open = pair.lock().manager_open;
-        manager_open.then_some(pair)
+        pair.manager_open().then_some(pair)
     }
 
     /// The indices naming subsidiaries whose managers are open, in order.
@@ -487,7 +490,7 @@ impl PseudoTerminals {
         let pairs: Vec<_> = self.0.lock().iter().filter_map(Weak::upgrade).collect();
         pairs
             .into_iter()
-            .filter(|pair| pair.lock().manager_open)
+            .filter(|pair| pair.manager_open())
             .map(|pair| pair.index)
             .collect()
     }

@@ -8,7 +8,7 @@
 //! each pair's subsidiary.
 
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
 use litebox_broker_protocol::readiness::ReadinessFlags;
@@ -117,6 +117,7 @@ impl Device {
                 owner: UserInfo::ROOT,
                 times: None,
                 node_info: devices.stdio_inode,
+                link_count: 1,
                 blksize: STDIO_BLOCK_SIZE,
             },
             Device::Tty => FileStatus {
@@ -126,6 +127,7 @@ impl Device {
                 owner: UserInfo::ROOT,
                 times: None,
                 node_info: devices.tty_inode,
+                link_count: 1,
                 blksize: STDIO_BLOCK_SIZE,
             },
             Device::Null => FileStatus {
@@ -135,6 +137,7 @@ impl Device {
                 owner: UserInfo::ROOT,
                 times: None,
                 node_info: devices.null_inode,
+                link_count: 1,
                 blksize: NULL_BLOCK_SIZE,
             },
             Device::URandom => FileStatus {
@@ -144,6 +147,7 @@ impl Device {
                 owner: UserInfo::ROOT,
                 times: None,
                 node_info: devices.urandom_inode,
+                link_count: 1,
                 blksize: URANDOM_BLOCK_SIZE,
             },
             Device::Ptmx => FileStatus {
@@ -153,6 +157,7 @@ impl Device {
                 owner: UserInfo::ROOT,
                 times: None,
                 node_info: devices.ptmx_inode,
+                link_count: 1,
                 blksize: STDIO_BLOCK_SIZE,
             },
         }
@@ -240,7 +245,7 @@ impl Devices {
         self.pseudo_terminals.get(pts_index(name)?)
     }
 
-    fn subsidiary_status(&self, index: u32) -> FileStatus {
+    fn subsidiary_status(&self, index: u32, linked: bool) -> FileStatus {
         FileStatus {
             file_type: FileType::CharacterDevice,
             mode: Mode::RUSR | Mode::WUSR | Mode::WGRP,
@@ -252,6 +257,7 @@ impl Devices {
                 ino: self.first_pts_ino + u64::from(index),
                 rdev: Some(pts_rdev(index)),
             },
+            link_count: u64::from(linked),
             blksize: STDIO_BLOCK_SIZE,
         }
     }
@@ -301,22 +307,22 @@ enum DeviceFile {
     Device(Device),
     /// The manager of a pair that opening `ptmx` created.
     Manager(Arc<ManagerFile>),
-    /// The subsidiary named by `index`, open unless `file` is `None`, for a
-    /// path-only handle.
     Subsidiary {
         index: u32,
-        file: Option<Arc<SubsidiaryFile>>,
+        file: Arc<SubsidiaryFile>,
+    },
+    SubsidiaryPath {
+        index: u32,
+        pair: Weak<PseudoTerminal>,
     },
 }
 
 impl DeviceFile {
     fn terminal(&self) -> Option<Arc<dyn TerminalEndpoint>> {
         match self {
-            DeviceFile::Device(_) => None,
+            DeviceFile::Device(_) | DeviceFile::SubsidiaryPath { .. } => None,
             DeviceFile::Manager(file) => Some(file.endpoint().clone()),
-            DeviceFile::Subsidiary { file, .. } => file
-                .as_ref()
-                .map(|file| file.endpoint().clone() as Arc<dyn TerminalEndpoint>),
+            DeviceFile::Subsidiary { file, .. } => Some(file.endpoint().clone()),
         }
     }
 }
@@ -468,6 +474,17 @@ impl Backend for Devices {
         })
     }
 
+    fn lookup_at(
+        &self,
+        caller: Caller<'_>,
+        dir: &ResolvedDir<'_>,
+        name: &str,
+    ) -> Result<Option<DirEntry>, WalkError> {
+        let parent =
+            ResolvedDir::from_typed::<Self>(*dir.get_typed::<Self>(), PermissionCheck::ByBackend);
+        super::backend::lookup_by_resolution(self, caller, parent, name)
+    }
+
     fn check_search_permission(&self, _dir: &ResolvedDir<'_>) -> Result<(), WalkError> {
         // Device directories are searchable by everyone.
         Ok(())
@@ -484,14 +501,16 @@ impl Backend for Devices {
                 DeviceFile::Manager(Arc::new(self.pseudo_terminals.open_manager()?))
             }
             DeviceResolvedTarget::Device(device) => DeviceFile::Device(device),
-            DeviceResolvedTarget::Subsidiary { index, pair } => {
-                let file = if path_only {
-                    None
-                } else {
-                    Some(Arc::new(pair.open_subsidiary()?))
-                };
-                DeviceFile::Subsidiary { index, file }
+            DeviceResolvedTarget::Subsidiary { index, pair } if path_only => {
+                DeviceFile::SubsidiaryPath {
+                    index,
+                    pair: Arc::downgrade(&pair),
+                }
             }
+            DeviceResolvedTarget::Subsidiary { index, pair } => DeviceFile::Subsidiary {
+                index,
+                file: Arc::new(pair.open_subsidiary()?),
+            },
         };
         let item = FileHandle::from_typed::<Self>(DeviceFileHandle(file));
 
@@ -514,10 +533,7 @@ impl Backend for Devices {
         }
         let target = match &file.get_typed::<Self>().0 {
             DeviceFile::Device(device) => DeviceResolvedTarget::Device(*device),
-            DeviceFile::Subsidiary {
-                index,
-                file: Some(file),
-            } => DeviceResolvedTarget::Subsidiary {
+            DeviceFile::Subsidiary { index, file } => DeviceResolvedTarget::Subsidiary {
                 index: *index,
                 pair: Arc::clone(file.endpoint()),
             },
@@ -560,7 +576,7 @@ impl Backend for Devices {
                 .map(|index| DirEntry {
                     name: index.to_string(),
                     file_type: FileType::CharacterDevice,
-                    ino_info: Some(self.subsidiary_status(index).node_info),
+                    ino_info: Some(self.subsidiary_status(index, true).node_info),
                 })
                 .collect(),
         })
@@ -658,6 +674,7 @@ impl Backend for Devices {
                 Device::Stdin | Device::Stdout | Device::Stderr | Device::Tty | Device::Ptmx,
             )
             | DeviceFile::Manager(_)
+            | DeviceFile::SubsidiaryPath { .. }
             | DeviceFile::Subsidiary { .. } => SeekBehavior::NonSeekable,
         }
     }
@@ -686,20 +703,30 @@ impl Backend for Devices {
             HandleRef::File(h) => Ok(match &h.get_typed::<Self>().0 {
                 DeviceFile::Device(device) => device.file_status(self),
                 DeviceFile::Manager(_) => Device::Ptmx.file_status(self),
-                DeviceFile::Subsidiary { index, .. } => self.subsidiary_status(*index),
+                DeviceFile::Subsidiary { index, file } => {
+                    self.subsidiary_status(*index, file.endpoint().manager_open())
+                }
+                DeviceFile::SubsidiaryPath { index, pair } => {
+                    self.subsidiary_status(*index, pair.upgrade().is_some_and(|p| p.manager_open()))
+                }
             }),
-            HandleRef::Dir(h) => Ok(FileStatus {
-                file_type: FileType::Directory,
-                mode: Mode::RWXU | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH,
-                size: super::DEFAULT_DIRECTORY_SIZE,
-                owner: UserInfo::ROOT,
-                times: None,
-                node_info: match h.get_typed::<Self>() {
-                    DeviceDirHandle::Root => self.root_inode,
-                    DeviceDirHandle::Pts => self.pts_inode,
-                },
-                blksize: super::DEFAULT_DIRECTORY_SIZE,
-            }),
+            HandleRef::Dir(h) => {
+                let (node_info, link_count) = match h.get_typed::<Self>() {
+                    // The root's only subdirectory, `pts`, adds a third link via `pts/..`.
+                    DeviceDirHandle::Root => (self.root_inode, 3),
+                    DeviceDirHandle::Pts => (self.pts_inode, 2),
+                };
+                Ok(FileStatus {
+                    file_type: FileType::Directory,
+                    mode: Mode::RWXU | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH,
+                    size: super::DEFAULT_DIRECTORY_SIZE,
+                    owner: UserInfo::ROOT,
+                    times: None,
+                    node_info,
+                    link_count,
+                    blksize: super::DEFAULT_DIRECTORY_SIZE,
+                })
+            }
         }
     }
 
@@ -711,7 +738,9 @@ impl Backend for Devices {
         match target {
             ResolvedTarget::File(h) => Ok(match &h.get_typed::<Self>().0 {
                 DeviceResolvedTarget::Device(device) => device.file_status(self),
-                DeviceResolvedTarget::Subsidiary { index, .. } => self.subsidiary_status(*index),
+                DeviceResolvedTarget::Subsidiary { index, pair } => {
+                    self.subsidiary_status(*index, pair.manager_open())
+                }
             }),
             ResolvedTarget::Dir(h) => self.status(
                 caller,

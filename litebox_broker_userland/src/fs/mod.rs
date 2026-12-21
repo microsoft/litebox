@@ -460,7 +460,7 @@ fn status_from_metadata(
     node_info: NodeInfo,
 ) -> std::io::Result<FileStatus> {
     let file_type = host_file_type(metadata)?;
-    let (mode, owner, blksize) = {
+    let (mode, owner, blksize, link_count) = {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt as _;
@@ -472,6 +472,7 @@ fn status_from_metadata(
                 Mode::from_u32_bits_truncate(metadata.mode()),
                 owner,
                 metadata.blksize(),
+                metadata.nlink(),
             )
         }
         #[cfg(windows)]
@@ -495,7 +496,7 @@ fn status_from_metadata(
             litebox_util_log::debug!(
                 "reporting a 4096-byte block size because Windows reports none"
             );
-            (mode, UserInfo::ROOT, 4096)
+            (mode, UserInfo::ROOT, 4096, 1)
         }
     };
     Ok(FileStatus {
@@ -504,6 +505,7 @@ fn status_from_metadata(
         size: metadata.len(),
         owner,
         node_info,
+        link_count,
         blksize,
         times: Some(timestamps_from_metadata(metadata)?),
     })
@@ -716,6 +718,14 @@ impl LocalFs {
         Ok(Located {
             location,
             file_type,
+        })
+    }
+
+    fn dir_entry(&self, name: &str, metadata: &fs::Metadata, path: &Path) -> Option<DirEntry> {
+        Some(DirEntry {
+            name: name.to_owned(),
+            file_type: host_file_type(metadata).ok()?,
+            ino_info: Some(self.node(metadata, path)),
         })
     }
 
@@ -1066,6 +1076,24 @@ impl Backend for LocalFs {
         }))
     }
 
+    fn lookup_at(
+        &self,
+        _caller: Caller<'_>,
+        dir: &ResolvedDir<'_>,
+        name: &str,
+    ) -> Result<Option<DirEntry>, WalkError> {
+        guard_path_operations!(self, Err(WalkError::Io));
+        let dir = dir.get_typed::<Self>();
+        self.check_walked_dir(dir, WalkError::Io)?;
+        let location = match dir.location.pin_child(name) {
+            Ok(location) => location,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(walk_error(error)),
+        };
+        let metadata = location.metadata().map_err(walk_error)?;
+        Ok(self.dir_entry(name, &metadata, location.as_ref()))
+    }
+
     fn check_search_permission(&self, dir: &ResolvedDir<'_>) -> Result<(), WalkError> {
         guard_path_operations!(self, Err(WalkError::Io));
         let dir = dir.get_typed::<Self>();
@@ -1195,14 +1223,9 @@ impl Backend for LocalFs {
                 continue;
             };
             // `DirEntry::metadata` does not follow symlinks.
-            let Ok(file_type) = host_file_type(&metadata) else {
-                continue;
-            };
-            result.push(DirEntry {
-                name: text.to_owned(),
-                file_type,
-                ino_info: Some(self.node(&metadata, &entry.path())),
-            });
+            if let Some(entry) = self.dir_entry(text, &metadata, &entry.path()) {
+                result.push(entry);
+            }
         }
         // std's listing (glibc's readdir) reports a removed directory as empty instead of failing,
         // and only an empty directory can be removed.

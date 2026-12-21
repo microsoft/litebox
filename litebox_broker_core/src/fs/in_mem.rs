@@ -68,6 +68,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider> InMem<Platform> {
             return Err(already_exists);
         }
         let file = Arc::new(sync::RwLock::new(FileData {
+            linked: true,
             perms: Permissions {
                 mode: metadata.mode,
                 userinfo: metadata.owner,
@@ -99,6 +100,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider> InMem<Platform> {
                 userinfo: UserInfo::ROOT,
             },
             children: HashMap::default(),
+            subdirs: 0,
             node_info: inode_allocator.next(),
             times: None,
         }));
@@ -247,13 +249,16 @@ impl<Platform: sync::RawSyncPrimitivesProvider> InMem<Platform> {
                         userinfo: owner,
                     },
                     children: HashMap::default(),
+                    subdirs: 0,
                     node_info: self.inode_allocator.next(),
                     times: None,
                 }));
                 dir.children.insert(name.into(), Node::Dir(child));
+                dir.subdirs += 1;
             }
             (None, InitialNode::File { mode, owner, data }) => {
                 let child = Arc::new(sync::RwLock::new(FileData {
+                    linked: true,
                     perms: Permissions {
                         mode,
                         userinfo: owner,
@@ -273,6 +278,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider> InMem<Platform> {
                 },
             ) => {
                 let child = Arc::new(sync::RwLock::new(FileData {
+                    linked: true,
                     perms: Permissions {
                         mode,
                         userinfo: owner,
@@ -635,9 +641,10 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
 
     fn lookup_at(
         &self,
-        dir: &super::backend::DirHandle,
+        _caller: Caller<'_>,
+        dir: &ResolvedDir<'_>,
         name: &str,
-    ) -> Result<Option<DirEntry>, ReadDirError> {
+    ) -> Result<Option<DirEntry>, WalkError> {
         Ok(dir
             .get_typed::<Self>()
             .dir
@@ -728,6 +735,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
                     owner: file.perms.userinfo,
                     times: file.times,
                     node_info: file.node_info,
+                    link_count: u64::from(file.linked),
                     blksize: BLOCK_SIZE,
                 })
             }
@@ -740,6 +748,11 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
                     owner: dir.perms.userinfo,
                     times: dir.times,
                     node_info: dir.node_info,
+                    link_count: if dir.detached_from.is_some() {
+                        0
+                    } else {
+                        2 + dir.subdirs
+                    },
                     blksize: BLOCK_SIZE,
                 })
             }
@@ -842,12 +855,14 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
                 userinfo: metadata.owner,
             },
             children: HashMap::default(),
+            subdirs: 0,
             node_info: self.inode_allocator.next(),
             times: None,
         }));
         parent
             .children
             .insert(name.into(), Node::Dir(child.clone()));
+        parent.subdirs += 1;
         Ok(super::backend::DirHandle::from_typed::<Self>(
             InMemDirHandle {
                 dir: child,
@@ -865,7 +880,8 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
         match parent.children.get(name) {
             None => Err(PathError::NoSuchFileOrDirectory.into()),
             Some(Node::Dir(_)) => Err(UnlinkError::IsADirectory),
-            Some(Node::File(_)) => {
+            Some(Node::File(file)) => {
+                file.write().linked = false;
                 parent.children.remove(name);
                 Ok(())
             }
@@ -886,6 +902,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
                     return Err(RmdirError::NotEmpty);
                 }
                 parent.children.remove(name);
+                parent.subdirs -= 1;
                 Ok(())
             }
         }
@@ -962,6 +979,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
             match (current, target) {
                 (Node::Dir(_), Some(Node::File(_))) => return Err(RenameError::NotADirectory),
                 (Node::File(_), Some(Node::Dir(_))) => return Err(RenameError::IsADirectory),
+                (Node::File(_), Some(Node::File(file))) => file.write().linked = false,
                 (Node::Dir(_), Some(Node::Dir(dir))) => {
                     let detached = dir.write().detach_if_empty(new_dir.clone());
                     if !detached {
@@ -974,13 +992,18 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
                 .children
                 .remove(old_name)
                 .expect("source was checked under lock");
-            if !same_parent && let Node::Dir(dir) = &moved {
-                dir.write().parent = Some(Arc::downgrade(&new_dir));
+            let is_dir = matches!(moved, Node::Dir(_));
+            if let Node::Dir(dir) = &moved {
+                old.subdirs -= 1;
+                if !same_parent {
+                    dir.write().parent = Some(Arc::downgrade(&new_dir));
+                }
             }
-            match new {
-                Some(new) => new.children.insert(new_name.into(), moved),
-                None => old.children.insert(new_name.into(), moved),
-            };
+            let destination = new.unwrap_or(old);
+            let replaced = destination.children.insert(new_name.into(), moved);
+            if is_dir && replaced.is_none() {
+                destination.subdirs += 1;
+            }
             Ok(())
         };
         // XXX(jayb): nested directory locks are taken ancestor-first, with ancestry checked before
@@ -1212,6 +1235,7 @@ struct DirData<Platform: sync::RawSyncPrimitivesProvider> {
     detached_from: Option<DirNode<Platform>>,
     perms: Permissions,
     children: HashMap<String, Node<Platform>>,
+    subdirs: u64,
     node_info: NodeInfo,
     times: Option<FileTimestamps>,
 }
@@ -1238,6 +1262,8 @@ impl<Platform: sync::RawSyncPrimitivesProvider> DirData<Platform> {
 
 type FileNode<Platform> = Arc<sync::RwLock<Platform, FileData>>;
 struct FileData {
+    // InMem currently permits at most one name per file.
+    linked: bool,
     perms: Permissions,
     contents: FileContents,
     node_info: NodeInfo,

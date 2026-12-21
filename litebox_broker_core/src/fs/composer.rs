@@ -21,12 +21,12 @@ use super::backend::{
     HandleRef, LinkTarget, PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile,
     ResolvedTarget, SeekBehavior,
 };
-use super::errors::open_to_walk_error;
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MapSharedError, MkdirError, OpenError, PathError,
     ReadDirError, ReadError, RenameError, ResolutionError, RmdirError, SymlinkError, SyncError,
     TruncateError, UnlinkError, WalkError, WriteError,
 };
+use super::errors::{open_to_walk_error, walk_error_or};
 use super::inode_allocator::{InodeAllocator, InodeAllocators};
 use super::procfs::ProcFs;
 use super::shared_storage::{SharedFile, SharedFileLimit, SharedFileMemoryProvider};
@@ -756,18 +756,18 @@ impl<Platform: RawSyncPrimitivesProvider> Composer<Platform> {
     /// Whether a mount nested in `mount` is above `route`, or, if `at`, at it: the directory
     /// `route` names in `mount` is no longer reachable by it, so it places no mount.
     fn covered(&self, mount: &Mount, route: &[String], at: bool) -> bool {
-        (self.nested_mounts(mount))
+        self.nested_mounts(&mount.path)
             .any(|other| route.starts_with(&other.path) && (at || other.path.len() < route.len()))
     }
 
-    fn has_nested_mount(&self, mount: &Mount) -> bool {
-        self.nested_mounts(mount).next().is_some()
+    fn has_nested_mount(&self, path: &[String]) -> bool {
+        self.nested_mounts(path).next().is_some()
     }
 
     /// Whether a rename could have made a recorded path in `mount` stale in a way that matters:
     /// a nested mount in this view, or a mount on this backend in any related view.
     fn needs_current_route(&self, mount: &Mount) -> bool {
-        self.has_nested_mount(mount)
+        self.has_nested_mount(&mount.path)
             || mount
                 .shared
                 .points
@@ -776,13 +776,11 @@ impl<Platform: RawSyncPrimitivesProvider> Composer<Platform> {
                 .any(|(_, point)| point.strong_count() != 0)
     }
 
-    /// Mounts strictly below `mount`'s mount point.
-    fn nested_mounts<'a>(&'a self, mount: &'a Mount) -> impl Iterator<Item = &'a Mount> {
+    /// Mounts strictly below `path`.
+    fn nested_mounts(&self, path: &[String]) -> impl Iterator<Item = &Mount> {
         self.initialized_mounts()
             .map(|(_, other)| other)
-            .filter(|other| {
-                other.path.len() > mount.path.len() && other.path.starts_with(&mount.path)
-            })
+            .filter(move |other| other.path.len() > path.len() && other.path.starts_with(path))
     }
 
     /// The route of a directory inside `mount` whose backend path is `backend_path` (see
@@ -866,28 +864,30 @@ impl<Platform: RawSyncPrimitivesProvider> Composer<Platform> {
     }
 
     /// Returns child names from mount paths only; mounted backend contents are not inspected.
-    fn immediate_mount_children(&self, path: &[String]) -> Vec<String> {
+    fn immediate_mount_children(&self, path: &[String]) -> Vec<&str> {
         let mut children = vec![];
-        for (_, mount) in self.initialized_mounts() {
-            if path.len() < mount.path.len() && mount.path.starts_with(path) {
-                let child = mount.path[path.len()].clone();
-                if !children.contains(&child) {
-                    children.push(child);
-                }
+        for mount in self.nested_mounts(path) {
+            let child = mount.path[path.len()].as_str();
+            if !children.contains(&child) {
+                children.push(child);
             }
         }
         children
     }
 
+    fn mount_entry(name: &str) -> DirEntry {
+        DirEntry {
+            name: name.to_string(),
+            file_type: FileType::Directory,
+            // TODO(jayb): set up proper inode info for these
+            ino_info: None,
+        }
+    }
+
     fn list_mount_children(&self, path: &[String]) -> Vec<DirEntry> {
         self.immediate_mount_children(path)
             .into_iter()
-            .map(|name| DirEntry {
-                name,
-                file_type: FileType::Directory,
-                // TODO(jayb): set up proper inode info for these
-                ino_info: None,
-            })
+            .map(Self::mount_entry)
             .collect()
     }
 
@@ -897,6 +897,13 @@ impl<Platform: RawSyncPrimitivesProvider> Composer<Platform> {
             entries.push(child);
         }
         entries
+    }
+
+    fn mounted_dir_status(&self, path: &[String], mut status: FileStatus) -> FileStatus {
+        if status.link_count > 1 && self.has_nested_mount(path) {
+            status.link_count = 1;
+        }
+        status
     }
 
     fn exact_mount_root(
@@ -945,6 +952,7 @@ impl<Platform: RawSyncPrimitivesProvider> Composer<Platform> {
             owner: UserInfo::ROOT,
             node_info,
             times: None,
+            link_count: 2 + self.immediate_mount_children(path).len() as u64,
             blksize: super::DEFAULT_DIRECTORY_SIZE,
         }
     }
@@ -1406,6 +1414,32 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
             .map_err(open_to_walk_error)
     }
 
+    fn lookup_at(
+        &self,
+        caller: Caller<'_>,
+        dir: &ResolvedDir<'_>,
+        name: &str,
+    ) -> Result<Option<DirEntry>, WalkError> {
+        let (path, mounted) = match &dir.get_typed::<Self>().inner {
+            ComposerWalkingDirHandleInner::Virtual { path } => (path, None),
+            ComposerWalkingDirHandleInner::Mounted {
+                path,
+                mount_index,
+                target: ResolvedTarget::Dir(dir),
+            } => (path, Some((*mount_index, dir))),
+            ComposerWalkingDirHandleInner::Mounted { .. } => {
+                return Err(PathError::ComponentNotADirectory.into());
+            }
+        };
+        if self.immediate_mount_children(path).contains(&name) {
+            return Ok(Some(Self::mount_entry(name)));
+        }
+        match mounted {
+            Some((index, dir)) => self.backend(index).lookup_at(caller, dir, name),
+            None => Ok(None),
+        }
+    }
+
     fn check_search_permission(&self, dir: &ResolvedDir<'_>) -> Result<(), WalkError> {
         match &dir.get_typed::<Self>().inner {
             ComposerWalkingDirHandleInner::Mounted {
@@ -1589,10 +1623,20 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
                 ComposerDirHandleInner::Mounted {
                     mount_index,
                     handle,
-                    ..
-                } => self
-                    .backend(*mount_index)
-                    .status(caller, HandleRef::Dir(handle)),
+                    path,
+                } => {
+                    let mount = self.initialized_mount(*mount_index);
+                    let status = mount.backend().status(caller, HandleRef::Dir(handle))?;
+                    if status.link_count <= 1 || !self.has_nested_mount(&mount.path) {
+                        return Ok(status);
+                    }
+                    let route = Self::route_from_backend_path(
+                        mount,
+                        mount.backend().dir_path(caller, handle),
+                    )
+                    .map_err(walk_error_or(FileStatusError::Io))?;
+                    Ok(self.mounted_dir_status(route.as_deref().unwrap_or(path), status))
+                }
             },
         }
     }
@@ -1648,8 +1692,15 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
                 ComposerWalkingDirHandleInner::Mounted {
                     mount_index,
                     target,
-                    ..
-                } => self.backend(*mount_index).resolved_status(caller, target),
+                    path,
+                } => {
+                    let backend = self.backend(*mount_index);
+                    let status = backend.resolved_status(caller, target)?;
+                    let ResolvedTarget::Dir(_) = target else {
+                        return Err(PathError::ComponentNotADirectory.into());
+                    };
+                    Ok(self.mounted_dir_status(path, status))
+                }
             },
         }
     }
@@ -2058,6 +2109,82 @@ mod tests {
     }
 
     #[test]
+    fn runtime_mounts_keep_directory_link_counts_consistent() {
+        let composer = Composer::<TestPlatform>::builder()
+            .mount("/", InMem::<TestPlatform>::new)
+            .build()
+            .unwrap();
+        let caller = Caller::default();
+        let root = composer
+            .open_dir(composer.root(caller).unwrap(), OFlags::PATH)
+            .unwrap();
+        let root_links = || {
+            let held = composer.status(caller, HandleRef::Dir(&root)).unwrap();
+            let resolved = composer
+                .resolved_status(caller, &ResolvedTarget::Dir(composer.root(caller).unwrap()))
+                .unwrap();
+            assert_eq!(held.link_count, resolved.link_count);
+            held.link_count
+        };
+        assert_eq!(root_links(), 2);
+        composer.mount("/dev", InMem::<TestPlatform>::new).unwrap();
+        assert!(matches!(root_links(), 1 | 3));
+        composer
+            .mount("/virtual/a", InMem::<TestPlatform>::new)
+            .unwrap();
+        composer
+            .mount("/virtual/b", InMem::<TestPlatform>::new)
+            .unwrap();
+        assert!(matches!(root_links(), 1 | 4));
+        let Resolution::Found(dir) = composer
+            .resolve(
+                caller,
+                composer.root(caller).unwrap(),
+                &["virtual"],
+                &|_| Ok(()),
+            )
+            .unwrap()
+        else {
+            panic!("expected virtual directory");
+        };
+        assert_eq!(
+            composer.resolved_status(caller, &dir).unwrap().link_count,
+            4
+        );
+    }
+
+    #[test]
+    fn mounted_directory_link_counts_are_exact_or_unknown_when_merged() {
+        use crate::fs::resolver::Resolver;
+        use crate::fs::tar_ro::TarRo;
+
+        let fs = Resolver::<TestPlatform, _>::new(
+            Composer::<TestPlatform>::builder()
+                .mount("/", |allocator| {
+                    TarRo::new(include_bytes!("test.tar").as_slice().into(), allocator)
+                })
+                .mount("/bar", InMem::<TestPlatform>::new)
+                .mount("/foo", InMem::<TestPlatform>::new)
+                .mount("/dev", InMem::<TestPlatform>::new)
+                .build()
+                .unwrap(),
+        );
+        let links = |path: &str| {
+            let dir = fs
+                .open(UserInfo::ROOT, None, path, OFlags::PATH, Mode::empty())
+                .unwrap();
+            let status = fs.file_status(UserInfo::ROOT, None, path, true).unwrap();
+            let held = fs.handle_status(Caller::default(), &dir).unwrap();
+            assert_eq!(status.link_count, held.link_count, "{path}");
+            status.link_count
+        };
+        assert!(matches!(links("/"), 1 | 5));
+        for path in ["/bar", "/foo", "/dev"] {
+            assert_eq!(links(path), 2, "{path}");
+        }
+    }
+
+    #[test]
     fn runtime_mount_retains_virtual_metadata_when_host_ancestor_disappears() {
         let composer = Composer::<TestPlatform>::builder()
             .mount("/", |allocator| {
@@ -2077,9 +2204,27 @@ mod tests {
         composer
             .mount("/host/child", InMem::<TestPlatform>::new)
             .unwrap();
+        let caller = Caller::default();
+        let Resolution::Found(ResolvedTarget::Dir(dir)) = composer
+            .resolve(caller, composer.root(caller).unwrap(), &["host"], &|_| {
+                Ok(())
+            })
+            .unwrap()
+        else {
+            panic!("expected backing directory");
+        };
+        let held = composer.open_dir(dir, OFlags::PATH).unwrap();
+        let held_links = || {
+            composer
+                .status(caller, HandleRef::Dir(&held))
+                .unwrap()
+                .link_count
+        };
+        assert!(matches!(held_links(), 1 | 3));
         let host = composer.backend(0);
         host.rmdir_at(host.root(Caller::default()).unwrap(), "host")
             .unwrap();
+        assert_eq!(held_links(), 0);
 
         let virtual_status = || {
             let Resolution::Found(target) = composer

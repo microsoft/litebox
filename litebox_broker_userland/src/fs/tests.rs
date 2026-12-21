@@ -21,6 +21,22 @@ fn open_path_dir(local: &LocalFs, components: &[&str]) -> DirHandle {
 }
 
 #[test]
+fn host_link_count_tracks_unlinks_on_an_open_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("file");
+    let alias = temp.path().join("alias");
+    let file = File::create(&path).unwrap();
+    let local = LocalFs::new(temp.path(), InodeAllocators::new().next()).unwrap();
+    let links = || local.status_file(&file, &path).unwrap().link_count;
+    fs::hard_link(&path, &alias).unwrap();
+    assert_eq!(links(), 2);
+    fs::remove_file(&alias).unwrap();
+    assert_eq!(links(), 1);
+    fs::remove_file(&path).unwrap();
+    assert_eq!(links(), 0);
+}
+
+#[test]
 fn directory_path_uses_fd_without_searching_or_listing_ancestors() {
     use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();

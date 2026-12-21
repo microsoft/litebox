@@ -11,6 +11,24 @@ static int same_file(const struct stat *a, const struct stat *b) {
     return a->st_dev == b->st_dev && a->st_ino == b->st_ino;
 }
 
+static void test_tmpfs_directory_links(void) {
+    struct stat st;
+    TEST_ASSERT(mkdir("target/a", 0700) == 0 && mkdir("target/a/sub", 0700) == 0 &&
+                mkdir("target/b", 0700) == 0 && mkdir("target/b/sub", 0700) == 0,
+                "create tmpfs subdirectories");
+    TEST_ASSERT(stat("target", &st) == 0 && st.st_nlink == 4,
+                "tmpfs root counts only immediate subdirectories");
+    TEST_ASSERT(stat("target/a", &st) == 0 && st.st_nlink == 3,
+                "source parent has one subdirectory");
+    TEST_ASSERT(rename("target/a/sub", "target/b/sub") == 0, "replace directory across parents");
+    TEST_ASSERT(stat("target/a", &st) == 0 && st.st_nlink == 2, "source parent lost a link");
+    TEST_ASSERT(stat("target/b", &st) == 0 && st.st_nlink == 3,
+                "replacement keeps the destination parent's link count");
+    TEST_ASSERT(rmdir("target/b/sub") == 0, "remove moved directory");
+    TEST_ASSERT(stat("target/b", &st) == 0 && st.st_nlink == 2, "rmdir drops a parent link");
+    TEST_ASSERT(rmdir("target/a") == 0 && rmdir("target/b") == 0, "remove tmpfs parents");
+}
+
 // A mount over an ancestor of the cwd and of held directories leaves them on the covered
 // directories. Runs in the working directory `directory`.
 static void test_mount_over_held_ancestor(const char *directory) {
@@ -146,6 +164,7 @@ int main(void) {
     }
     TEST_ASSERT(found && closedir(dir) == 0, "listing includes mounted file");
     TEST_ASSERT(unlink("target/new") == 0, "unlink mounted file");
+    test_tmpfs_directory_links();
     errno = 0;
     TEST_ASSERT(rmdir("target") == -1 && (errno == EBUSY || errno == EROFS),
                 "mountpoint cannot be removed");

@@ -159,6 +159,8 @@ struct State {
     /// Files that have been copied up, by overlay identity, and their handle in the upper backend.
     /// A handle opened against a lower backend stays valid, but every operation looks here first.
     copied_up: HashMap<NodeInfo, FileHandle>,
+    /// Lower names removed by whiteout or replacement without changing the backing inode.
+    hidden_links: HashMap<NodeInfo, u64>,
 }
 
 /// A node as identified by the layer that owns it; `Lower` carries the lower backend's index.
@@ -295,6 +297,7 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
             state: Mutex::new(State {
                 ids: HashMap::new(),
                 copied_up: HashMap::new(),
+                hidden_links: HashMap::new(),
             }),
         }
     }
@@ -741,7 +744,7 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
         }
     }
 
-    fn marker_present(&self, dir: &DirHandle, marker: &str) -> Result<bool, ReadDirError> {
+    fn marker_present(&self, dir: &DirHandle, marker: &str) -> Result<bool, WalkError> {
         Ok(lookup_layer_entry(self.upper.as_ref(), dir, marker)?.is_some())
     }
 
@@ -923,22 +926,50 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
         }
     }
 
-    /// Runs `f` on the layer owning the open directory `handle`, refreshed and with the namespace
+    /// Runs `f` on the open directory `handle`, refreshed and with the namespace
     /// locked throughout.
-    fn with_owning_dir<R>(
+    fn with_directory<R>(
         &self,
         handle: &DirHandle,
-        f: impl FnOnce(Option<usize>, &dyn Backend, &DirHandle) -> R,
+        f: impl FnOnce(&ResolvedDir, bool) -> R,
     ) -> Result<R, WalkError> {
         let locked = self.namespace.lock();
-        let layers = {
+        let (layers, detached) = {
             let mut directory = handle.get_typed::<Self>().directory.lock();
             self.refresh_directory(&locked, &mut directory)
                 .map_err(open_to_walk_error)?;
-            directory.layers.clone()
+            (directory.layers.clone(), directory.path.is_err())
         };
-        let (layer, backend, handle) = self.owning_dir(&layers).ok_or(WalkError::Io)?;
-        Ok(f(layer, backend, handle))
+        Ok(f(&layers, detached))
+    }
+
+    fn directory_status(
+        &self,
+        dir: &ResolvedDir,
+        detached: bool,
+        status: impl FnOnce(&dyn Backend, &DirHandle) -> Result<FileStatus, FileStatusError>,
+    ) -> Result<FileStatus, FileStatusError> {
+        let (layer, backend, handle) = self.owning_dir(dir).ok_or(FileStatusError::Io)?;
+        let mut status = status(backend, handle)?;
+        if detached {
+            status.link_count = 0;
+        } else {
+            let mut lowers = dir.lowers.iter().flatten();
+            let merged = match &dir.upper {
+                Some(upper) => {
+                    lowers.next().is_some()
+                        && !self
+                            .marker_present(upper, OPAQUE_MARKER)
+                            .map_err(|_| FileStatusError::Io)?
+                }
+                None => lowers.nth(1).is_some(),
+            };
+            if merged {
+                // Like overlayfs, avoid claiming a subdirectory count for a merged directory.
+                status.link_count = 1;
+            }
+        }
+        Ok(self.map_status(status, layer))
     }
 
     /// Publish a non-directory in the upper layer, rolling back on whiteout removal failure.
@@ -1010,9 +1041,49 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
             })
     }
 
-    /// `status` as reported by `layer`, with its node identity replaced by the overlay's own.
+    fn lower_link_to_hide(
+        &self,
+        dir: &ResolvedDir,
+        entry: &ResolvedEntry,
+    ) -> Result<Option<NodeInfo>, OpenError> {
+        if entry.upper || entry.entry.file_type == FileType::Directory {
+            return Ok(None);
+        }
+        if let Some(node) = entry.entry.ino_info {
+            return Ok(Some(node));
+        }
+        let (layer, backend, parent) = self.entry_layer(dir, entry)?;
+        let Resolution::Found(target @ ResolvedTarget::File(_)) = backend
+            .resolve(Caller::default(), parent, &[&entry.entry.name], &|_| Ok(()))
+            .map_err(|error| error.error)?
+        else {
+            return Err(OpenError::Io);
+        };
+        let status = backend
+            .resolved_status(Caller::default(), &target)
+            .map_err(file_status_to_open_error)?;
+        Ok(Some(self.map_node(
+            &mut self.state.lock().ids,
+            layer,
+            status.node_info,
+        )))
+    }
+
+    fn hide_lower_link(&self, node: Option<NodeInfo>) {
+        if let Some(node) = node {
+            *self.state.lock().hidden_links.entry(node).or_default() += 1;
+        }
+    }
+
+    /// Translate backing identity and account for names hidden by the overlay.
     fn map_status(&self, mut status: FileStatus, layer: Option<usize>) -> FileStatus {
-        status.node_info = self.map_node(&mut self.state.lock().ids, layer, status.node_info);
+        let mut state = self.state.lock();
+        status.node_info = self.map_node(&mut state.ids, layer, status.node_info);
+        if layer.is_some()
+            && let Some(hidden) = state.hidden_links.get(&status.node_info)
+        {
+            status.link_count = status.link_count.saturating_sub(*hidden);
+        }
         status
     }
 
@@ -1031,6 +1102,8 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
         // TODO: key `copied_up` by a stable backend identity (e.g., FUSE connection plus node ID)
         // rather than the backend-reported inode, which can collide and redirect a lower file's
         // reads, writes, truncates and syncs to another file's upper copy.
+        // TODO: Track hard-link aliases across copy-up and unlink so held and freshly resolved
+        // aliases report consistent link counts.
         // TODO: give each independent overlay open its own upper handle (shared by duplicates)
         // so that a writeback error is reported to every open description that `fsync`s, as on
         // Linux, rather than only to the first caller sharing this handle.
@@ -1074,8 +1147,7 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
         // Lower backends are immutable, so they can be looked up by name.
         for (layer, (backend, handle)) in self.lowers.iter().zip(&dir.lowers).enumerate() {
             if let Some(handle) = handle
-                && let Some(entry) =
-                    lookup_layer_entry(backend.as_ref(), handle, name).map_err(|_| OpenError::Io)?
+                && let Some(entry) = lookup_layer_entry(backend.as_ref(), handle, name)?
             {
                 lowers.push((layer, entry));
             }
@@ -1224,13 +1296,9 @@ fn lookup_layer_entry(
     backend: &dyn Backend,
     dir: &DirHandle,
     name: &str,
-) -> Result<Option<DirEntry>, ReadDirError> {
-    // The default lookup scans a directory, so it needs the same private read-open as readdir.
-    let dir = backend.walking_dir_at(dir).map_err(|_| ReadDirError::Io)?;
-    let dir = backend
-        .open_dir(dir, OFlags::RDONLY)
-        .map_err(|_| ReadDirError::Io)?;
-    backend.lookup_at(&dir, name)
+) -> Result<Option<DirEntry>, WalkError> {
+    let dir = backend.walking_dir_at(dir)?;
+    backend.lookup_at(Caller::default(), &dir, name)
 }
 
 fn list_layer_dir(backend: &dyn Backend, dir: &DirHandle) -> Result<Vec<DirEntry>, ReadDirError> {
@@ -1468,6 +1536,19 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         self.open_dir(parent, OFlags::PATH)
             .map(Some)
             .map_err(open_to_walk_error)
+    }
+
+    fn lookup_at(
+        &self,
+        _caller: Caller<'_>,
+        dir: &ScopedDir<'_>,
+        name: &str,
+    ) -> Result<Option<DirEntry>, WalkError> {
+        let dir = dir.get_typed::<Self>();
+        Ok(self
+            .entry(&dir.resolved, name)
+            .map_err(open_to_walk_error)?
+            .map(|entry| entry.entry))
     }
 
     fn check_search_permission(&self, _dir: &ScopedDir<'_>) -> Result<(), WalkError> {
@@ -1740,9 +1821,10 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
                 })
             }
             HandleRef::Dir(handle) => self
-                .with_owning_dir(handle, |layer, backend, handle| {
-                    let status = backend.status(Caller::default(), HandleRef::Dir(handle))?;
-                    Ok(self.map_status(status, layer))
+                .with_directory(handle, |layers, detached| {
+                    self.directory_status(layers, detached, |backend, handle| {
+                        backend.status(Caller::default(), HandleRef::Dir(handle))
+                    })
                 })
                 .map_err(walk_error_or(FileStatusError::Io))?,
         }
@@ -1756,17 +1838,12 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         match target {
             ResolvedTarget::Dir(dir) => {
                 let dir = dir.get_typed::<Self>();
-                let (layer, backend, handle) =
-                    self.owning_dir(&dir.resolved).ok_or(FileStatusError::Io)?;
-                let status = backend.resolved_status(
-                    Caller::default(),
-                    &ResolvedTarget::Dir(
-                        backend
-                            .walking_dir_at(handle)
-                            .map_err(walk_error_or(FileStatusError::Io))?,
-                    ),
-                )?;
-                Ok(self.map_status(status, layer))
+                self.directory_status(&dir.resolved, dir.path.is_err(), |backend, handle| {
+                    let target = backend
+                        .walking_dir_at(handle)
+                        .map_err(walk_error_or(FileStatusError::Io))?;
+                    backend.resolved_status(Caller::default(), &ResolvedTarget::Dir(target))
+                })
             }
             ResolvedTarget::File(file) => {
                 let file = file.get_typed::<Self>();
@@ -1925,6 +2002,9 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         if entry.entry.file_type == FileType::Directory {
             return Err(UnlinkError::IsADirectory);
         }
+        let hidden = self
+            .lower_link_to_hide(&resolved, &entry)
+            .map_err(open_to_unlink_error)?;
         // The whiteout goes in before the upper entry comes out, so a failure part-way through can
         // never reveal the lower entry.
         let upper = match entry.lower {
@@ -1945,6 +2025,8 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
                     .map_err(walk_error_or(UnlinkError::Io))?,
                 name,
             )?;
+        } else {
+            self.hide_lower_link(hidden);
         }
         Ok(())
     }
@@ -2148,6 +2230,12 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         {
             unimplemented!("rename of lower-backed overlay entries");
         }
+        let hidden = match &destination {
+            Some(entry) => self
+                .lower_link_to_hide(&new_dir, entry)
+                .map_err(open_to_rename_error)?,
+            None => None,
+        };
         let old_upper = old_dir.upper.ok_or(RenameError::Io)?;
         let new_upper = self
             .ensure_upper_dir(&locked, &new_path)
@@ -2168,6 +2256,8 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
                 Some(&destination_path),
                 &new_parent.directory,
             );
+        } else {
+            self.hide_lower_link(hidden);
         }
         Ok(())
     }
@@ -2251,7 +2341,8 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
                     in_upper(layer, backend, HandleRef::File(handle))
                 }),
             HandleRef::Dir(handle) => self
-                .with_owning_dir(handle, |layer, backend, handle| {
+                .with_directory(handle, |layers, _| {
+                    let (layer, backend, handle) = self.owning_dir(layers).ok_or(ChownError::Io)?;
                     in_upper(layer, backend, HandleRef::Dir(handle))
                 })
                 .map_err(walk_error_or(ChownError::Io))?,

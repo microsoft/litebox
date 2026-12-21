@@ -357,6 +357,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Transport> Fuse<Pl
                 group: attr.gid,
             },
             node_info: self.node_info(attr.ino),
+            link_count: attr.nlink.into(),
             blksize: attr.blksize.into(),
             times: Some(super::FileTimestamps {
                 accessed: time(attr.atime),
@@ -909,6 +910,25 @@ where
                 .map(|(parent, _)| Arc::clone(parent))
         };
         Ok(parent.map(|node| DirHandle::from_typed::<Self>(FuseDirHandle { node, open: None })))
+    }
+
+    fn lookup_at(
+        &self,
+        _caller: Caller<'_>,
+        dir: &ResolvedDir<'_>,
+        name: &str,
+    ) -> Result<Option<super::DirEntry>, WalkError> {
+        match self.lookup_attr(&dir.get_typed::<Self>().node, name) {
+            Ok(attr) => Ok(
+                mode_to_file_type(attr.mode).map(|file_type| super::DirEntry {
+                    name: name.into(),
+                    file_type,
+                    ino_info: Some(self.node_info(attr.ino)),
+                }),
+            ),
+            Err(Error::Remote(ENOENT)) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn check_search_permission(&self, dir: &ResolvedDir<'_>) -> Result<(), WalkError> {
