@@ -503,7 +503,7 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
                 .upper
                 .walking_dir_at(upper_dir)
                 .map_err(walk_error_or(UnlinkError::Io))
-                .and_then(|dir| self.upper.unlink_at(dir, name));
+                .and_then(|dir| self.upper.unlink_at(UserInfo::ROOT.user, dir, name));
             return Err(error);
         }
         self.finish_copy_up(layer, upper_dir, name, status, Some(&upper))?;
@@ -553,9 +553,11 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
             Err(error) => {
                 if let Ok(parent) = self.upper.walking_dir_at(upper_dir) {
                     if status.file_type == FileType::Directory {
-                        let _rollback_result = self.upper.rmdir_at(parent, name);
+                        let _rollback_result =
+                            self.upper.rmdir_at(UserInfo::ROOT.user, parent, name);
                     } else {
-                        let _rollback_result = self.upper.unlink_at(parent, name);
+                        let _rollback_result =
+                            self.upper.unlink_at(UserInfo::ROOT.user, parent, name);
                     }
                 }
                 return Err(error);
@@ -627,7 +629,7 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
                     .upper
                     .walking_dir_at(&upper_dir)
                     .map_err(walk_error_or(UnlinkError::Io))
-                    .and_then(|dir| self.upper.unlink_at(dir, name));
+                    .and_then(|dir| self.upper.unlink_at(UserInfo::ROOT.user, dir, name));
                 return Err(error);
             }
         };
@@ -785,6 +787,7 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
             .map_err(|_| UnlinkError::Io)?
         {
             self.upper.unlink_at(
+                UserInfo::ROOT.user,
                 self.upper
                     .walking_dir_at(dir)
                     .map_err(walk_error_or(UnlinkError::Io))?,
@@ -805,6 +808,7 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
         let mut removed = Vec::new();
         for entry in entries.iter().filter(|entry| !valid(&entry.name)) {
             self.upper.unlink_at(
+                UserInfo::ROOT.user,
                 self.upper
                     .walking_dir_at(dir)
                     .map_err(walk_error_or(UnlinkError::Io))?,
@@ -1004,7 +1008,7 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
                 .upper
                 .walking_dir_at(&upper)
                 .map_err(walk_error_or(UnlinkError::Io))
-                .and_then(|dir| self.upper.unlink_at(dir, name));
+                .and_then(|dir| self.upper.unlink_at(UserInfo::ROOT.user, dir, name));
             return Err(map_error(unlink_to_open_error(error)));
         }
         Ok(result)
@@ -1039,6 +1043,34 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
                 rdev,
                 ..self.alloc.next()
             })
+    }
+
+    // Check the visible entry before copy-up or whiteout creation. Internal marker
+    // cleanup is not a guest removal and runs as the overlay's own root user.
+    fn may_remove(
+        &self,
+        caller_uid: u32,
+        dir: &ResolvedDir,
+        entry: &ResolvedEntry,
+    ) -> Result<bool, OpenError> {
+        let (_, backend, handle) = self.owning_dir(dir).ok_or(OpenError::Io)?;
+        let parent = backend
+            .status(Caller::default(), HandleRef::Dir(handle))
+            .map_err(file_status_to_open_error)?;
+        if !super::backend::requires_entry_owner(caller_uid, parent.mode, parent.owner.user) {
+            return Ok(true);
+        }
+        let (_, backend, parent) = self.entry_layer(dir, entry)?;
+        let Resolution::Found(target) = backend
+            .resolve(Caller::default(), parent, &[&entry.entry.name], &|_| Ok(()))
+            .map_err(|error| error.error)?
+        else {
+            return Err(PathError::NoSuchFileOrDirectory.into());
+        };
+        let status = backend
+            .resolved_status(Caller::default(), &target)
+            .map_err(file_status_to_open_error)?;
+        Ok(status.owner.user == caller_uid)
     }
 
     fn lower_link_to_hide(
@@ -1956,7 +1988,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
                 .upper
                 .walking_dir_at(&upper)
                 .map_err(walk_error_or(RmdirError::Io))
-                .and_then(|dir| self.upper.rmdir_at(dir, name));
+                .and_then(|dir| self.upper.rmdir_at(UserInfo::ROOT.user, dir, name));
             return Err(error);
         }
         path.push(String::from(name));
@@ -1977,7 +2009,12 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         }))
     }
 
-    fn unlink_at(&self, dir: ScopedDir<'_>, name: &str) -> Result<(), UnlinkError> {
+    fn unlink_at(
+        &self,
+        caller_uid: u32,
+        dir: ScopedDir<'_>,
+        name: &str,
+    ) -> Result<(), UnlinkError> {
         fn open_to_unlink_error(error: OpenError) -> UnlinkError {
             match error {
                 OpenError::PathError(error) => UnlinkError::PathError(error),
@@ -2002,6 +2039,12 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         if entry.entry.file_type == FileType::Directory {
             return Err(UnlinkError::IsADirectory);
         }
+        if !self
+            .may_remove(caller_uid, &resolved, &entry)
+            .map_err(open_to_unlink_error)?
+        {
+            return Err(UnlinkError::NotTheOwner);
+        }
         let hidden = self
             .lower_link_to_hide(&resolved, &entry)
             .map_err(open_to_unlink_error)?;
@@ -2020,6 +2063,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         };
         if entry.upper {
             self.upper.unlink_at(
+                caller_uid,
                 self.upper
                     .walking_dir_at(&upper)
                     .map_err(walk_error_or(UnlinkError::Io))?,
@@ -2031,7 +2075,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         Ok(())
     }
 
-    fn rmdir_at(&self, dir: ScopedDir<'_>, name: &str) -> Result<(), RmdirError> {
+    fn rmdir_at(&self, caller_uid: u32, dir: ScopedDir<'_>, name: &str) -> Result<(), RmdirError> {
         fn open_to_rmdir_error(error: OpenError) -> RmdirError {
             match error {
                 OpenError::PathError(error) => RmdirError::PathError(error),
@@ -2055,6 +2099,12 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
             .ok_or(PathError::NoSuchFileOrDirectory)?;
         if entry.entry.file_type != FileType::Directory {
             return Err(RmdirError::NotADirectory);
+        }
+        if !self
+            .may_remove(caller_uid, &resolved, &entry)
+            .map_err(open_to_rmdir_error)?
+        {
+            return Err(RmdirError::NotTheOwner);
         }
         let child = self
             .resolve_child_dir(&resolved, name, &entry)
@@ -2105,6 +2155,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
                 .map_err(unlink_to_open_error)
                 .map_err(open_to_rmdir_error)?;
             if let Err(error) = self.upper.rmdir_at(
+                caller_uid,
                 self.upper
                     .walking_dir_at(&upper)
                     .map_err(walk_error_or(RmdirError::Io))?,
@@ -2125,6 +2176,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
 
     fn rename_at(
         &self,
+        caller_uid: u32,
         old_dir: DirHandle,
         old_name: &str,
         new_dir: DirHandle,
@@ -2166,6 +2218,12 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         if old_path == new_path && old_name == new_name {
             return Ok(());
         }
+        if !self
+            .may_remove(caller_uid, &old_dir, &source)
+            .map_err(open_to_rename_error)?
+        {
+            return Err(RenameError::NotTheOwner);
+        }
         let mut source_path = old_path.clone();
         source_path.push(String::from(old_name));
         if directory && new_path.starts_with(&source_path) {
@@ -2186,6 +2244,12 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
             .entry(&new_dir, new_name)
             .map_err(open_to_rename_error)?;
         if let Some(destination) = &destination {
+            if !self
+                .may_remove(caller_uid, &new_dir, destination)
+                .map_err(open_to_rename_error)?
+            {
+                return Err(RenameError::NotTheOwner);
+            }
             match (
                 directory,
                 destination.entry.file_type == FileType::Directory,
@@ -2249,7 +2313,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
                 .map_err(open_to_rename_error)?;
         }
         self.upper
-            .rename_at(old_upper, old_name, new_upper, new_name)?;
+            .rename_at(caller_uid, old_upper, old_name, new_upper, new_name)?;
         if directory {
             locked.relocate_or_detach_held_dirs(
                 &source_path,

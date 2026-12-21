@@ -81,7 +81,7 @@ fn file_service(
     if let Some(root) = root {
         composer = composer.mount_nestable("/", |allocators| {
             let tmp = InitialNode::Directory {
-                mode: Mode::RWXU | Mode::RWXG | Mode::RWXO,
+                mode: Mode::RWXU | Mode::RWXG | Mode::RWXO | Mode::SVTX,
                 owner: UserInfo::ROOT,
             };
             let upper = in_mem([("/tmp", tmp)], allocators.next());

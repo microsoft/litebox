@@ -269,6 +269,7 @@ impl From<litebox::fs::errors::ChownError> for Errno {
 impl From<litebox::fs::errors::UnlinkError> for Errno {
     fn from(value: litebox::fs::errors::UnlinkError) -> Self {
         match value {
+            litebox::fs::errors::UnlinkError::NotTheOwner => Errno::EPERM,
             litebox::fs::errors::UnlinkError::NoWritePerms => Errno::EACCES,
             litebox::fs::errors::UnlinkError::IsADirectory => Errno::EISDIR,
             litebox::fs::errors::UnlinkError::ReadOnlyFileSystem => Errno::EROFS,
@@ -282,6 +283,7 @@ impl From<litebox::fs::errors::UnlinkError> for Errno {
 impl From<litebox::fs::errors::RenameError> for Errno {
     fn from(value: litebox::fs::errors::RenameError) -> Self {
         match value {
+            litebox::fs::errors::RenameError::NotTheOwner => Errno::EPERM,
             litebox::fs::errors::RenameError::NoWritePerms => Errno::EACCES,
             litebox::fs::errors::RenameError::Busy => Errno::EBUSY,
             litebox::fs::errors::RenameError::CrossDevice => Errno::EXDEV,
@@ -300,6 +302,7 @@ impl From<litebox::fs::errors::RenameError> for Errno {
 impl From<litebox::fs::errors::RmdirError> for Errno {
     fn from(value: litebox::fs::errors::RmdirError) -> Self {
         match value {
+            litebox::fs::errors::RmdirError::NotTheOwner => Errno::EPERM,
             litebox::fs::errors::RmdirError::NoWritePerms => Errno::EACCES,
             litebox::fs::errors::RmdirError::Busy => Errno::EBUSY,
             litebox::fs::errors::RmdirError::NotEmpty => Errno::ENOTEMPTY,

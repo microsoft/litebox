@@ -383,18 +383,31 @@ pub trait Backend: Send + Sync + Any {
 
     /// Remove the non-directory `name` from `parent` after the resolver authorizes search and
     /// write access to `parent`. If `name` is a directory, fail without removing it.
-    fn unlink_at(&self, parent: ResolvedDir<'_>, name: &str) -> Result<(), UnlinkError>;
+    /// Check sticky-directory ownership for `caller_uid` under the same lock as removal.
+    fn unlink_at(
+        &self,
+        caller_uid: u32,
+        parent: ResolvedDir<'_>,
+        name: &str,
+    ) -> Result<(), UnlinkError>;
 
-    /// Remove the directory `name` at `parent`.
+    /// Remove the directory `name` at `parent`, checking sticky ownership as for unlink.
     // XXX(jayb): I don't like that unlink and rmdir exist separately, we should probably merge them.
-    fn rmdir_at(&self, parent: ResolvedDir<'_>, name: &str) -> Result<(), RmdirError>;
+    fn rmdir_at(
+        &self,
+        caller_uid: u32,
+        parent: ResolvedDir<'_>,
+        name: &str,
+    ) -> Result<(), RmdirError>;
 
     /// Atomically move an entry, replacing a compatible destination without following final
-    /// symbolic links. Backends must reject directory cycles and preserve open file contents.
+    /// symbolic links. Check sticky ownership for both the source and any replaced entry.
+    /// Backends must reject directory cycles and preserve open file contents.
     /// Directory handles keep referring to the same directories across the rename (see
     /// [`Self::walking_dir_at`]).
     fn rename_at(
         &self,
+        caller_uid: u32,
         old_dir: DirHandle,
         old_name: &str,
         new_dir: DirHandle,
@@ -850,4 +863,9 @@ pub struct PermissionInfo {
     /// Self-enforcing backends order their own errors through [`PermissionCheck::ByBackend`].
     // TODO(jayb): consider a top-level "is read-only fs" backend method instead of a per-node flag.
     pub on_read_only_fs: bool,
+}
+
+/// Whether removing an entry requires checking its owner as well as its parent's mode.
+pub(super) fn requires_entry_owner(caller_uid: u32, mode: Mode, parent_uid: u32) -> bool {
+    mode.contains(Mode::SVTX) && caller_uid != UserInfo::ROOT.user && caller_uid != parent_uid
 }

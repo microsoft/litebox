@@ -284,16 +284,27 @@ impl<B: Backend> Backend for ReadOnly<B> {
         Err(MkdirError::ReadOnlyFileSystem)
     }
 
-    fn unlink_at(&self, _parent: ResolvedDir<'_>, _name: &str) -> Result<(), UnlinkError> {
+    fn unlink_at(
+        &self,
+        _caller_uid: u32,
+        _parent: ResolvedDir<'_>,
+        _name: &str,
+    ) -> Result<(), UnlinkError> {
         Err(UnlinkError::ReadOnlyFileSystem)
     }
 
-    fn rmdir_at(&self, _parent: ResolvedDir<'_>, _name: &str) -> Result<(), RmdirError> {
+    fn rmdir_at(
+        &self,
+        _caller_uid: u32,
+        _parent: ResolvedDir<'_>,
+        _name: &str,
+    ) -> Result<(), RmdirError> {
         Err(RmdirError::ReadOnlyFileSystem)
     }
 
     fn rename_at(
         &self,
+        _caller_uid: u32,
         _old_dir: DirHandle,
         _old_name: &str,
         _new_dir: DirHandle,

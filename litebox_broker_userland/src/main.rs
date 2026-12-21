@@ -458,9 +458,9 @@ fn create_file_service<Platform>(
 where
     Platform: RawSyncPrimitivesProvider,
 {
-    let writable_directory = |owner| InitialNode::Directory {
-        mode: Mode::RWXU | Mode::RWXG | Mode::RWXO,
-        owner,
+    let writable_directory = |extra| InitialNode::Directory {
+        mode: Mode::RWXU | Mode::RWXG | Mode::RWXO | extra,
+        owner: UserInfo::ROOT,
     };
 
     let tar_data = match initial_files {
@@ -509,8 +509,8 @@ where
         .mount_nestable("/", |allocators| {
             let upper = in_mem(
                 vec![
-                    ("/tmp".to_owned(), writable_directory(UserInfo::ROOT)),
-                    ("/registry".to_owned(), writable_directory(UserInfo::ROOT)),
+                    ("/tmp".to_owned(), writable_directory(Mode::SVTX)),
+                    ("/registry".to_owned(), writable_directory(Mode::empty())),
                 ],
                 allocators,
             );

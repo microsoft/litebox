@@ -1086,6 +1086,7 @@ impl From<FileError> for UnlinkError {
             return error.into();
         }
         match error {
+            FileError::NotOwner => Self::NotTheOwner,
             FileError::NoWritePermissions => Self::NoWritePerms,
             FileError::IsDirectory => Self::IsADirectory,
             FileError::ReadOnlyFs => Self::ReadOnlyFileSystem,
@@ -1100,6 +1101,7 @@ impl From<FileError> for RenameError {
             return error.into();
         }
         match error {
+            FileError::NotOwner => Self::NotTheOwner,
             FileError::NoWritePermissions => Self::NoWritePerms,
             FileError::Busy => Self::Busy,
             FileError::CrossDevice => Self::CrossDevice,
@@ -1135,6 +1137,7 @@ impl From<FileError> for RmdirError {
             return error.into();
         }
         match error {
+            FileError::NotOwner => Self::NotTheOwner,
             FileError::NoWritePermissions => Self::NoWritePerms,
             FileError::Busy => Self::Busy,
             FileError::NotEmpty => Self::NotEmpty,
