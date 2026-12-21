@@ -165,6 +165,7 @@ wire_struct! {
         /// Device and inode identity.
         pub node_info: FileNodeInfo,
         /// Hard links to this object, excluding references from open handles.
+        /// For directories, `1` means the subdirectory count cannot be inferred from the link count.
         pub link_count: u64,
         /// Preferred fs I/O block size.
         pub blksize: u64,
