@@ -19,6 +19,35 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Crates that build and run on AArch64. Linux-on-Linux userland is the
+  # only configuration AArch64 supports, so the other runners (LVBS, SNP)
+  # and shims (Windows, OP-TEE) are left to the x86-64 job. This list grows
+  # as each crate gains AArch64 support, so that the PR adding that support
+  # is the PR the AArch64 jobs start covering it.
+  AARCH64_CRATES: >-
+    -p litebox
+    -p litebox_broker_core
+    -p litebox_broker_host
+    -p litebox_broker_in_process
+    -p litebox_broker_local
+    -p litebox_broker_local_userland
+    -p litebox_broker_platform_linux_userland
+    -p litebox_broker_protocol
+    -p litebox_broker_transport
+    -p litebox_broker_transport_linux_userland
+    -p litebox_broker_userland
+    -p litebox_common_linux
+    -p litebox_egress_proxy
+    -p litebox_syscall_rewriter
+    -p litebox_trampoline
+    -p litebox_packager
+    -p litebox_platform
+    -p litebox_platform_linux_userland
+    -p litebox_shim_linux
+    -p litebox_runner_linux_userland
+    -p litebox_guest_service_protocol
+    -p litebox_guest_service
+    -p litebox_containerd_shim
 
 jobs:
   lint:
@@ -354,35 +383,6 @@ jobs:
     runs-on: ubuntu-24.04-arm
     env:
       RUSTFLAGS: -Dwarnings
-      # Crates that build and run on AArch64. Linux-on-Linux userland is the
-      # only configuration AArch64 supports, so the other runners (LVBS, SNP)
-      # and shims (Windows, OP-TEE) are left to the x86-64 job. This list grows
-      # as each crate gains AArch64 support, so that the PR adding that support
-      # is the PR this job starts covering it.
-      AARCH64_CRATES: >-
-        -p litebox
-        -p litebox_broker_core
-        -p litebox_broker_host
-        -p litebox_broker_in_process
-        -p litebox_broker_local
-        -p litebox_broker_local_userland
-        -p litebox_broker_platform_linux_userland
-        -p litebox_broker_protocol
-        -p litebox_broker_transport
-        -p litebox_broker_transport_linux_userland
-        -p litebox_broker_userland
-        -p litebox_common_linux
-        -p litebox_egress_proxy
-        -p litebox_syscall_rewriter
-        -p litebox_trampoline
-        -p litebox_packager
-        -p litebox_platform
-        -p litebox_platform_linux_userland
-        -p litebox_shim_linux
-        -p litebox_runner_linux_userland
-        -p litebox_guest_service_protocol
-        -p litebox_guest_service
-        -p litebox_containerd_shim
       # Non-default features shared by the explicit TP configurations. The
       # x18 and PACGA modes are mutually exclusive on Linux AArch64.
       # Keep in sync with non-mode features of AARCH64_CRATES.
@@ -392,10 +392,12 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-rust
         with:
-          components: rustfmt,clippy
+          components: clippy
           targets: aarch64-unknown-none
           nextest: true
           cache: true
+          # test_arm64_fork_and_pacga restores it too.
+          shared-key: build_and_test_arm64
       - name: Install iperf3
         run: |
           sudo apt install -y iperf3
@@ -409,7 +411,6 @@ jobs:
           path: |
             target/*/build/litebox_runner_linux_userland-*/out
           key: custom-out-${{ runner.os }}-${{ github.job }}-${{ hashFiles('**/Cargo.lock') }}-${{ hashFiles('**/litebox_syscall_rewriter/**/*.rs', '**/litebox_trampoline/**/*.rs') }}
-      - run: ./.github/tools/github_actions_run_cargo fmt
       - run: |
           ./.github/tools/github_actions_run_cargo clippy --all-targets $AARCH64_CRATES --features $AARCH64_COMMON_FEATURES,litebox_broker_userland/aarch64_virtualize_x18
           ./.github/tools/github_actions_run_cargo clippy --all-targets $AARCH64_CRATES --features $AARCH64_COMMON_FEATURES,litebox_broker_userland/aarch64_pacga
@@ -430,19 +431,6 @@ jobs:
         # the runner's subordinate IDs (see the userns action).
         run: |
           unshare --map-auto --map-root-user --mount -- ./.github/tools/github_actions_run_cargo nextest -p litebox_containerd_shim --run-ignored only -E 'not test(/^(vm|ch)::/)'
-      - name: Test AArch64 copy-based fork
-        # Forces copy-based fork, which refuses to fork a process with shared mappings.
-        # Native runs don't use LiteBox's fork.
-        env:
-          LITEBOX_DISABLE_NATIVE_FORK: "1"
-        run: |
-          ./.github/tools/github_actions_run_cargo nextest -p litebox_runner_linux_userland --features litebox_runner_linux_userland/aarch64_copy_based_fork -E '(binary(run) and test(/fork|hwcaps/) and not test(/^deep_fork|^forked_children_share_futexes|^test_native::|::(sigtimedwait_fork_parent|fork_after_leader_exit)$/)) or (binary(rewritten_guests) and test(sve))'
-      - name: Test AArch64 native TP (PACGA)
-        run: |
-          ./.github/tools/github_actions_run_cargo nextest -p litebox_syscall_rewriter -p litebox_trampoline -p litebox_platform_linux_userland -p litebox_shim_linux --features litebox_platform_linux_userland/aarch64_pacga,litebox_shim_linux/aarch64_pacga
-          # In-process runner tests need a matching native-TP broker.
-          ./.github/tools/github_actions_run_cargo build -p litebox_broker_userland --features litebox_broker_userland/aarch64_pacga
-          ./.github/tools/github_actions_run_cargo nextest -p litebox_runner_linux_userland --features litebox_runner_linux_userland/aarch64_pacga -E '(binary(run) and not test(/^test_native::/)) or binary(rewritten_guests)'
       # Nextest does not run doctests.
       - run: |
           ./.github/tools/github_actions_run_cargo test --doc $AARCH64_CRATES
@@ -459,6 +447,47 @@ jobs:
           path: |
             target/*/build/litebox_runner_linux_userland-*/out
           key: ${{ steps.custom-out-cache.outputs.cache-primary-key }}
+
+  test_arm64_fork_and_pacga:
+    name: Test AArch64 copy-based fork and PACGA
+    runs-on: ubuntu-24.04-arm
+    env:
+      RUSTFLAGS: -Dwarnings
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-rust
+        with:
+          targets: aarch64-unknown-none
+          nextest: true
+          cache: true
+          # build_and_test_arm64's. rust-cache hashes the job's env into the key, so this job's env
+          # must match that job's.
+          shared-key: build_and_test_arm64
+          save-if: false
+      - name: Install iperf3
+        run: |
+          sudo apt install -y iperf3
+      - name: Install diod
+        run: |
+          sudo apt install -y diod
+      # The runner's tests run the broker and the egress proxy that the workspace build puts beside
+      # the runner.
+      - run: ./.github/tools/github_actions_run_cargo build $AARCH64_CRATES
+      - uses: ./.github/actions/userns
+      - name: Test AArch64 copy-based fork
+        # Forces copy-based fork, which refuses to fork a process with shared mappings.
+        # Native runs don't use LiteBox's fork.
+        env:
+          LITEBOX_DISABLE_NATIVE_FORK: "1"
+        run: |
+          ./.github/tools/github_actions_run_cargo nextest -p litebox_runner_linux_userland --features litebox_runner_linux_userland/aarch64_copy_based_fork -E '(binary(run) and test(/fork|hwcaps/) and not test(/^deep_fork|^forked_children_share_futexes|^test_native::|::(sigtimedwait_fork_parent|fork_after_leader_exit)$/)) or (binary(rewritten_guests) and test(sve))'
+      - name: Test AArch64 native TP (PACGA)
+        run: |
+          ./.github/tools/github_actions_run_cargo nextest -p litebox_syscall_rewriter -p litebox_trampoline -p litebox_platform_linux_userland -p litebox_shim_linux --features litebox_platform_linux_userland/aarch64_pacga,litebox_shim_linux/aarch64_pacga
+          # In-process runner tests need a matching native-TP broker.
+          ./.github/tools/github_actions_run_cargo build -p litebox_broker_userland --features litebox_broker_userland/aarch64_pacga
+          ./.github/tools/github_actions_run_cargo nextest -p litebox_runner_linux_userland --features litebox_runner_linux_userland/aarch64_pacga -E '(binary(run) and not test(/^test_native::/)) or binary(rewritten_guests)'
 
   build_macos_guests:
     name: Build Linux C guests for macOS tests
@@ -503,10 +532,9 @@ jobs:
         run: test "$(uname -m)" = arm64
       - uses: ./.github/actions/setup-rust
         with:
-          components: rustfmt,clippy
+          components: clippy
           nextest: true
           cache: true
-      - run: ./.github/tools/github_actions_run_cargo fmt
       - run: ./.github/tools/github_actions_run_cargo clippy --all-targets --all-features $MACOS_AARCH64_CRATES
       - run: ./.github/tools/github_actions_run_cargo build $MACOS_AARCH64_CRATES
       - run: ./.github/tools/github_actions_run_cargo nextest $MACOS_AARCH64_CRATES
