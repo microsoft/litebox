@@ -36,6 +36,7 @@ TARGET=riscv64gc-unknown-linux-gnu
 TOOLS=(-p litebox_broker_userland -p litebox_egress_proxy -p litebox_syscall_rewriter)
 # nextest for the host and the VM: the same version, as the VM runs what the
 # host lists, and 0.9.131 or later, as earlier versions have no RISC-V build.
+# Also pinned in setup-rust's nextest-version input (.github/actions/setup-rust/action.yml).
 NEXTEST_VERSION=0.9.152
 NEXTEST_X86_64_SHA256=d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a
 NEXTEST_RISCV64_SHA256=285cc9c3887370f6bd32fdff6a5af89eb8f64ca1fa5bf98c25164aa52032fad4

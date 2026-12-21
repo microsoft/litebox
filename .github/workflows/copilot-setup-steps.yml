@@ -8,9 +8,11 @@ on:
   push:
     paths:
       - .github/workflows/copilot-setup-steps.yml
+      - .github/actions/setup-rust/**
   pull_request:
     paths:
       - .github/workflows/copilot-setup-steps.yml
+      - .github/actions/setup-rust/**
 
 jobs:
   # The job MUST be called `copilot-setup-steps` or it will not be picked up by Copilot.
@@ -28,9 +30,7 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Set up Rust
-        run: |
-          rustup toolchain install $(awk -F'"' '/channel/{print $2}' rust-toolchain.toml) --profile minimal --no-self-update --component rustfmt,clippy
-      - name: Set up Nextest
-        run: |
-          curl -LsSf https://get.nexte.st/0.9.152/linux | tar zxf - -C ${CARGO_HOME:-~/.cargo}/bin
+      - uses: ./.github/actions/setup-rust
+        with:
+          components: rustfmt,clippy
+          nextest: true

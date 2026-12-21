@@ -1,7 +1,10 @@
 version: 2
 updates:
   - package-ecosystem: "github-actions"
-    directory: "/"
+    directories:
+      - "/"
+      # The composite actions' pinned actions.
+      - "/.github/actions/*"
     groups:
       github-actions:
         patterns: ["*"]

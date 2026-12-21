@@ -1,0 +1,65 @@
+name: Set up Rust
+description: Install the pinned Rust toolchain, and optionally Nextest and rust-cache.
+
+inputs:
+  toolchain-file:
+    description: The rust-toolchain.toml whose channel to install.
+    default: rust-toolchain.toml
+  components:
+    description: Comma-separated rustup components to install.
+    default: ''
+  targets:
+    description: Comma-separated rustup targets to install.
+    default: ''
+  set-default:
+    description: >-
+      Make the toolchain the default and the repository's override, for crates whose own
+      rust-toolchain.toml cargo would otherwise not see from the repository root.
+    default: 'false'
+  nextest:
+    description: Install Nextest.
+    default: 'false'
+  nextest-version:
+    description: The Nextest version to install.
+    # Also pinned in dev_tools/run_riscv64_vm_tests.sh, which installs it in the VM.
+    default: 0.9.152
+  cache:
+    description: Restore (and, per save-if, save) the Rust build cache.
+    default: 'false'
+  shared-key:
+    description: rust-cache's shared key; the job ID if empty.
+    default: ''
+  save-if:
+    description: Whether rust-cache saves the cache at the end of the job.
+    default: ${{ github.event_name == 'push' }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install Rust
+      shell: bash
+      env:
+        TOOLCHAIN_FILE: ${{ inputs.toolchain-file }}
+        COMPONENTS: ${{ inputs.components }}
+        TARGETS: ${{ inputs.targets }}
+        SET_DEFAULT: ${{ inputs.set-default }}
+      run: |
+        channel=$(awk -F'"' '/channel/{print $2}' "$TOOLCHAIN_FILE")
+        rustup toolchain install "$channel" --profile minimal --no-self-update \
+          ${COMPONENTS:+--component "$COMPONENTS"} ${TARGETS:+--target "$TARGETS"}
+        if [[ $SET_DEFAULT == true ]]; then
+          rustup default "$channel"
+          rustup override set "$channel"
+          rustup show
+        fi
+    - name: Install Nextest
+      if: inputs.nextest == 'true'
+      uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+      with:
+        tool: nextest@${{ inputs.nextest-version }}
+    - name: Restore the Rust build cache
+      if: inputs.cache == 'true'
+      uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      with:
+        shared-key: ${{ inputs.shared-key }}
+        save-if: ${{ inputs.save-if }}

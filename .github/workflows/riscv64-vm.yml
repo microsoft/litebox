@@ -37,9 +37,9 @@ jobs:
     steps:
       - name: Check out repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Set up Rust
-        run: |
-          rustup toolchain install $(awk -F'"' '/channel/{print $2}' rust-toolchain.toml) --profile minimal --no-self-update --target riscv64gc-unknown-linux-gnu
+      - uses: ./.github/actions/setup-rust
+        with:
+          targets: riscv64gc-unknown-linux-gnu
       - name: Install RV64 cross toolchain, emulators and mmdebstrap
         # mmdebstrap runs the image's RV64 package scripts through binfmt_misc,
         # with the static emulator, which works inside the image's chroot.
