@@ -55,10 +55,9 @@ const IDKS_DEBUG_FLAG: u8 = 1;
 ))]
 const IDKS_DEBUG_FLAG: u8 = 0;
 const ISOLATION_SOLUTION: &[u8] = b"LVBS";
-/// DER AlgorithmIdentifier for id-ecPublicKey with secp384r1 parameters
-const IDKS_SIGNATURE_ALGORITHM: &[u8; 18] = &[
-    0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x05, 0x2b, 0x81, 0x04,
-    0x00, 0x22,
+/// DER AlgorithmIdentifier for p384::ecdsa::Signature::ALGORITHM_IDENTIFIER (ecdsa-with-SHA384)
+const IDKS_SIGNATURE_ALGORITHM: &[u8; 12] = &[
+    0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03,
 ];
 /// DER AlgorithmIdentifier for SHA-384
 const IDKS_SIGNATURE_HASH_ALGORITHM: &[u8; 13] = &[
@@ -504,13 +503,26 @@ fn identity_signing_key(key: &[u8]) -> Result<Zeroizing<NonZeroScalar>, Errno> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use p384::pkcs8::DecodePublicKey;
+    use p384::pkcs8::{
+        DecodePublicKey,
+        der::{Encode, asn1::ObjectIdentifier},
+        spki::AlgorithmIdentifierRef,
+    };
 
     // Opaque fixture; certificate validation is the verifier's responsibility.
     const TEST_CERT: &[u8] = &[0x30, 0x03, 0x02, 0x01, 0x01];
+    const TEST_SIGNATURE_ALGORITHM: AlgorithmIdentifierRef<'static> = AlgorithmIdentifierRef {
+        oid: ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.3"),
+        parameters: None,
+    };
 
     #[test]
     fn endorsement_has_expected_flat_layouts() {
+        let mut expected_signature_algorithm = [0; IDKS_SIGNATURE_ALGORITHM.len()];
+        let written = TEST_SIGNATURE_ALGORITHM
+            .encode_to_slice(&mut expected_signature_algorithm)
+            .unwrap();
+        assert_eq!(written.len(), expected_signature_algorithm.len());
         let uuid = TeeUuid {
             time_low: 0x1122_3344,
             time_mid: 0x5566,
@@ -552,8 +564,12 @@ mod tests {
                     expected.extend_from_slice(b"LVBS");
                     expected.extend_from_slice(&u32::try_from(cert.len()).unwrap().to_le_bytes());
                     expected.extend_from_slice(cert);
-                    expected.extend_from_slice(&18u32.to_le_bytes());
-                    expected.extend_from_slice(IDKS_SIGNATURE_ALGORITHM);
+                    expected.extend_from_slice(
+                        &u32::try_from(expected_signature_algorithm.len())
+                            .unwrap()
+                            .to_le_bytes(),
+                    );
+                    expected.extend_from_slice(&expected_signature_algorithm);
                     expected.extend_from_slice(&13u32.to_le_bytes());
                     expected.extend_from_slice(IDKS_SIGNATURE_HASH_ALGORITHM);
                     expected.extend_from_slice(&96u32.to_le_bytes());
