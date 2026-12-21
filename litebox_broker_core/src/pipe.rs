@@ -224,8 +224,16 @@ impl PipeObject {
     }
 
     /// A new description for the same end, with independent status flags.
-    pub(crate) fn reopen(&self, flags: FileOpenFlags) -> Result<Self> {
-        Self::new(&self.state, self.endpoint.access, StatusFlags::new(flags)?)
+    pub(crate) fn reopen(
+        &self,
+        access: FileAccessMode,
+        flags: FileOpenFlags,
+    ) -> Result<crate::fs::FileResult<Self>> {
+        // Reopening must not grant access to the opposite endpoint.
+        if access != self.endpoint.access {
+            return Ok(Err(FileError::AccessNotAllowed));
+        }
+        Self::new(&self.state, access, StatusFlags::new(flags)?).map(Ok)
     }
 
     /// Returns the endpoint's access mode and status flags.

@@ -33,7 +33,6 @@ use super::errors::{
 use super::resolver::{Context, DirAnchor, PathOutcome, Resolver, ResolverEntry};
 use super::shared_storage::{SharedFileMapping, SharedMapping};
 use crate::object::{ObjectEntry, ObjectRights};
-use crate::pipe::PipeObject;
 use crate::readiness::{ReadinessRegistration, ReadinessSink, ReadinessSource};
 use crate::terminal::TerminalEndpoint;
 use crate::{BrokerError, BrokerProcess, BrokerTask, Result};
@@ -172,33 +171,27 @@ pub struct HeldFile {
 }
 
 /// A pathname can resolve to a file or to a live pipe endpoint via procfs.
-pub struct Opened(OpenResult);
-
-enum OpenResult {
-    File(HeldFile),
-    Pipe {
-        pipe: PipeObject,
-        rights: ObjectRights,
-    },
+pub struct Opened {
+    object: ObjectEntry,
+    rights: ObjectRights,
 }
 
 impl Opened {
     fn file(file: File, rights: ObjectRights) -> Self {
-        Self(OpenResult::File(HeldFile { file, rights }))
+        Self {
+            object: ObjectEntry::File(file),
+            rights,
+        }
     }
 
     pub(crate) fn into_file(self) -> FileResult<HeldFile> {
-        match self.0 {
-            OpenResult::File(file) => Ok(file),
-            OpenResult::Pipe { .. } => Err(FileError::NoSuchDevice),
-        }
-    }
-
-    fn into_parts(self) -> (ObjectEntry, ObjectRights) {
-        match self.0 {
-            OpenResult::File(HeldFile { file, rights }) => (ObjectEntry::File(file), rights),
-            OpenResult::Pipe { pipe, rights } => (ObjectEntry::Pipe(pipe), rights),
-        }
+        let ObjectEntry::File(file) = self.object else {
+            return Err(FileError::NoSuchDevice);
+        };
+        Ok(HeldFile {
+            file,
+            rights: self.rights,
+        })
     }
 }
 
@@ -255,6 +248,7 @@ impl HeldObject {
     fn reopen(
         &self,
         context: Context<'_>,
+        access: FileAccessMode,
         flags: OFlags,
         required: ObjectRights,
         controlling_terminal: &dyn Fn() -> Option<Arc<dyn TerminalEndpoint>>,
@@ -276,11 +270,7 @@ impl HeldObject {
                 if let ObjectEntry::Pipe(pipe) = &*object
                     && !flags.intersects(OFlags::PATH | OFlags::DIRECTORY)
                 {
-                    // Reopening must not grant access to the opposite endpoint.
-                    if !rights.contains(required)
-                        || flags.contains(OFlags::RDWR)
-                        || flags.contains(OFlags::WRONLY) == pipe.is_read_end()
-                    {
+                    if !rights.contains(required) {
                         return Ok(Err(FileError::AccessNotAllowed));
                     }
                     let mut status = FileOpenFlags::NONE;
@@ -290,10 +280,10 @@ impl HeldObject {
                     if flags.contains(OFlags::APPEND) {
                         status = status | FileOpenFlags::APPEND;
                     }
-                    return Ok(Ok(Opened(OpenResult::Pipe {
-                        pipe: pipe.reopen(status)?,
+                    return Ok(pipe.reopen(access, status)?.map(|pipe| Opened {
+                        object: ObjectEntry::Pipe(pipe),
                         rights: *rights,
-                    })));
+                    }));
                 }
                 let inode = PathOnlyObject {
                     status: object.non_file_status()?,
@@ -913,6 +903,7 @@ where
                 .map(|file| Opened::file(file, ObjectRights::all()))),
             PathOutcome::Object(object) => object.reopen(
                 context,
+                access,
                 oflags,
                 open_required_rights(access, flags)?,
                 controlling_terminal,
@@ -1576,7 +1567,7 @@ pub fn open_for_fd(
     let rights = process.require_object_rights(open_required_rights(access, flags)?)?;
     with_path_anchor(process, directory, path, |caller, directory| {
         let mut reference = process.reserve_object_reference(rights)?;
-        let (object, rights) = match process.file_service()?.open(
+        let Opened { object, rights } = match process.file_service()?.open(
             directory,
             path,
             Context::new(user, caller),
@@ -1585,7 +1576,7 @@ pub fn open_for_fd(
             mode,
             &|| crate::process_group::controlling_terminal(process),
         )? {
-            Ok(opened) => opened.into_parts(),
+            Ok(opened) => opened,
             Err(error) => return Ok(Err(error)),
         };
         let kind = object.transferred_fd_kind().ok_or(BrokerError::Internal)?;
