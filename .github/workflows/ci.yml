@@ -21,33 +21,23 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build_and_test:
-    name: Build and Test
+  lint:
+    name: Lint
     runs-on: ubuntu-latest
     env:
       RUSTFLAGS: -Dwarnings
     steps:
       - name: Check out repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Use Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
       - uses: ./.github/actions/setup-rust
         with:
           components: rustfmt,clippy
           targets: x86_64-unknown-linux-gnu,x86_64-unknown-none
-          nextest: true
           cache: true
-          shared-key: linux-x86_64-stable
+          # Build and Test's, for the build scripts and proc macros. rust-cache hashes the job's
+          # env into the key, so this job's env must match that job's.
+          shared-key: build_and_test
           save-if: false
-      - name: Install iperf3
-        run: |
-          sudo apt install -y iperf3
-      - name: Install diod
-        run: |
-          sudo apt install -y diod
-      - name: Install AArch64 binutils
-        run: |
-          sudo apt install -y binutils-aarch64-linux-gnu
       - run: ./.github/tools/github_actions_run_cargo fmt
       - run: |
           ./.github/tools/github_actions_run_cargo clippy --all-targets --all-features --workspace --exclude litebox_runner_lvbs --exclude litebox_runner_optee_on_qemu --exclude litebox_runner_optee_on_vm_userland --exclude litebox_runner_linux_on_vm_userland --exclude litebox_runner_vm_kernel --exclude litebox_runner_snp --exclude litebox_runner_optee_on_linux_userland --exclude litebox_runner_linux_on_macos_userland --exclude litebox_runner_magnetar
@@ -70,6 +60,37 @@ jobs:
           # their directories and tested in the `test_vmm` job.
           # `litebox_runner_optee_on_linux_userland` conflicts with `litebox_runner_linux_userland` due to
           # feature unification (`optee_syscall` versus `linux_syscall`). Build it separately for now.
+      - name: Build documentation (fail on warnings)
+        env:
+          RUSTDOCFLAGS: -Dwarnings
+        run: ./.github/tools/github_actions_run_cargo doc --no-deps --all-features --document-private-items --workspace --exclude litebox_runner_lvbs --exclude litebox_runner_optee_on_qemu --exclude litebox_runner_optee_on_vm_userland --exclude litebox_runner_linux_on_vm_userland --exclude litebox_runner_vm_kernel --exclude litebox_runner_snp --exclude litebox_runner_linux_on_macos_userland --exclude litebox_runner_magnetar
+
+  build_and_test:
+    name: Build and Test
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: -Dwarnings
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Use Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: ./.github/actions/setup-rust
+        with:
+          targets: x86_64-unknown-linux-gnu,x86_64-unknown-none
+          nextest: true
+          cache: true
+          # Lint restores it too.
+          shared-key: build_and_test
+      - name: Install iperf3
+        run: |
+          sudo apt install -y iperf3
+      - name: Install diod
+        run: |
+          sudo apt install -y diod
+      - name: Install AArch64 binutils
+        run: |
+          sudo apt install -y binutils-aarch64-linux-gnu
       - run: |
           ./.github/tools/github_actions_run_cargo build
           ./.github/tools/github_actions_run_cargo build -p litebox_runner_optee_on_linux_userland
@@ -117,10 +138,6 @@ jobs:
           # We need to run `cargo test --doc` separately because doc tests
           # aren't included in nextest at the moment. See relevant discussion at
           # https://github.com/nextest-rs/nextest/issues/16
-      - name: Build documentation (fail on warnings)
-        env:
-          RUSTDOCFLAGS: -Dwarnings
-        run: ./.github/tools/github_actions_run_cargo doc --no-deps --all-features --document-private-items --workspace --exclude litebox_runner_lvbs --exclude litebox_runner_optee_on_qemu --exclude litebox_runner_optee_on_vm_userland --exclude litebox_runner_linux_on_vm_userland --exclude litebox_runner_vm_kernel --exclude litebox_runner_snp --exclude litebox_runner_linux_on_macos_userland --exclude litebox_runner_magnetar
       # Base-branch saves avoid large PR-scoped caches evicting dependency caches.
       # Save before cleanup: rust-cache's post step does not preserve these fixtures.
       - name: Save Linux test fixtures
@@ -991,7 +1008,7 @@ jobs:
           # Keep the rust-cache job/shared key, platform and environment hash;
           # only its final lock/manifest hash is superseded.
           KEY_PATTERNS: |
-            ^(?<prefix>v0-rust-(?:linux-x86_64-stable|nightly-bare-metal|build_and_test_riscv64)-Linux-x64-[0-9a-f]{8}-)[0-9a-f]{8}$
+            ^(?<prefix>v0-rust-(?:build_and_test|linux-x86_64-stable|nightly-bare-metal|build_and_test_riscv64)-Linux-x64-[0-9a-f]{8}-)[0-9a-f]{8}$
             ^(?<prefix>v0-rust-build_and_test_arm64-Linux-arm64-[0-9a-f]{8}-)[0-9a-f]{8}$
             ^(?<prefix>v0-rust-build_and_test_macos_arm64-Darwin-arm64-[0-9a-f]{8}-)[0-9a-f]{8}$
             ^(?<prefix>v0-rust-build_and_test_windows-Windows_NT-x64-[0-9a-f]{8}-)[0-9a-f]{8}$
