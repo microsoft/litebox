@@ -48,6 +48,30 @@ env:
     -p litebox_guest_service_protocol
     -p litebox_guest_service
     -p litebox_containerd_shim
+  # Crates that build and run on Windows.
+  WINDOWS_CRATES: >-
+    -p litebox_common_linux
+    -p litebox_common_windows
+    -p litebox_egress_proxy
+    -p litebox_syscall_rewriter
+    -p litebox_trampoline
+    -p litebox_packager
+    -p litebox_broker_protocol
+    -p litebox_broker_transport
+    -p litebox_broker_local_userland
+    -p litebox_broker_core
+    -p litebox_broker_local
+    -p litebox_broker_host
+    -p litebox_broker_transport_windows_userland
+    -p litebox_broker_platform_windows_userland
+    -p litebox_broker_userland
+    -p litebox_platform_windows_userland
+    -p litebox_shim_linux
+    -p litebox_shim_windows
+    -p litebox_runner_linux_on_windows_userland
+    -p litebox_runner_windows_userland
+    -p litebox_containerd_shim
+    -p dev_test_support
 
 jobs:
   lint:
@@ -642,30 +666,6 @@ jobs:
     env:
       RUSTFLAGS: -Dwarnings
       RUSTDOCFLAGS: -Dwarnings
-      # Crates that build and run on Windows.
-      WINDOWS_CRATES: >-
-        -p litebox_common_linux
-        -p litebox_common_windows
-        -p litebox_egress_proxy
-        -p litebox_syscall_rewriter
-        -p litebox_trampoline
-        -p litebox_packager
-        -p litebox_broker_protocol
-        -p litebox_broker_transport
-        -p litebox_broker_local_userland
-        -p litebox_broker_core
-        -p litebox_broker_local
-        -p litebox_broker_host
-        -p litebox_broker_transport_windows_userland
-        -p litebox_broker_platform_windows_userland
-        -p litebox_broker_userland
-        -p litebox_platform_windows_userland
-        -p litebox_shim_linux
-        -p litebox_shim_windows
-        -p litebox_runner_linux_on_windows_userland
-        -p litebox_runner_windows_userland
-        -p litebox_containerd_shim
-        -p dev_test_support
     steps:
       - name: Check Linux guest build result
         if: needs.build_windows_guests.result != 'success'
@@ -681,11 +681,11 @@ jobs:
           architecture: x64
       - uses: ./.github/actions/setup-rust
         with:
-          components: rustfmt,clippy
           targets: x86_64-pc-windows-msvc,x86_64-unknown-none,x86_64-unknown-linux-musl
           nextest: true
           cache: true
-      - run: cargo clippy --locked --verbose --all-targets --all-features ($env:WINDOWS_CRATES -split ' ')
+          # lint_windows restores it too.
+          shared-key: build_and_test_windows
       - run: cargo build --locked --verbose ($env:WINDOWS_CRATES -split ' ')
       - name: Identify Windows OCI test fixtures
         id: fixture-key
@@ -737,8 +737,6 @@ jobs:
           # We need to run `cargo test --doc` separately because doc tests
           # aren't included in nextest at the moment. See relevant discussion at
           # https://github.com/nextest-rs/nextest/issues/16
-      - name: Build documentation (fail on warnings)
-        run: cargo doc --locked --verbose --no-deps --all-features --document-private-items ($env:WINDOWS_CRATES -split ' ')
       # Save before rust-cache's post step, and avoid large PR-scoped caches.
       - name: Save Windows OCI test fixtures
         if: >-
@@ -756,6 +754,28 @@ jobs:
         # Fixtures are cached separately above; keep them out of rust-cache.
         run: |
           Remove-Item -Recurse -Force -ErrorAction SilentlyContinue target/tmp/windows_python_rewriter, target/tmp/windows_node_rewriter
+
+  lint_windows:
+    name: Lint Windows
+    runs-on: windows-latest
+    env:
+      RUSTFLAGS: -Dwarnings
+      RUSTDOCFLAGS: -Dwarnings
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-rust
+        with:
+          components: clippy
+          targets: x86_64-pc-windows-msvc,x86_64-unknown-none,x86_64-unknown-linux-musl
+          cache: true
+          # build_and_test_windows's, for the build scripts and proc macros. rust-cache hashes the
+          # job's env into the key, so this job's env must match that job's.
+          shared-key: build_and_test_windows
+          save-if: false
+      - run: cargo clippy --locked --verbose --all-targets --all-features ($env:WINDOWS_CRATES -split ' ')
+      - name: Build documentation (fail on warnings)
+        run: cargo doc --locked --verbose --no-deps --all-features --document-private-items ($env:WINDOWS_CRATES -split ' ')
 
   build_and_test_snp:
     name: Build and Test SNP
