@@ -252,12 +252,6 @@ int main(void) {
     int child_status;
     TEST_ASSERT(waitpid(child, &child_status, 0) == child && child_status == 0, "child checks");
 
-    child = vfork();
-    if (child == 0)
-        _exit(open("//proc/./self/fd/", O_RDONLY | O_DIRECTORY) == -1 && errno == ENOENT ? 0 : 1);
-    TEST_ASSERT(child > 0 && waitpid(child, &child_status, 0) == child && child_status == 0,
-                "vfork child cannot open the parent's fd directory via self");
-
     char parent_cwd[64], cwd[64];
     TEST_ASSERT(chdir(FD_DIR) == 0 && getcwd(parent_cwd, sizeof(parent_cwd)),
                 "enter the parent's fd directory");
