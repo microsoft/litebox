@@ -258,6 +258,24 @@ int main(void) {
     TEST_ASSERT(child > 0 && waitpid(child, &child_status, 0) == child && child_status == 0,
                 "vfork child cannot open the parent's fd directory via self");
 
+    char parent_cwd[64], cwd[64];
+    TEST_ASSERT(chdir(FD_DIR) == 0 && getcwd(parent_cwd, sizeof(parent_cwd)),
+                "enter the parent's fd directory");
+    child = vfork();
+    if (child == 0) {
+        if (!getcwd(cwd, sizeof(cwd)) || strcmp(cwd, parent_cwd))
+            _exit(1);
+        if (chdir("/dev/fd") || !getcwd(cwd, sizeof(cwd)))
+            _exit(2);
+        snprintf(path, sizeof(path), "/proc/%d/fd", getpid());
+        _exit(strcmp(cwd, path) ? 3 : 0);
+    }
+    TEST_ASSERT(child > 0 && waitpid(child, &child_status, 0) == child && child_status == 0,
+                "vfork child can name both inherited and own fd directories");
+    TEST_ASSERT(getcwd(cwd, sizeof(cwd)) && !strcmp(cwd, parent_cwd),
+                "child did not change the parent's cwd");
+    TEST_ASSERT(chdir("/") == 0, "leave the fd directory");
+
     snprintf(path, sizeof(path), "/dev/fd/%d", DUP_FD);
     snprintf(held_link, sizeof(held_link), "/dev/fd/0%d", DUP_FD);
     child = vfork();

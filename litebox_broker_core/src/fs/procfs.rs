@@ -579,8 +579,8 @@ impl Backend for ProcFs {
                 Some(vec![pid.0.to_string()])
             }
             Directory::Fds(p) if caller.process().is_some() => {
-                let process = Directory::own_process(p, caller)?;
-                Some(vec![process.id().0.to_string(), String::from("fd")])
+                let (_, pid) = Directory::visible_process(p, caller)?;
+                Some(vec![pid.0.to_string(), String::from("fd")])
             }
             // A contextless walking snapshot cannot name a PID directory.
             Directory::Process(_) | Directory::Fds(_) => None,

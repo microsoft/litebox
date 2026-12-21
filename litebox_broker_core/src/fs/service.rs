@@ -2007,7 +2007,7 @@ fn enter_directory(
 /// Returns the current name of the caller's or its pending child's working directory.
 pub fn getcwd(process: &BrokerProcess, io: IoTarget) -> ServiceResult<String> {
     process.require_object_rights(ObjectRights::WAIT)?;
-    process.with_fd_target(io, |target| cwd_path(&target, Caller::new(process)))
+    process.with_fd_target(io, |target| cwd_path(&target, Caller::new(&target)))
 }
 
 /// Records the regular file a reference owned by the caller opens as the caller's executable.
