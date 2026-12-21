@@ -488,15 +488,16 @@ impl<Platform: ShimPlatform> Task<Platform> {
         if io.pending_child().is_some() {
             // Fail at open: CPython falls back to closing fds individually only if opening the
             // directory fails, not getdents.
-            // XXX: Resolve procfs against the child once it can make filesystem requests as itself.
+            let components = path
+                .path
+                .split('/')
+                .filter(|part| !matches!(*part, "" | "."));
+            let nofollow_link = flags.contains(OFlags::NOFOLLOW) && path.path.ends_with("/fd");
             if path.path.starts_with('/')
-                && path
-                    .path
-                    .split('/')
-                    .filter(|part| !matches!(*part, "" | "."))
-                    .eq(["proc", "self", "fd"])
+                && (components.clone().eq(["proc", "self", "fd"])
+                    || (!nofollow_link && components.eq(["dev", "fd"])))
             {
-                log_unsupported!("opening /proc/self/fd in a vfork child");
+                log_unsupported!("opening a descriptor directory in a vfork child");
                 return Err(Errno::ENOENT);
             }
             options |= OFlags::NOCTTY;

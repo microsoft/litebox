@@ -75,7 +75,47 @@ static int open_path_only(int dir, int fd) {
     return held;
 }
 
+static void check_dev_fd(void) {
+    char path[64];
+    struct stat st;
+    TEST_ASSERT(lstat("/dev/fd", &st) == 0 && S_ISLNK(st.st_mode) &&
+                    readlink("/dev/fd", path, sizeof(path)) == sizeof(FD_DIR) - 1 &&
+                    memcmp(path, FD_DIR, sizeof(FD_DIR) - 1) == 0 &&
+                    stat("/dev/fd", &st) == 0 && S_ISDIR(st.st_mode),
+                "/dev/fd links to the caller's descriptor directory");
+
+    int ends[2];
+    TEST_ASSERT(pipe(ends) == 0, "create pipe to reopen");
+    snprintf(path, sizeof(path), "/dev/fd/%d", ends[0]);
+    int reader = open(path, O_RDONLY | O_NONBLOCK);
+    int flags = fcntl(reader, F_GETFL);
+    TEST_ASSERT(reader >= 0 && flags >= 0 && (flags & O_NONBLOCK) &&
+                    !(fcntl(ends[0], F_GETFL) & O_NONBLOCK),
+                "reopened reader has independent flags");
+    char byte;
+    expect_errno(read(reader, &byte, 1), EAGAIN, "reopened reader is nonblocking");
+    snprintf(path, sizeof(path), "/dev/fd/%d", ends[1]);
+    int writer = open(path, O_WRONLY | O_APPEND);
+    flags = fcntl(writer, F_GETFL);
+    TEST_ASSERT(flags >= 0 && (flags & O_APPEND) && !(fcntl(ends[1], F_GETFL) & O_APPEND),
+                "reopened writer has independent append status");
+    TEST_ASSERT(writer >= 0 && close(ends[0]) == 0 && close(ends[1]) == 0,
+                "close the original descriptions");
+    expect_errno(read(reader, &byte, 1), EAGAIN, "reopened writer prevents EOF");
+    TEST_ASSERT(write(writer, "x", 1) == 1 && read(reader, &byte, 1) == 1 && byte == 'x' &&
+                    close(writer) == 0 && read(reader, &byte, 1) == 0,
+                "reopened ends transfer data until the last writer closes");
+    snprintf(path, sizeof(path), "/dev/fd/%d", reader);
+    int drained = open(path, O_RDONLY | O_NONBLOCK);
+    TEST_ASSERT(drained >= 0 && close(reader) == 0, "reopen after the last writer closes");
+    expect_poll_has(drained, POLLIN, POLLHUP, "drained pipe reports hangup");
+    TEST_ASSERT(read(drained, &byte, 1) == 0, "drained pipe returns EOF");
+    expect_poll_has(drained, POLLIN, POLLHUP, "hangup persists after EOF");
+    TEST_ASSERT(close(drained) == 0, "close drained pipe");
+}
+
 int main(void) {
+    check_dev_fd();
     int dir = open(FD_DIR, O_RDONLY | O_DIRECTORY);
     TEST_ASSERT(dir >= 0 && dir < FD_LIMIT, "open own fd directory");
     uint64_t before[FD_LIMIT], after[FD_LIMIT], during[FD_LIMIT];
@@ -212,11 +252,44 @@ int main(void) {
     int child_status;
     TEST_ASSERT(waitpid(child, &child_status, 0) == child && child_status == 0, "child checks");
 
+    char parent_cwd[64], cwd[64];
+    TEST_ASSERT(chdir(FD_DIR) == 0 && getcwd(parent_cwd, sizeof(parent_cwd)),
+                "enter the parent's fd directory");
     child = vfork();
-    if (child == 0)
-        _exit(open("//proc/./self/fd/", O_RDONLY | O_DIRECTORY) == -1 && errno == ENOENT ? 0 : 1);
+    if (child == 0) {
+        if (!getcwd(cwd, sizeof(cwd)) || strcmp(cwd, parent_cwd))
+            _exit(1);
+        if (chdir("/dev/fd") || !getcwd(cwd, sizeof(cwd)))
+            _exit(2);
+        snprintf(path, sizeof(path), "/proc/%d/fd", getpid());
+        _exit(strcmp(cwd, path) ? 3 : 0);
+    }
     TEST_ASSERT(child > 0 && waitpid(child, &child_status, 0) == child && child_status == 0,
-                "vfork child cannot open the parent's fd directory via self");
+                "vfork child can name both inherited and own fd directories");
+    TEST_ASSERT(getcwd(cwd, sizeof(cwd)) && !strcmp(cwd, parent_cwd),
+                "child did not change the parent's cwd");
+    TEST_ASSERT(chdir("/") == 0, "leave the fd directory");
+
+    snprintf(path, sizeof(path), "/dev/fd/%d", DUP_FD);
+    snprintf(held_link, sizeof(held_link), "/dev/fd/0%d", DUP_FD);
+    child = vfork();
+    if (child == 0) {
+        if (open("/dev/fd", O_PATH | O_NOFOLLOW) < 0)
+            _exit(1);
+        if (readlink(held_link, content, sizeof(content)) != -1 || errno != ENOENT)
+            _exit(2);
+        if (close(DUP_FD) || open(path, O_WRONLY) != -1 || errno != ENOENT)
+            _exit(3);
+        if (dup2(pipefd[1], DUP_FD) != DUP_FD)
+            _exit(4);
+        int out = open(path, O_WRONLY);
+        _exit(out >= 0 && write(out, "v", 1) == 1 ? 0 : 5);
+    }
+    TEST_ASSERT(child > 0 && waitpid(child, &child_status, 0) == child && child_status == 0,
+                "vfork child reopens its own replacement through /dev/fd");
+    expect_poll_has(pipefd[0], POLLIN, POLLIN, "child wrote to the replacement pipe");
+    TEST_ASSERT(read(pipefd[0], content, 1) == 1 && content[0] == 'v',
+                "read child output from the pipe");
 
     snapshot(dir, during, 1);
     TEST_ASSERT(memcmp(during, after, sizeof(during)) == 0, "closing entries did not skip any");

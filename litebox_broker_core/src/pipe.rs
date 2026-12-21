@@ -89,7 +89,12 @@ impl Fifo {
         if needs_reader && inner.readers == 0 {
             return Ok(Err(FileError::NoSuchDevice));
         }
-        let pipe = PipeObject::attach(&state, &mut inner, flags.access, status)?;
+        let peer_opens = match flags.access {
+            FileAccessMode::ReadOnly if inner.writers == 0 => Some(inner.writer_opens),
+            FileAccessMode::WriteOnly if inner.readers == 0 => Some(inner.reader_opens),
+            _ => None,
+        };
+        let pipe = PipeObject::attach(&state, &mut inner, flags.access, status, peer_opens)?;
         drop(inner);
         Ok(Ok(Arc::new(pipe)))
     }
@@ -144,7 +149,7 @@ impl PipeObject {
         access: FileAccessMode,
         status: StatusFlags,
     ) -> Result<Self> {
-        Self::attach(state, &mut state.write(), access, status)
+        Self::attach(state, &mut state.write(), access, status, None)
     }
 
     /// Adds an endpoint to `state`, whose lock `inner` is held.
@@ -153,6 +158,7 @@ impl PipeObject {
         inner: &mut PipeState,
         access: FileAccessMode,
         status: StatusFlags,
+        peer_opens: Option<u64>,
     ) -> Result<Self> {
         inner
             .endpoints
@@ -166,10 +172,9 @@ impl PipeObject {
             inner.writers += 1;
             inner.writer_opens += 1;
         }
-        let met_peer = inner.readers != 0 && inner.writers != 0;
         let endpoint = Arc::new(Endpoint {
             access,
-            peer_opens: (!met_peer).then(|| inner.peer_opens(access)),
+            peer_opens,
             watchers: spin::Mutex::default(),
             opening: AtomicBool::new(false),
         });
@@ -187,7 +192,7 @@ impl PipeObject {
     pub(crate) fn begin_open_wait(&self) -> bool {
         // Under the state lock, so a peer arriving later publishes the open's readiness.
         let state = self.state.read();
-        let waiting = !self.nonblocking() && !self.endpoint.met_peer(&state);
+        let waiting = !self.nonblocking() && self.endpoint.awaiting_first_peer(&state);
         self.endpoint.opening.store(waiting, Ordering::Relaxed);
         waiting
     }
@@ -196,14 +201,14 @@ impl PipeObject {
     /// endpoint under the same lock as peer attachment.
     pub(crate) fn resume_open(&self, final_attempt: bool) -> bool {
         let mut state = self.state.write();
-        let met_peer = self.endpoint.met_peer(&state);
-        if met_peer || final_attempt {
+        let waiting = self.endpoint.awaiting_first_peer(&state);
+        if !waiting || final_attempt {
             self.endpoint.opening.store(false, Ordering::Relaxed);
         }
-        if !met_peer && final_attempt {
+        if waiting && final_attempt {
             state.detach(&self.endpoint);
         }
-        met_peer
+        !waiting
     }
 
     /// Withdraw an endpoint without installing a descriptor, even if a peer arrived.
@@ -216,6 +221,19 @@ impl PipeObject {
     /// Returns whether this is the read end.
     pub(crate) fn is_read_end(&self) -> bool {
         self.endpoint.access == FileAccessMode::ReadOnly
+    }
+
+    /// A new description for the same end, with independent status flags.
+    pub(crate) fn reopen(
+        &self,
+        access: FileAccessMode,
+        flags: FileOpenFlags,
+    ) -> Result<crate::fs::FileResult<Self>> {
+        // Reopening must not grant access to the opposite endpoint.
+        if access != self.endpoint.access {
+            return Ok(Err(FileError::AccessNotAllowed));
+        }
+        Self::new(&self.state, access, StatusFlags::new(flags)?).map(Ok)
     }
 
     /// Returns the endpoint's access mode and status flags.
@@ -307,8 +325,7 @@ impl Drop for PipeObject {
 
 struct Endpoint {
     access: FileAccessMode,
-    /// The opposite direction's open count when this endpoint opened without a peer, or `None`
-    /// if it had one. A reader that has never met a writer reports no hangup.
+    /// The opposite direction's open count for a FIFO opened without a peer.
     peer_opens: Option<u64>,
     watchers: spin::Mutex<ReadinessWatchers>,
     /// Set while a blocking open waits for its first peer.
@@ -316,16 +333,15 @@ struct Endpoint {
 }
 
 impl Endpoint {
-    /// Whether a peer has been open at the same time as this endpoint.
-    fn met_peer(&self, state: &PipeState) -> bool {
+    fn awaiting_first_peer(&self, state: &PipeState) -> bool {
         self.peer_opens
-            .is_none_or(|opens| state.peer_opens(self.access) != opens)
+            .is_some_and(|opens| state.peer_opens(self.access) == opens)
     }
 
     fn readiness(&self, state: &PipeState) -> ReadinessFlags {
-        let met_peer = self.met_peer(state);
+        let waiting = self.awaiting_first_peer(state);
         // A pending descriptor waits for the open, not for data in the queue.
-        if self.opening.load(Ordering::Relaxed) && met_peer {
+        if self.opening.load(Ordering::Relaxed) && !waiting {
             return ReadinessFlags::READ;
         }
         let mut flags = ReadinessFlags::default();
@@ -333,7 +349,7 @@ impl Endpoint {
             if !state.data.is_empty() {
                 flags = flags | ReadinessFlags::READ;
             }
-            if state.writers == 0 && met_peer {
+            if state.writers == 0 && !waiting {
                 flags = flags | ReadinessFlags::CLOSED;
             }
         }

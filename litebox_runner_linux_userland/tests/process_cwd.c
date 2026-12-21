@@ -19,13 +19,13 @@ static void check_cwd_link(const char *expected) {
     assert(cwd_link_matches("/proc/self/cwd", cwd));
 }
 
-static int vfork_cwd_is_separate(const char *parent_link, const char *parent_cwd) {
+static int vfork_cwd_is_separate(const char *parent_cwd) {
     char cwd[4096];
     if (getcwd(cwd, sizeof(cwd)) == NULL || strcmp(cwd, parent_cwd) || chdir("/") != 0 ||
         getcwd(cwd, sizeof(cwd)) == NULL || strcmp(cwd, "/"))
         return 0;
     int fd = open("tmp", O_PATH | O_DIRECTORY);
-    return fd >= 0 && close(fd) == 0 && cwd_link_matches(parent_link, parent_cwd);
+    return fd >= 0 && close(fd) == 0 && cwd_link_matches("/proc/self/cwd", "/");
 }
 
 static void check_detached(void) {
@@ -73,14 +73,9 @@ int main(int argc, char **argv) {
     }
     assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     check_cwd_link(renamed);
-    // Use the PID as seen by this procfs mount, not necessarily by getpid().
-    char proc_pid[32], parent_link[64];
-    ssize_t proc_len = readlink("/proc/self", proc_pid, sizeof(proc_pid));
-    assert(proc_len > 0 && proc_len < (ssize_t)sizeof(proc_pid));
-    snprintf(parent_link, sizeof(parent_link), "/proc/%.*s/cwd", (int)proc_len, proc_pid);
     pid = vfork();
     if (pid == 0)
-        _exit(!vfork_cwd_is_separate(parent_link, renamed));
+        _exit(!vfork_cwd_is_separate(renamed));
     assert(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     check_cwd_link(renamed);
 

@@ -16,9 +16,8 @@ use litebox_broker_protocol::unix_socket::{MAX_UNIX_SOCKET_TRANSFER_SIZE, UNIX_S
 use litebox_platform::buffer::WriteBuffer as _;
 
 use super::{
-    Arc, BrokerOperation, BrokerProcess, BrokerResult, FileError, FileRequest, FileResponse,
-    ReadinessSink, RequestResult, SharedBufferPool, SharedMemory, handle_request,
-    write_shared_buffer,
+    Arc, BrokerProcess, FileError, ReadinessSink, RequestResult, SharedBufferPool, SharedMemory,
+    read_file_path, write_shared_buffer,
 };
 
 pub(super) fn handle<Memory: SharedMemory>(
@@ -261,13 +260,7 @@ fn install_one(
 ) -> RequestResult<FdResponse> {
     let pending = target.reserve_fds::<1>(cloexec)?;
     let handle = create()?;
-    let ([first], _) = pending.install(process, target, [(handle, kind)], readiness)?;
-    Ok(FdResponse::Installed {
-        installed: 0,
-        first,
-        second: None,
-        peer: None,
-    })
+    Ok(pending.install_one(process, target, handle, kind, readiness)?)
 }
 
 fn create<Memory: SharedMemory>(
@@ -278,8 +271,8 @@ fn create<Memory: SharedMemory>(
     buffers: &SharedBufferPool<Memory>,
     readiness: &Arc<dyn ReadinessSink>,
 ) -> RequestResult<FdResponse> {
-    let operation = match object {
-        FdCreate::Open(request) => BrokerOperation::File(FileRequest::Open(request)),
+    let request = match object {
+        FdCreate::Open(request) => request,
         FdCreate::Pipe {
             capacity,
             atomic_write_size,
@@ -404,35 +397,44 @@ fn create<Memory: SharedMemory>(
         }
     };
     let pending = target.reserve_fds::<1>(cloexec)?;
-    let write_file = matches!(&operation, BrokerOperation::File(FileRequest::Open(request))
-        if !request.flags.contains(FileOpenFlags::PATH) && matches!(request.access, FileAccessMode::WriteOnly | FileAccessMode::ReadWrite));
-    let result = handle_request(process, operation, buffers, readiness)?;
-    let handle = match result {
-        BrokerResult::File(FileResponse::Open(response)) => {
-            if write_file {
-                let result = litebox_broker_core::fs::handle_status(process, response.handle);
-                let error = match result {
-                    Ok(Ok(status)) if status.file_type == FileType::Directory => {
-                        Some(FileError::IsDirectory)
-                    }
-                    Ok(Ok(_)) => None,
-                    Ok(Err(error)) => Some(error),
-                    Err(error) => {
-                        let _ = process.close_object_reference(response.handle);
-                        return Err(error.into());
-                    }
-                };
-                if let Some(error) = error {
-                    process.close_object_reference(response.handle)?;
-                    return Ok(FdResponse::FileFailed(error));
-                }
+    let path = read_file_path(buffers, request.path)?;
+    let (handle, kind) = match litebox_broker_core::fs::open_for_fd(
+        process,
+        request.dir,
+        &path,
+        request.user,
+        request.access,
+        request.flags,
+        request.mode,
+        readiness,
+    )? {
+        Ok(opened) => opened,
+        Err(error) => return Ok(FdResponse::FileFailed(error)),
+    };
+    if kind != FdKind::File {
+        return Ok(pending.install_one(process, target, handle, kind, readiness)?);
+    }
+    if !request.flags.contains(FileOpenFlags::PATH)
+        && matches!(
+            request.access,
+            FileAccessMode::WriteOnly | FileAccessMode::ReadWrite
+        )
+    {
+        let error = match litebox_broker_core::fs::handle_status(process, handle) {
+            Ok(Ok(status)) if status.file_type == FileType::Directory => {
+                Some(FileError::IsDirectory)
             }
-            response.handle
-        }
-        BrokerResult::File(FileResponse::Failed(error)) => {
+            Ok(Ok(_)) => None,
+            Ok(Err(error)) => Some(error),
+            Err(error) => {
+                let _ = process.close_object_reference(handle);
+                return Err(error.into());
+            }
+        };
+        if let Some(error) = error {
+            process.close_object_reference(handle)?;
             return Ok(FdResponse::FileFailed(error));
         }
-        _ => unreachable!(),
-    };
+    }
     Ok(process.install_open_file(target, handle, pending, readiness)?)
 }
