@@ -1349,20 +1349,16 @@ impl<'a> Found<'a> {
         if claim.broker.has_failed() {
             claim.kill("broker association failed");
         }
-        let threads = claim.threads.borrow().clone();
         let alone = claim.live_threads() == 1;
         // Before polling, which may publish (e.g., input) to a process
         // polled already; after, as polling ended waits.
         claim.mark_notification_waiter();
-        let turns: Vec<Turn> = threads
-            .iter()
-            .map(|thread| claim.turn(thread, alone))
-            .collect();
-        claim.mark_notification_waiter();
+        // `turn` may borrow the list again, but never adds or reaps a thread.
+        let threads = claim.threads.borrow();
         let mut best: Option<(Key, &Arc<Thread>)> = None;
         let mut runnable = 0;
-        for (thread, turn) in threads.iter().zip(turns) {
-            match turn {
+        for thread in threads.iter() {
+            match claim.turn(thread, alone) {
                 Turn::Runnable => {
                     runnable += 1;
                     let cpu_time = &thread.cpu_time;
@@ -1397,6 +1393,7 @@ impl<'a> Found<'a> {
                 Turn::Running | Turn::Stopped => {}
             }
         }
+        claim.mark_notification_waiter();
         claim.set_runnable(best.map(|(key, _)| key.0));
         let Some((key, thread)) = best else {
             return;
@@ -1406,8 +1403,10 @@ impl<'a> Found<'a> {
             claim.share();
             return;
         }
+        let thread = thread.clone();
+        drop(threads);
         let best = Best {
-            thread: thread.clone(),
+            thread,
             claim,
             key,
             siblings: runnable > 1,
