@@ -77,6 +77,7 @@ jobs:
   lint:
     name: Lint
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       RUSTFLAGS: -Dwarnings
     steps:
@@ -121,6 +122,7 @@ jobs:
   build_and_test:
     name: Build and Test
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       RUSTFLAGS: -Dwarnings
     steps:
@@ -326,6 +328,7 @@ jobs:
   build_and_test_riscv64:
     name: Build and Test (RV64 Linux, QEMU user mode)
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
       RUSTFLAGS: -Dwarnings
       CARGO_BUILD_TARGET: riscv64gc-unknown-linux-gnu
@@ -405,6 +408,7 @@ jobs:
   build_and_test_arm64:
     name: Build and Test (AArch64)
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
     env:
       RUSTFLAGS: -Dwarnings
       # Non-default features shared by the explicit TP configurations. The
@@ -475,6 +479,7 @@ jobs:
   test_arm64_fork_and_pacga:
     name: Test AArch64 copy-based fork and PACGA
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
     env:
       RUSTFLAGS: -Dwarnings
     steps:
@@ -516,6 +521,7 @@ jobs:
   build_macos_guests:
     name: Build Linux C guests for macOS tests
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: bash .github/tools/build_macos_guests.sh "$RUNNER_TEMP/macos-guests"
@@ -532,6 +538,7 @@ jobs:
     # Fail the required macOS check rather than skipping it if the guest build fails.
     if: ${{ !cancelled() }}
     runs-on: xcode-27
+    timeout-minutes: 30
     env:
       RUSTFLAGS: -Dwarnings
       MACOS_AARCH64_CRATES: >-
@@ -588,6 +595,7 @@ jobs:
   build_and_test_lvbs:
     name: Build and Test LVBS
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       RUSTFLAGS: -Dwarnings
     steps:
@@ -646,6 +654,7 @@ jobs:
   build_windows_guests:
     name: Build Linux C guests for Windows tests
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: bash .github/tools/build_windows_guests.sh "$RUNNER_TEMP/windows-guests"
@@ -663,6 +672,7 @@ jobs:
     # Fail the required Windows check rather than skipping it if the guest build fails.
     if: ${{ !cancelled() }}
     runs-on: windows-latest
+    timeout-minutes: 30
     env:
       RUSTFLAGS: -Dwarnings
       RUSTDOCFLAGS: -Dwarnings
@@ -758,6 +768,7 @@ jobs:
   lint_windows:
     name: Lint Windows
     runs-on: windows-latest
+    timeout-minutes: 30
     env:
       RUSTFLAGS: -Dwarnings
       RUSTDOCFLAGS: -Dwarnings
@@ -780,6 +791,7 @@ jobs:
   build_and_test_snp:
     name: Build and Test SNP
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       RUSTFLAGS: -Dwarnings
     steps:
@@ -803,6 +815,7 @@ jobs:
   build_magnetar:
     name: Build Magnetar
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       RUSTFLAGS: -Dwarnings
     steps:
@@ -830,6 +843,7 @@ jobs:
   confirm_no_std:
     name: Confirm no_std
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Check out repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1040,6 +1054,7 @@ jobs:
       - build_and_test_windows
     if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/ulitebox' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     continue-on-error: true
     permissions:
       actions: write

@@ -31,6 +31,7 @@ jobs:
       (github.event.action == 'labeled' && github.event.label.name == 'riscv64-vm') ||
       (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'riscv64-vm'))
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
       RUSTFLAGS: -Dwarnings
       CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: riscv64-linux-gnu-gcc
