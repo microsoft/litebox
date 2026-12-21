@@ -18,10 +18,6 @@ pub struct ExQuotaReservation(QuotaReservation);
 pub struct ExPidNamespaceOptions(PidNamespaceOptions);
 
 #[verifier::external_type_specification]
-#[verifier::external_body]
-pub struct ExIdAllocator(IdAllocator);
-
-#[verifier::external_type_specification]
 pub struct ExProcessId(ProcessId);
 
 #[verifier::external_type_specification]
