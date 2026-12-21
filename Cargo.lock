@@ -2124,8 +2124,12 @@ dependencies = [
 name = "litebox_hal"
 version = "0.1.0"
 dependencies = [
+ "bitflags 2.13.1",
  "litebox_util_log",
+ "modular-bitfield",
+ "num_enum",
  "spin 0.10.0",
+ "thiserror 2.0.17",
  "x86_64",
  "zerocopy",
 ]
