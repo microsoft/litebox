@@ -155,11 +155,17 @@ jobs:
         # Fixtures are cached separately above; keep them out of rust-cache.
         run: rm -rf -- target/tmp
 
-  # Note: these VMM jobs share one rust-cache key; on a miss only the first job's save is kept.
-  test_vmm_qemu_linux:
-    name: Build and Test Linux on QEMU (KVM)
+  # Each run builds what it runs. They share one rust-cache key, which only the QEMU debug run
+  # saves: release builds' dependencies are left to compile on every run, to spare cache space.
+  test_vmm_linux:
+    name: Build and Test Linux on VM (${{ matrix.vmm }}, ${{ matrix.profile }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        vmm: [qemu, cloud-hypervisor]
+        profile: [debug, release]
     env:
       RUSTFLAGS: -Dwarnings
     steps:
@@ -169,20 +175,45 @@ jobs:
         with:
           targets: x86_64-unknown-linux-gnu,x86_64-unknown-none
           cache: true
-          shared-key: linux-x86_64-stable
+          shared-key: vm
+          save-if: ${{ github.event_name == 'push' && matrix.vmm == 'qemu' && matrix.profile == 'debug' }}
       - uses: ./.github/actions/vm-tools
         with:
-          packages: qemu-system-x86
-          vhost-device-vsock: true
+          packages: ${{ matrix.vmm == 'qemu' && 'qemu-system-x86' || '' }}
+          vhost-device-vsock: ${{ matrix.vmm == 'qemu' }}
+          cloud-hypervisor: ${{ matrix.vmm == 'cloud-hypervisor' }}
       - uses: ./.github/actions/enable-kvm
       - name: Run static and dynamic Linux programs in a QEMU VM with stacked runners on 2 CPUs with RAM above 4 GiB (KVM)
+        if: matrix.vmm == 'qemu' && matrix.profile == 'debug'
         run: |
           VM_MEM=6G VM_CPUS=2 QEMU_ACCEL=kvm CARGO_BUILD="$PWD/.github/tools/github_actions_run_cargo build" \
             ./dev_tools/run_linux_on_vm_userland.sh
       - name: Run threaded Linux programs in a QEMU VM with stacked runners on 4 CPUs, release (KVM)
+        if: matrix.vmm == 'qemu' && matrix.profile == 'release'
         run: |
           VM_CPUS=4 QEMU_ACCEL=kvm CARGO_BUILD="$PWD/.github/tools/github_actions_run_cargo build" \
             ./dev_tools/run_linux_on_vm_userland.sh -r -t smp -t sched -t fork -t pthread
+      - name: Run Linux programs, with the userland runner's C tests, and OP-TEE TAs in a Cloud Hypervisor VM with stacked runners on 2 CPUs
+        if: matrix.vmm == 'cloud-hypervisor' && matrix.profile == 'debug'
+        # TIMEOUT: the hosted test's one boot takes some 70s.
+        run: |
+          export VMM=cloud-hypervisor VM_CPUS=2 CARGO_BUILD="$PWD/.github/tools/github_actions_run_cargo build"
+          TIMEOUT=300 VM_MEM=6G ./dev_tools/run_linux_on_vm_userland.sh \
+            -t pid1 -t smp -t highmem -t console_flood -t net -t vsock_hybrid -t virtiofs \
+            -t hosted -t hosted_dedicated -t hosted_init
+          ./dev_tools/run_optee_on_vm_userland.sh -t hello-ta
+      - name: Run the userland runner's C tests that are not gated on in a Cloud Hypervisor VM
+        if: matrix.vmm == 'cloud-hypervisor' && matrix.profile == 'debug'
+        # New tests the VM may not support yet: reported, never failing the job.
+        continue-on-error: true
+        run: |
+          VMM=cloud-hypervisor VM_CPUS=2 CARGO_BUILD="$PWD/.github/tools/github_actions_run_cargo build" \
+            ./dev_tools/run_linux_on_vm_userland.sh -t hosted_unlisted
+      - name: Run SMP Linux programs in a Cloud Hypervisor VM with stacked runners on 4 CPUs, release
+        if: matrix.vmm == 'cloud-hypervisor' && matrix.profile == 'release'
+        run: |
+          VMM=cloud-hypervisor VM_CPUS=4 CARGO_BUILD="$PWD/.github/tools/github_actions_run_cargo build" \
+            ./dev_tools/run_linux_on_vm_userland.sh -r -t smp
 
   test_vmm_optee_and_shim:
     name: Build and Test OP-TEE and containerd shim on VMMs (KVM)
@@ -198,7 +229,9 @@ jobs:
           targets: x86_64-unknown-linux-gnu,x86_64-unknown-none
           nextest: true
           cache: true
-          shared-key: linux-x86_64-stable
+          # test_vmm_linux's.
+          shared-key: vm
+          save-if: false
       - uses: ./.github/actions/vm-tools
         with:
           # uidmap: for the containerd shim's privileged tests.
@@ -236,43 +269,6 @@ jobs:
         run: |
           VM_CPUS=2 QEMU_ACCEL=kvm CARGO_BUILD="$PWD/.github/tools/github_actions_run_cargo build" \
             ./dev_tools/run_optee_on_vm_userland.sh -u -t concurrent-sessions -t ta-death -t hello-ta
-
-  test_vmm_cloud_hypervisor:
-    name: Build and Test on Cloud Hypervisor (KVM)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      RUSTFLAGS: -Dwarnings
-    steps:
-      - name: Check out repo
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/setup-rust
-        with:
-          targets: x86_64-unknown-linux-gnu,x86_64-unknown-none
-          cache: true
-          shared-key: linux-x86_64-stable
-      - uses: ./.github/actions/vm-tools
-        with:
-          cloud-hypervisor: true
-      - uses: ./.github/actions/enable-kvm
-      - name: Run Linux programs, with the userland runner's C tests, and OP-TEE TAs in a Cloud Hypervisor VM with stacked runners on 2 CPUs
-        # TIMEOUT: the hosted test's one boot takes some 70s.
-        run: |
-          export VMM=cloud-hypervisor VM_CPUS=2 CARGO_BUILD="$PWD/.github/tools/github_actions_run_cargo build"
-          TIMEOUT=300 VM_MEM=6G ./dev_tools/run_linux_on_vm_userland.sh \
-            -t pid1 -t smp -t highmem -t console_flood -t net -t vsock_hybrid -t virtiofs \
-            -t hosted -t hosted_dedicated -t hosted_init
-          ./dev_tools/run_optee_on_vm_userland.sh -t hello-ta
-      - name: Run the userland runner's C tests that are not gated on in a Cloud Hypervisor VM
-        # New tests the VM may not support yet: reported, never failing the job.
-        continue-on-error: true
-        run: |
-          VMM=cloud-hypervisor VM_CPUS=2 CARGO_BUILD="$PWD/.github/tools/github_actions_run_cargo build" \
-            ./dev_tools/run_linux_on_vm_userland.sh -t hosted_unlisted
-      - name: Run SMP Linux programs in a Cloud Hypervisor VM with stacked runners on 4 CPUs, release
-        run: |
-          VMM=cloud-hypervisor VM_CPUS=4 CARGO_BUILD="$PWD/.github/tools/github_actions_run_cargo build" \
-            ./dev_tools/run_linux_on_vm_userland.sh -r -t smp
 
   build_and_test_riscv64:
     name: Build and Test (RV64 Linux, QEMU user mode)
@@ -987,9 +983,8 @@ jobs:
     # Wait for the cache writers, including the rust-cache post steps.
     needs:
       - build_and_test
-      - test_vmm_qemu_linux
+      - test_vmm_linux
       - test_vmm_optee_and_shim
-      - test_vmm_cloud_hypervisor
       - build_and_test_riscv64
       - build_and_test_arm64
       - build_and_test_macos_arm64
@@ -1008,7 +1003,7 @@ jobs:
           # Keep the rust-cache job/shared key, platform and environment hash;
           # only its final lock/manifest hash is superseded.
           KEY_PATTERNS: |
-            ^(?<prefix>v0-rust-(?:build_and_test|linux-x86_64-stable|nightly-bare-metal|build_and_test_riscv64)-Linux-x64-[0-9a-f]{8}-)[0-9a-f]{8}$
+            ^(?<prefix>v0-rust-(?:build_and_test|vm|nightly-bare-metal|build_and_test_riscv64)-Linux-x64-[0-9a-f]{8}-)[0-9a-f]{8}$
             ^(?<prefix>v0-rust-build_and_test_arm64-Linux-arm64-[0-9a-f]{8}-)[0-9a-f]{8}$
             ^(?<prefix>v0-rust-build_and_test_macos_arm64-Darwin-arm64-[0-9a-f]{8}-)[0-9a-f]{8}$
             ^(?<prefix>v0-rust-build_and_test_windows-Windows_NT-x64-[0-9a-f]{8}-)[0-9a-f]{8}$
