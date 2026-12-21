@@ -10,7 +10,7 @@
 //! a smoltcp socket on the Ethernet interface; unconnected, it takes
 //! datagrams from there only from the destinations it sent to, as the
 //! userland broker's, and, bound to a published port (see
-//! [`super::Publishing`]) at [`GUEST_IPV4_ADDRESS`], from the sources, whose
+//! [`super::Publishing`]) at the guest's IP, from the sources, whose
 //! most recent senders it may reply to, though policy denies them.
 //!
 //! ICMP errors about datagrams to the peer (e.g., port unreachable) become
@@ -22,8 +22,8 @@ use alloc::vec::Vec;
 use core::net::SocketAddrV4;
 use core::time::Duration;
 use litebox_broker_core::socket::{
-    GUEST_IPV4_ADDRESS, GuestSocketBinding, PlatformConnectError, PlatformDatagramReceive,
-    PlatformSocketStatus, is_internal_socket_address, normalize_socket_destination,
+    GuestSocketBinding, PlatformConnectError, PlatformDatagramReceive, PlatformSocketStatus,
+    normalize_socket_destination,
 };
 use litebox_broker_core::{BrokerError, ProcessKey, Result as BrokerResult};
 use litebox_broker_protocol::readiness::ReadinessFlags;
@@ -36,7 +36,7 @@ use smoltcp::iface::SocketHandle;
 use smoltcp::socket::udp::{self, PacketBuffer, PacketMetadata, UdpMetadata};
 use smoltcp::wire::{IpEndpoint, IpListenEndpoint};
 
-use super::{Kind, Publishing, Run, Sockets, Stack, admits, is_broadcast, socket_address, zeroed};
+use super::{Ipv4Config, Kind, Publishing, Run, Sockets, Stack, admits, socket_address, zeroed};
 
 pub(super) const PACKETS: usize = 32;
 
@@ -159,7 +159,7 @@ impl Udp {
             return Ok(SocketOutcome::Failed(SocketError::InvalidArgument));
         }
         let address = binding.local_address();
-        if has_network && (binding.is_wildcard() || *address.ip() == GUEST_IPV4_ADDRESS) {
+        if has_network && !address.ip().is_loopback() {
             // Unlike on Linux, a retired socket's datagrams still to send on
             // the port are dropped, as smoltcp would give it the port's; its
             // buffers are taken over.
@@ -203,7 +203,6 @@ impl Udp {
         self.external.is_some()
             && !binding.is_automatic()
             && publishing.udp_ports.contains(&port)
-            && binding.covers(SocketAddrV4::new(GUEST_IPV4_ADDRESS, port))
             && admits(&publishing.udp_sources, source)
     }
 
@@ -365,18 +364,22 @@ impl Udp {
 
     /// Where a datagram to `destination` goes from: its source, or why it
     /// cannot be sent.
-    fn source_for(&self, destination: SocketAddrV4) -> Result<SocketAddrV4, SocketError> {
+    fn source_for(
+        &self,
+        ipv4: Ipv4Config,
+        destination: SocketAddrV4,
+    ) -> Result<SocketAddrV4, SocketError> {
         let source = self
             .binding
             .as_ref()
             .and_then(|binding| binding.source_address_for_destination(destination))
             .ok_or(SocketError::InvalidArgument)?;
-        if !is_internal_socket_address(destination) {
+        if !ipv4.guest().is_internal(destination) {
             if self.external.is_none() {
                 return Err(SocketError::NetworkUnreachable);
             }
             // As Linux without `SO_BROADCAST`: EACCES.
-            if is_broadcast(*destination.ip()) {
+            if ipv4.is_broadcast(*destination.ip()) {
                 return Err(SocketError::PolicyDenied);
             }
         }
@@ -613,7 +616,8 @@ impl Stack {
             Ok(destination) => destination,
             Err(error) => return Ok(SocketConnectionStatus::Failed(error)),
         };
-        if is_internal_socket_address(destination) && self.udp_bound_to(destination).is_none() {
+        let ipv4 = self.ipv4;
+        if ipv4.guest().is_internal(destination) && self.udp_bound_to(destination).is_none() {
             return Ok(SocketConnectionStatus::Failed(
                 SocketError::ConnectionRefused,
             ));
@@ -624,7 +628,7 @@ impl Stack {
         if udp.binding.is_none() {
             return Err(PlatformConnectError::PeerUnchanged(BrokerError::Internal));
         }
-        if let Err(error) = udp.source_for(destination) {
+        if let Err(error) = udp.source_for(ipv4, destination) {
             return Ok(SocketConnectionStatus::Failed(error));
         }
         udp.peer = Some(destination);
@@ -642,6 +646,7 @@ impl Stack {
         reply_only: bool,
     ) -> BrokerResult<SocketOutcome<usize>> {
         let process = self.entries.get(&id).ok_or(BrokerError::Internal)?.process;
+        let ipv4 = self.ipv4;
         let udp = self.udp_entry(id)?;
         let Some(destination) = destination.or(udp.peer) else {
             return Ok(SocketOutcome::Failed(SocketError::NotConnected));
@@ -656,7 +661,7 @@ impl Stack {
         if udp.write_shutdown {
             return Ok(SocketOutcome::Failed(SocketError::Shutdown));
         }
-        let source = match udp.source_for(destination) {
+        let source = match udp.source_for(ipv4, destination) {
             Ok(source) => source,
             Err(error) => return Ok(SocketOutcome::Failed(error)),
         };
@@ -664,7 +669,7 @@ impl Stack {
         if let Some(error) = udp.pending_error.take() {
             return Ok(SocketOutcome::Failed(error));
         }
-        if !is_internal_socket_address(destination) {
+        if !ipv4.guest().is_internal(destination) {
             let Some(super::Entry {
                 kind: Kind::Udp(udp),
                 ..

@@ -41,28 +41,45 @@ const DEFAULT_TCP_LISTEN_ADDRESS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOC
 const DEFAULT_LOCAL_ADDRESS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0);
 const FIRST_EPHEMERAL_PORT: u16 = 49152;
 
-/// Fixed broker-wide private IPv4 identity of the shared guest network.
+/// Default IPv4 identity of the shared guest network.
 pub const GUEST_IPV4_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
 
-/// Fixed guest-visible address of the host with
+/// Default guest-visible address of the host with
 /// [`SocketAddressing::Isolated`]: a provider on host sockets reaches
 /// host-loopback services there (see [`host_socket_destination`]), and one on
-/// a network device uses it as the gateway. With [`SocketAddressing::Host`],
-/// it has no special meaning.
+/// a network device uses it as the default gateway unless configured otherwise.
+/// With [`SocketAddressing::Host`], it has no special meaning.
 pub const HOST_GATEWAY_IPV4_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 1);
 
-fn is_concrete_internal_address(address: Ipv4Addr) -> bool {
-    address.is_loopback() || address == GUEST_IPV4_ADDRESS
+/// The broker-managed network's own address. Other hosts on the same
+/// subnet are external, including the gateway.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestIpv4(pub Ipv4Addr);
+
+impl Default for GuestIpv4 {
+    fn default() -> Self {
+        Self(GUEST_IPV4_ADDRESS)
+    }
+}
+
+impl GuestIpv4 {
+    fn is_local(self, ip: Ipv4Addr) -> bool {
+        ip.is_loopback() || ip == self.0
+    }
+
+    /// Whether the socket address is unspecified or local to this guest.
+    #[must_use]
+    pub fn is_internal(self, address: SocketAddrV4) -> bool {
+        address.ip().is_unspecified() || self.is_local(*address.ip())
+    }
 }
 
 /// Returns whether the IP is unspecified, loopback, or [`GUEST_IPV4_ADDRESS`].
 ///
-/// The port is ignored. With [`SocketAddressing::Isolated`],
-/// [`HOST_GATEWAY_IPV4_ADDRESS`] remains external and subject to destination
-/// policy.
+/// For providers using the default guest IP. Otherwise use [`GuestIpv4::is_internal`].
 #[must_use]
 pub fn is_internal_socket_address(address: SocketAddrV4) -> bool {
-    address.ip().is_unspecified() || is_concrete_internal_address(*address.ip())
+    GuestIpv4::default().is_internal(address)
 }
 
 /// Returns the host-socket destination for a normalized external destination
@@ -85,7 +102,7 @@ pub fn host_socket_destination(external_destination: SocketAddrV4) -> SocketAddr
 ///
 /// Unspecified destinations use the Linux-compatible loopback interpretation.
 /// Broadcast, multicast, reserved, and nonzero `0/8` destinations are rejected.
-/// The fixed gateway remains guest-visible here and is translated only by
+/// The default gateway remains guest-visible here and is translated only by
 /// [`host_socket_destination`].
 pub fn normalize_socket_destination(
     requested: SocketAddrV4,
@@ -234,16 +251,24 @@ impl GuestPortBinding {
 /// independent port spaces, and guest ports remain independent of host ports.
 #[derive(Clone, Default)]
 pub(crate) struct BrokerSocketPorts {
+    pub(super) guest: GuestIpv4,
     state: Arc<Mutex<BrokerSocketPortState>>,
 }
 
 impl BrokerSocketPorts {
+    pub(super) fn new(guest: GuestIpv4) -> Self {
+        Self {
+            guest,
+            ..Self::default()
+        }
+    }
+
     fn reserve(
         &self,
         request: CreateSocketRequest,
         requested_address: SocketAddrV4,
     ) -> Result<SocketOutcome<(SocketAddrV4, Arc<GuestPortBinding>)>> {
-        if !is_internal_socket_address(requested_address) {
+        if !self.guest.is_internal(requested_address) {
             return Ok(SocketOutcome::Failed(SocketError::AddressNotAvailable));
         }
         let transport = guest_transport(request).ok_or(BrokerError::Internal)?;
@@ -296,6 +321,7 @@ impl Drop for GuestPortBinding {
 /// Broker-authorized guest binding passed to a platform provider.
 #[derive(Clone)]
 pub struct GuestSocketBinding {
+    guest: GuestIpv4,
     local_address: SocketAddrV4,
     transport: GuestTransport,
     automatic: bool,
@@ -304,6 +330,7 @@ pub struct GuestSocketBinding {
 impl GuestSocketBinding {
     fn new(binding: &GuestPortBinding) -> Self {
         Self {
+            guest: binding.ports.guest,
             local_address: binding.local_address(),
             transport: binding.transport,
             automatic: binding.automatic,
@@ -331,7 +358,7 @@ impl GuestSocketBinding {
     /// Checks that this value represents a supported guest binding.
     #[must_use]
     pub fn is_valid(&self) -> bool {
-        self.local_address.port() != 0 && is_internal_socket_address(self.local_address)
+        self.local_address.port() != 0 && self.guest.is_internal(self.local_address)
     }
 
     /// Returns whether this binding belongs to the TCP guest namespace.
@@ -345,8 +372,7 @@ impl GuestSocketBinding {
     pub fn covers(&self, address: SocketAddrV4) -> bool {
         self.is_valid()
             && if self.is_wildcard() {
-                address.port() == self.local_address.port()
-                    && is_concrete_internal_address(*address.ip())
+                address.port() == self.local_address.port() && self.guest.is_local(*address.ip())
             } else {
                 address == self.local_address
             }
@@ -355,8 +381,8 @@ impl GuestSocketBinding {
     /// Selects this binding's guest-visible source for a routed destination.
     ///
     /// Exact loopback bindings cannot leave the guest namespace. Wildcard
-    /// bindings use the primary loopback identity for guest loopback and the
-    /// fixed private guest identity for private-guest and external routes.
+    /// bindings use the primary loopback address for guest loopback and the
+    /// guest's own IP otherwise.
     #[must_use]
     pub fn source_address_for_destination(
         &self,
@@ -367,7 +393,7 @@ impl GuestSocketBinding {
         }
         let destination = normalize_socket_destination(destination).ok()?;
         if !self.is_wildcard() {
-            if self.local_address.ip().is_loopback() && !is_internal_socket_address(destination) {
+            if self.local_address.ip().is_loopback() && !self.guest.is_internal(destination) {
                 return None;
             }
             return Some(self.local_address);
@@ -375,7 +401,7 @@ impl GuestSocketBinding {
         let source_ip = if destination.ip().is_loopback() {
             Ipv4Addr::LOCALHOST
         } else {
-            GUEST_IPV4_ADDRESS
+            self.guest.0
         };
         Some(SocketAddrV4::new(source_ip, self.local_address.port()))
     }
@@ -392,7 +418,9 @@ impl fmt::Debug for GuestSocketBinding {
 
 impl PartialEq for GuestSocketBinding {
     fn eq(&self, other: &Self) -> bool {
-        self.local_address == other.local_address && self.transport == other.transport
+        self.guest == other.guest
+            && self.local_address == other.local_address
+            && self.transport == other.transport
     }
 }
 
@@ -536,11 +564,10 @@ pub struct PlatformDatagramReceive {
 /// reports; core addresses every socket the same way.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SocketAddressing {
-    /// Guests share a private network that core addresses. Core reserves
-    /// each guest port, at [`GUEST_IPV4_ADDRESS`], loopback, or the wildcard
-    /// address, in a namespace of its own, independent of host ports.
-    /// Connections between guest addresses stay within the provider. Other
-    /// destinations, including [`HOST_GATEWAY_IPV4_ADDRESS`], are external;
+    /// Core reserves each guest port, at [`SocketProvider::guest_ipv4`],
+    /// loopback, or the wildcard address, in a namespace of its own,
+    /// independent of host ports. Connections between guest addresses stay
+    /// within the provider. Other destinations are external;
     /// the provider reaches them as destination policy permits, e.g., through
     /// host sockets or a network device.
     #[default]
@@ -557,6 +584,10 @@ pub enum SocketAddressing {
     /// provider. Any other destination is reached only as destination policy
     /// permits, as [`SocketEgressVerdict`] describes.
     Host,
+}
+
+fn valid_host_ip(ip: Ipv4Addr) -> bool {
+    !(ip.is_multicast() || ip.is_broadcast())
 }
 
 impl SocketAddressing {
@@ -579,18 +610,6 @@ impl SocketAddressing {
             return Err(SocketError::InvalidArgument);
         }
         Ok(requested)
-    }
-
-    /// Returns whether a socket may have local IP `ip`. With
-    /// [`Self::Isolated`], that is the unspecified address, loopback, or
-    /// [`GUEST_IPV4_ADDRESS`]. With [`Self::Host`], where the host's own
-    /// addresses are the guest's, it is any unicast or unspecified address:
-    /// not multicast or the limited broadcast address.
-    fn allows_local_ip(self, ip: Ipv4Addr) -> bool {
-        match self {
-            Self::Isolated => ip.is_unspecified() || is_concrete_internal_address(ip),
-            Self::Host => !(ip.is_multicast() || ip.is_broadcast()),
-        }
     }
 }
 
@@ -718,6 +737,11 @@ pub trait SocketProvider: Send + Sync {
     /// change. Core reads it once, when it starts.
     fn addressing(&self) -> SocketAddressing {
         SocketAddressing::Isolated
+    }
+
+    /// The guest's own IP with [`SocketAddressing::Isolated`], fixed for the broker's lifetime.
+    fn guest_ipv4(&self) -> GuestIpv4 {
+        GuestIpv4::default()
     }
 }
 
@@ -956,7 +980,7 @@ pub trait PlatformSocket: Send + Sync {
     /// must preserve the bound port, and its IP replaces an unspecified one
     /// core recorded, as after a wildcard bind. With
     /// [`SocketAddressing::Isolated`], its IP must be accepted by
-    /// [`is_internal_socket_address`], and host addresses must never be
+    /// [`GuestIpv4::is_internal`], and host addresses must never be
     /// exposed. With [`SocketAddressing::Host`], it is the host socket's own,
     /// and a stream for which [`Self::local_address`] returned `None` must not
     /// report one. An unbound datagram must not report a local address.
@@ -1035,6 +1059,7 @@ pub fn create(
         datagram_connects: Mutex::new(()),
         account,
         addressing: process.core.socket_addressing,
+        guest: process.core.socket_ports.guest,
     });
     let socket = SocketObject::new(resource, request, status);
     socket.sync_readiness();
@@ -1437,8 +1462,7 @@ fn transport_connect(
             // a unicast IP, or an unspecified one that `stream_status` refines
             // once the platform reports it.
             Ok(Some(local_address))
-                if local_address.port() != 0
-                    && SocketAddressing::Host.allows_local_ip(*local_address.ip()) =>
+                if local_address.port() != 0 && valid_host_ip(*local_address.ip()) =>
             {
                 attach_binding(object, local_address, None)?;
             }
@@ -1709,7 +1733,9 @@ fn accept_socket(
                 guest_source_lease.port_owner,
                 Some(SourcePortOwner::Guest(_))
             )
-            || !is_internal_socket_address(guest_source_lease.source_address())
+            || !listener_resource
+                .guest
+                .is_internal(guest_source_lease.source_address())
     );
     let covered = match process.core.socket_addressing {
         SocketAddressing::Isolated => listener_resource.port_binding_covers(local_address),
@@ -1717,7 +1743,7 @@ fn accept_socket(
         // only at its own IP unless it listens on the wildcard address.
         SocketAddressing::Host => listener_address.is_some_and(|listener| {
             !local_address.ip().is_unspecified()
-                && SocketAddressing::Host.allows_local_ip(*local_address.ip())
+                && valid_host_ip(*local_address.ip())
                 && local_address.port() == listener.port()
                 && (listener.ip().is_unspecified() || listener.ip() == local_address.ip())
         }),
@@ -1738,6 +1764,7 @@ fn accept_socket(
         datagram_connects: Mutex::new(()),
         account: Arc::clone(&listener_resource.account),
         addressing: listener_resource.addressing,
+        guest: listener_resource.guest,
     });
     let mut accepted_socket = SocketObject::new_connected(
         resource,
@@ -2675,7 +2702,7 @@ fn stream_status(
     match (socket.local_address, platform_status.local_address) {
         (Some(broker_local_address), Some(observed)) => {
             let invalid_local_address = observed.port() != broker_local_address.port()
-                || !resource.addressing.allows_local_ip(*observed.ip());
+                || !resource.allows_local_ip(*observed.ip());
             if invalid_local_address {
                 socket.listening = false;
                 socket.connection_status = SocketConnectionStatus::Failed(SocketError::Other);
@@ -2847,7 +2874,7 @@ fn datagram_status(
             (None, Some(_)) => true,
             (Some(broker_address), Some(observed)) => {
                 broker_address.port() != observed.port()
-                    || !resource.addressing.allows_local_ip(*observed.ip())
+                    || !resource.allows_local_ip(*observed.ip())
             }
             _ => false,
         };
@@ -3129,7 +3156,7 @@ fn host_bind(
     resource: &SocketResource,
     requested_address: SocketAddrV4,
 ) -> Result<ReserveAndBindOutcome> {
-    if !SocketAddressing::Host.allows_local_ip(*requested_address.ip()) {
+    if !valid_host_ip(*requested_address.ip()) {
         return Ok(ReserveAndBindOutcome::Failed(
             SocketError::AddressNotAvailable,
         ));
@@ -3328,8 +3355,7 @@ fn set_datagram_peer(
         (SocketAddressing::Isolated, Some(source)) => socket.local_address = Some(source),
         (SocketAddressing::Host, Some(observed)) => match socket.local_address {
             Some(local_address)
-                if local_address.port() == observed.port()
-                    && SocketAddressing::Host.allows_local_ip(*observed.ip()) =>
+                if local_address.port() == observed.port() && valid_host_ip(*observed.ip()) =>
             {
                 if local_address.ip().is_unspecified() {
                     socket.local_address = Some(observed);
@@ -3772,9 +3798,17 @@ pub(crate) struct SocketResource {
     account: Arc<SocketAccount>,
     /// How the provider addresses the socket.
     addressing: SocketAddressing,
+    guest: GuestIpv4,
 }
 
 impl SocketResource {
+    fn allows_local_ip(&self, ip: Ipv4Addr) -> bool {
+        match self.addressing {
+            SocketAddressing::Isolated => ip.is_unspecified() || self.guest.is_local(ip),
+            SocketAddressing::Host => valid_host_ip(ip),
+        }
+    }
+
     fn set_port_binding(
         &self,
         binding: Arc<GuestPortBinding>,
@@ -3807,7 +3841,7 @@ impl SocketResource {
         destination: SocketAddrV4,
         routed: SocketAddrV4,
     ) -> Result<Option<GuestSourceLease>> {
-        if !is_internal_socket_address(destination) {
+        if !self.guest.is_internal(destination) {
             return Ok(None);
         }
         self.port_binding

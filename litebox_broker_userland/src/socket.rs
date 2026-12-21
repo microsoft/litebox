@@ -84,10 +84,10 @@ use std::time::Duration;
 use litebox_broker_core::readiness::ReadinessRegistration;
 use litebox_broker_core::socket::stream::StreamWaker;
 use litebox_broker_core::socket::{
-    AcceptedPlatformSocket, GuestSourceLease, HOST_GATEWAY_IPV4_ADDRESS, PlatformConnectError,
-    PlatformDatagramReceive, PlatformSocket, PlatformSocketStatus, PlatformStreamReceive,
-    SocketAddressing, SocketBindRequest, SocketEgressVerdict, SocketProvider,
-    is_internal_socket_address,
+    AcceptedPlatformSocket, GuestIpv4, GuestSourceLease, HOST_GATEWAY_IPV4_ADDRESS,
+    PlatformConnectError, PlatformDatagramReceive, PlatformSocket, PlatformSocketStatus,
+    PlatformStreamReceive, SocketAddressing, SocketBindRequest, SocketEgressVerdict,
+    SocketProvider,
 };
 use litebox_broker_core::{BrokerError, Ipv4Cidr, ProcessKey, Result as BrokerResult};
 use litebox_broker_protocol::ObjectHandle;
@@ -229,6 +229,43 @@ impl UserlandSocketProvider {
         addressing: SocketAddressing,
         publishing: Publishing,
     ) -> IoResult<Self> {
+        Self::configured(
+            max_sockets,
+            max_sockets_per_process,
+            addressing,
+            None,
+            publishing,
+        )
+    }
+
+    pub(crate) fn configured(
+        max_sockets: usize,
+        max_sockets_per_process: usize,
+        addressing: SocketAddressing,
+        guest_ipv4: Option<Ipv4Addr>,
+        publishing: Publishing,
+    ) -> IoResult<Self> {
+        let guest = match guest_ipv4 {
+            None => GuestIpv4::default(),
+            Some(_) if addressing == SocketAddressing::Host => {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "host addressing has no separate guest IPv4 address",
+                ));
+            }
+            Some(ip) => {
+                if ip == HOST_GATEWAY_IPV4_ADDRESS || matches!(ip.octets()[0], 0 | 127 | 224..=255)
+                {
+                    return Err(Error::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "invalid guest IPv4 address {ip}: expected a non-loopback unicast address other than {HOST_GATEWAY_IPV4_ADDRESS}"
+                        ),
+                    ));
+                }
+                GuestIpv4(ip)
+            }
+        };
         if let Some(twice) = crate::publish::duplicate(&publishing.rules) {
             let error = format!("a host endpoint or guest port overlaps an earlier one: {twice}");
             return Err(Error::new(ErrorKind::InvalidInput, error));
@@ -260,6 +297,7 @@ impl UserlandSocketProvider {
                 max_sockets,
                 max_sockets_per_process,
                 addressing,
+                guest,
                 publishing,
             )?,
         })
@@ -296,6 +334,10 @@ impl SocketProvider for UserlandSocketProvider {
     fn addressing(&self) -> SocketAddressing {
         self.core.addressing
     }
+
+    fn guest_ipv4(&self) -> GuestIpv4 {
+        self.core.guest
+    }
 }
 
 /// Provider-wide state shared by every socket and the event thread.
@@ -310,6 +352,7 @@ struct ProviderCore {
     max_sockets_per_process: usize,
     /// How guest sockets are addressed.
     addressing: SocketAddressing,
+    guest: GuestIpv4,
     /// Each published port's rule, and its host socket while no guest socket holds it.
     published: Mutex<Vec<(Publish, Option<Socket>)>>,
     /// Where other guest servers are mirrored, at their own ports, while they serve them.
@@ -513,13 +556,16 @@ impl ProviderCore {
         self.addressing == SocketAddressing::Host
     }
 
-    /// A host client's address as the guest sees it. With host-addressed sockets, that is the
-    /// client's own address; otherwise, [`guest_visible_client`] translates it.
+    fn guest_address(&self, port: u16) -> SocketAddrV4 {
+        SocketAddrV4::new(self.guest.0, port)
+    }
+
+    /// A published port's client appears as the gateway if the guest would take its IP for its own.
     fn guest_client(&self, client: SocketAddrV4) -> SocketAddrV4 {
-        if self.host_addressed() {
-            client
+        if !self.host_addressed() && self.guest.is_internal(client) {
+            SocketAddrV4::new(HOST_GATEWAY_IPV4_ADDRESS, client.port())
         } else {
-            guest_visible_client(client)
+            client
         }
     }
 
@@ -537,6 +583,7 @@ impl ProviderCore {
         max_sockets: usize,
         max_sockets_per_process: usize,
         addressing: SocketAddressing,
+        guest: GuestIpv4,
         publishing: Publishing,
     ) -> IoResult<Arc<Self>> {
         let (poller, waiter) = Poller::new()?;
@@ -564,6 +611,7 @@ impl ProviderCore {
             max_sockets,
             max_sockets_per_process,
             addressing,
+            guest,
             published: Mutex::new(published),
             published_listener_ip: publishing.listener_ip,
             tcp_sources: publishing.tcp_sources,
@@ -1706,16 +1754,6 @@ fn reserve_published(protocol: Protocol, address: SocketAddrV4) -> Result<Socket
             socket.bind_exclusively(address)?;
             Ok(socket)
         }
-    }
-}
-
-/// A published port's client as the guest sees it: itself, as behind Docker's NAT, or the host
-/// gateway if the guest would take its address for its own.
-fn guest_visible_client(client: SocketAddrV4) -> SocketAddrV4 {
-    if is_internal_socket_address(client) {
-        SocketAddrV4::new(HOST_GATEWAY_IPV4_ADDRESS, client.port())
-    } else {
-        client
     }
 }
 

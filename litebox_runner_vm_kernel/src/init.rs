@@ -6,6 +6,7 @@
 use alloc::ffi::CString;
 use alloc::vec::Vec;
 use core::time::Duration;
+use litebox_broker_smoltcp::Ipv4Config;
 use litebox_broker_vm_kernel::BrokerHandle;
 use litebox_common_vm_abi::program::{self, ExitStatus, Program};
 use litebox_hal::serial_println;
@@ -45,6 +46,31 @@ pub const RUNNER: &str = "linux-runner.elf";
 /// The payload's `policy` (see `litebox_broker_vm_kernel`'s docs); without
 /// it, sockets reach only the guest network, and its clients none.
 pub const POLICY: &str = "policy";
+
+/// Optional payload file: `ipv4 ADDRESS/PREFIX GATEWAY [mac=MAC] [mtu=ROUTE_MTU]`.
+/// `mac` is the gateway's permanent neighbor address, not the guest's MAC. The gateway must
+/// be on-link, including for point-to-point `/32` addresses. Without it the guest uses `10.0.2.15/24`
+/// and the default route through `10.0.2.1`.
+pub const NETWORK: &str = "network";
+
+pub fn network(text: &[u8]) -> Option<Ipv4Config> {
+    let text = core::str::from_utf8(text).ok()?.trim_end();
+    let mut fields = text.strip_prefix("ipv4 ")?.split(' ');
+    let (address, prefix) = fields.next()?.split_once('/')?;
+    let mut config = Ipv4Config::new(
+        address.parse().ok()?,
+        prefix.parse().ok()?,
+        fields.next()?.parse().ok()?,
+    )?;
+    for field in fields {
+        config = match field.split_once('=')? {
+            ("mac", value) => config.with_gateway_mac(value.parse().ok()?)?,
+            ("mtu", value) => config.with_route_mtu(value.parse().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(config)
+}
 
 /// The payload's `binds` (see `litebox_broker_vm_kernel`'s docs): the
 /// directories of the virtio-fs devices' exports that processes see.

@@ -160,43 +160,14 @@ struct CliArgs {
     /// `0.0.0.0/0:1-65535` permits every nonzero IPv4 UDP destination.
     #[arg(long, value_name = "CIDR:PORT[-PORT]")]
     allow_udp_destination: Vec<AllowedDestination>,
-    /// How guest sockets reach the network. `isolated` gives the guest a private network
-    /// (10.0.2.15, with the host at 10.0.2.1). `host` uses the addresses and TCP and UDP ports of
-    /// the broker's network namespace (on Windows, its network compartment).
-    ///
-    /// In host mode, each guest socket is a socket of the namespace, bound at the address and port
-    /// the guest asks for. A guest can bind only addresses the namespace owns, whatever
-    /// `ip_nonlocal_bind` says. When a wildcard listener closes, its port stays bound on every
-    /// address until the sockets it accepted in memory close. --allow-tcp-source admits clients of
-    /// guest listeners by their own addresses, and --allow-udp-source admits senders to guest UDP
-    /// sockets the same way. Host mode rejects --publish and --publish-listener-ip.
-    ///
-    /// Guest sockets bind, listen, and share ports by Linux's rules, among themselves and against
-    /// other programs' sockets already there. On Windows, three differences remain in these rules
-    /// among guest sockets: a socket accepted from a host client takes its listener's SO_REUSEADDR
-    /// when it is accepted, not when the client connects; once a socket stops sharing its port,
-    /// later binds cannot share it, though Linux may still allow them; and a TCP connection's port
-    /// may be bound again once its socket closes, or once the connection ends if only the
-    /// connection held the port, though Linux may refuse that until the connection finishes
-    /// closing (TIME_WAIT included). A Windows UDP socket bound at 0.0.0.0 keeps reporting the
-    /// source address that its first connect chose, as on Linux, but may send from another after
-    /// it connects again. Of other programs' sockets, the broker on Windows sees only IPv4 ones,
-    /// and not TCP sockets that are bound but neither listen nor connect; it ignores their
-    /// connections in TIME_WAIT or being deleted, and counts the others it sees as not sharing
-    /// their ports. Programs that bind later follow the host's own rules; on Windows, any that
-    /// sets SO_REUSEADDR, or binds an exact address where a guest socket is bound at 0.0.0.0, can
-    /// share a guest socket's port.
-    ///
-    /// In host mode, a guest connection to one of this broker's guest listeners at one of the
-    /// namespace's own addresses stays in memory and needs no rule, as does a guest datagram that
-    /// one of this broker's guest UDP sockets would receive. Other traffic needs a rule from
-    /// --allow-tcp-destination, --allow-udp-destination, or --allow-host (for its proxy), though a
-    /// UDP socket may always reply to a sender it admitted. Without a rule, traffic to one of the
-    /// namespace's own addresses fails as if nothing were bound there: a connection is refused, and
-    /// a datagram is dropped, which a UDP socket connected there sees as a connection-refused
-    /// error. Traffic to any other address is denied.
+    /// `isolated` gives the guest a private network with the host at 10.0.2.1.
+    /// `host` shares the broker's IP addresses and ports.
+    /// Host mode is incompatible with --guest-ipv4, --publish, and --publish-listener-ip.
     #[arg(long, value_name = "MODE", default_value = "isolated", value_parser = network_parser())]
     network: SocketAddressing,
+    /// Set the guest's IPv4 address on the isolated network (default: 10.0.2.15).
+    #[arg(long, value_name = "IP")]
+    guest_ipv4: Option<Ipv4Addr>,
     /// Publish guest GUEST_PORT, TCP unless `/udp`, at HOST_IP:HOST_PORT (HOST_IP 0.0.0.0 by
     /// default). The broker holds the host port from its start and serves it while a guest socket
     /// listens on, or is bound to, GUEST_PORT. Clients need --allow-tcp-source or
@@ -426,6 +397,9 @@ fn build_broker(
             }),
         })
         .with_addressing(args.network);
+    if let Some(ip) = args.guest_ipv4 {
+        builder = builder.with_guest_ipv4(ip);
+    }
     if let Some(vsock) = &vsock {
         builder = builder.with_vsock_provider(vsock.provider());
     }

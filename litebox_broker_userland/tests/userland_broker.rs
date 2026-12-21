@@ -145,6 +145,7 @@ fn run_network_test(test_executable: &Path) {
     });
     let mut network_command = Command::new(env!("CARGO_BIN_EXE_litebox-broker-userland"));
     network_command
+        .args(["--guest-ipv4", "192.0.2.9"])
         .arg("--allow-tcp-destination")
         .arg(format!("{gateway}/32:{tcp_port}"))
         .arg("--allow-udp-destination")
@@ -340,6 +341,16 @@ fn run_fake_runner(args: &[OsString]) {
                 response => panic!("unexpected connect response: {response:?}"),
             }
         }
+        let FdResponse::InetName(Some(source)) = fd_request(FdOperation::Socket {
+            socket: tcp.into(),
+            operation: Op::Name {
+                peer: false,
+                buffer: SharedBufferSequence::new(&[SharedBufferSlotIndex(0)], 0).unwrap(),
+            },
+        }) else {
+            panic!("expected the TCP source address");
+        };
+        assert_eq!(source.ip().octets(), [192, 0, 2, 9]);
         assert!(matches!(
             fd_request(FdOperation::Close(tcp)),
             FdResponse::Done

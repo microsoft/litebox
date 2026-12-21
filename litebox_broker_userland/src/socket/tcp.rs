@@ -9,12 +9,10 @@ use std::net::{Ipv4Addr, Shutdown, SocketAddrV4};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
-use litebox_broker_core::socket::GUEST_IPV4_ADDRESS;
 use litebox_broker_core::socket::stream::{StreamEnd, StreamError, stream_pair};
 use litebox_broker_core::socket::{
-    GuestSocketBinding, GuestSourceLease, PlatformConnectError, PlatformSocketStatus,
-    SocketAddressing, SocketEgressVerdict, host_socket_destination, is_internal_socket_address,
-    normalize_socket_destination,
+    GuestIpv4, GuestSocketBinding, GuestSourceLease, PlatformConnectError, PlatformSocketStatus,
+    SocketAddressing, SocketEgressVerdict, host_socket_destination, normalize_socket_destination,
 };
 use litebox_broker_core::{BrokerError, ProcessKey, Result as BrokerResult};
 use litebox_broker_protocol::ObjectHandle;
@@ -1285,13 +1283,14 @@ impl TcpTopology {
 
     fn resolve_destination(
         &self,
+        guest: GuestIpv4,
         requested_destination: SocketAddrV4,
     ) -> SocketOutcome<ResolvedTcpDestination> {
         let destination = match normalize_socket_destination(requested_destination) {
             Ok(destination) => destination,
             Err(error) => return SocketOutcome::Failed(error),
         };
-        if !is_internal_socket_address(destination) {
+        if !guest.is_internal(destination) {
             return SocketOutcome::Completed(ResolvedTcpDestination::External(destination));
         }
         let Some(binding) = self.guest_binding(destination) else {
@@ -2708,7 +2707,10 @@ impl SocketEntry<'_> {
             .tcp
             .binding_for_socket(self.id())
             .ok_or(PlatformConnectError::PeerUnchanged(BrokerError::Internal))?;
-        let destination = match topology.tcp.resolve_destination(requested_destination) {
+        let destination = match topology
+            .tcp
+            .resolve_destination(self.core().guest, requested_destination)
+        {
             SocketOutcome::Completed(destination) => destination,
             SocketOutcome::Failed(error) => {
                 drop(topology);
@@ -3481,7 +3483,7 @@ impl SocketEntry<'_> {
             let port = guest_address.port();
             if binding
                 .guest()
-                .is_some_and(|guest| guest.covers(SocketAddrV4::new(GUEST_IPV4_ADDRESS, port)))
+                .is_some_and(|guest| guest.covers(core.guest_address(port)))
             {
                 // Host calls run outside `topology`; a failure fails the listen.
                 drop(topology);
@@ -3800,7 +3802,7 @@ impl SocketEntry<'_> {
             if core.host_addressed() {
                 host.local_address()
             } else {
-                Ok(SocketAddrV4::new(GUEST_IPV4_ADDRESS, port))
+                Ok(core.guest_address(port))
             }
         };
         let reuse_address_of = |host: &Socket| {

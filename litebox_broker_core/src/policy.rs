@@ -3,7 +3,7 @@
 
 use core::net::SocketAddrV4;
 
-use crate::socket::is_internal_socket_address;
+use crate::socket::{GUEST_IPV4_ADDRESS, GuestIpv4};
 use crate::{BrokerError, CallerCredential, ObjectRights};
 use litebox_broker_protocol::socket::{
     AddressFamily, CreateSocketRequest, IpProtocol, Ipv4Address, Port, SocketType,
@@ -292,13 +292,13 @@ impl SocketPolicy {
     /// and any other a rule permits.
     fn permits_destination(
         &self,
+        guest: GuestIpv4,
         protocol: IpProtocol,
         caller_credential: CallerCredential,
         destination: SocketAddrV4,
     ) -> bool {
         self.destination_policy(protocol).is_some_and(|policy| {
-            is_internal_socket_address(destination)
-                || policy.rules_permit(caller_credential, destination)
+            guest.is_internal(destination) || policy.rules_permit(caller_credential, destination)
         })
     }
 
@@ -462,6 +462,7 @@ pub enum PolicyProfile {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PolicyEngine {
     profile: PolicyProfile,
+    pub(super) guest: GuestIpv4,
     socket_policy: SocketPolicy,
     vsock_policy: VsockPolicy,
     process_duplication_enabled: bool,
@@ -474,6 +475,7 @@ impl PolicyEngine {
     pub const fn new(profile: PolicyProfile) -> Self {
         Self {
             profile,
+            guest: GuestIpv4(GUEST_IPV4_ADDRESS),
             socket_policy: SocketPolicy::deny(),
             vsock_policy: VsockPolicy::deny(),
             process_duplication_enabled: false,
@@ -609,10 +611,12 @@ impl PolicyEngine {
         protocol: IpProtocol,
         destination: SocketAddrV4,
     ) -> Result<(), BrokerError> {
-        if self
-            .socket_policy
-            .permits_destination(protocol, caller_credential, destination)
-        {
+        if self.socket_policy.permits_destination(
+            self.guest,
+            protocol,
+            caller_credential,
+            destination,
+        ) {
             Ok(())
         } else {
             Err(BrokerError::PolicyDenied)

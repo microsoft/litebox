@@ -29,6 +29,10 @@ use super::udp::Udp;
 use super::{Entry, Kind, Shared, SmoltcpSocketProvider, Sockets, Stack};
 
 impl SocketProvider for SmoltcpSocketProvider {
+    fn guest_ipv4(&self) -> super::GuestIpv4 {
+        self.0.stack.lock().ipv4.guest()
+    }
+
     fn create(
         &self,
         process_key: ProcessKey,

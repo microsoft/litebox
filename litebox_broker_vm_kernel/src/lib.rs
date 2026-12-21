@@ -150,7 +150,7 @@ use litebox_platform_vm_kernel::preempt::KernelMutex;
 use litebox_platform_vm_kernel::{Instant, PinnedUserPages, VmKernel, cpu};
 
 use litebox_broker_core::vsock_socket::transport::{VsockTransport, VsockTransportProvider};
-use litebox_broker_smoltcp::{Network, Publishing, SmoltcpSocketProvider};
+use litebox_broker_smoltcp::{Ipv4Config, Network, Publishing, SmoltcpSocketProvider};
 
 use memory::{PinnedControlRing, UserSharedMemory};
 use readiness::KernelReadiness;
@@ -195,6 +195,8 @@ pub struct Config {
     pub shares: Vec<share::Share>,
     /// The network sockets reach beyond the guest, if any.
     pub network: Option<&'static dyn Network>,
+    /// The guest's IPv4 interface and default route.
+    pub ipv4: Ipv4Config,
     /// What sockets may reach: the guest network, and the destinations it
     /// allows beyond, through [`Self::network`] (see [`policy`]).
     pub socket_policy: SocketPolicy,
@@ -291,6 +293,7 @@ impl Broker {
             timers.clone(),
             config.network,
             config.publishing,
+            config.ipv4,
             providers::random,
         ));
         let platform = config.platform;

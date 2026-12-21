@@ -31,9 +31,8 @@ use core::sync::atomic::AtomicU32;
 use core::time::Duration;
 use litebox_broker_core::readiness::ReadinessRegistration;
 use litebox_broker_core::socket::{
-    GUEST_IPV4_ADDRESS, GuestSocketBinding, GuestSourceLease, PlatformConnectError,
-    PlatformSocketStatus, PlatformStreamReceive, is_internal_socket_address,
-    normalize_socket_destination,
+    GuestSocketBinding, GuestSourceLease, PlatformConnectError, PlatformSocketStatus,
+    PlatformStreamReceive, normalize_socket_destination,
 };
 use litebox_broker_core::{BrokerError, ProcessKey, Result as BrokerResult};
 use litebox_broker_protocol::ObjectHandle;
@@ -224,14 +223,8 @@ fn published_port(tcp: &Tcp, ports: &[u16]) -> Option<u16> {
     let Phase::Listening(_) = tcp.phase else {
         return None;
     };
-    let port = tcp.local?.port();
-    let local = SocketAddrV4::new(GUEST_IPV4_ADDRESS, port);
-    (ports.contains(&port)
-        && tcp
-            .binding
-            .as_ref()
-            .is_some_and(|binding| binding.covers(local)))
-    .then_some(port)
+    let local = tcp.binding.as_ref()?.local_address();
+    (ports.contains(&local.port()) && !local.ip().is_loopback()).then_some(local.port())
 }
 
 /// Fails if the stack's memory budget (see `MAX_BUFFER_BYTES`), with `room`
@@ -944,7 +937,7 @@ impl Stack {
         let source = binding
             .source_address_for_destination(destination)
             .ok_or(unchanged)?;
-        let result = if is_internal_socket_address(destination) {
+        let result = if self.ipv4.guest().is_internal(destination) {
             let lease = lease
                 .filter(|lease| lease.source_address() == source)
                 .ok_or(unchanged)?;
@@ -1024,7 +1017,7 @@ impl Stack {
         let unchanged = PlatformConnectError::PeerUnchanged(BrokerError::Internal);
         // As Linux: no route, and no TCP to a broadcast address
         // (`tcp_v4_connect`).
-        if !self.has_network() || super::is_broadcast(*destination.ip()) {
+        if !self.has_network() || self.ipv4.is_broadcast(*destination.ip()) {
             return Ok(Err(SocketError::NetworkUnreachable));
         }
         // As Linux, which lets the port be bound again (with `SO_REUSEADDR`),
@@ -1130,9 +1123,9 @@ impl Stack {
             let Phase::Listening(listener) = &mut tcp.phase else {
                 continue;
             };
-            let local = SocketAddrV4::new(GUEST_IPV4_ADDRESS, port);
+            let local = SocketAddrV4::new(self.ipv4.cidr.address(), port);
             let endpoint = IpListenEndpoint {
-                addr: Some(GUEST_IPV4_ADDRESS.into()),
+                addr: Some((*local.ip()).into()),
                 port,
             };
             if let Some(handle) = listener.external
