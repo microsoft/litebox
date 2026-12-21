@@ -1,14 +1,14 @@
 [package]
 name = "litebox_service_heki"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/microsoft/litebox"
 description = "HEKI service for LiteBox: VTL0 kernel integrity protection policy"
 
 [dependencies]
-litebox = { path = "../litebox/", version = "0.1.0" }
-litebox_common_lvbs = { path = "../litebox_common_lvbs/", version = "0.1.0" }
+litebox = { path = "../litebox/", version = "0.2.0" }
+litebox_common_lvbs = { path = "../litebox_common_lvbs/", version = "0.2.0" }
 zerocopy = { version = "0.8", default-features = false, features = ["derive"] }
 x86_64 = { version = "0.15.2", default-features = false, features = ["instructions"] }
 log = { version = "0.4", default-features = false }

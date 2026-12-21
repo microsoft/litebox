@@ -1,6 +1,6 @@
 [package]
 name = "litebox_shim_optee"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/microsoft/litebox"
@@ -11,10 +11,10 @@ aes = { version = "0.9", default-features = false, features = ["zeroize"] }
 ctr = { version = "0.10", default-features = false, features = ["zeroize"] }
 elf = { version = "0.8.0", default-features = false }
 hashbrown = "0.15.2"
-litebox = { path = "../litebox/", version = "0.1.0" }
-litebox_common_linux = { path = "../litebox_common_linux/", version = "0.1.0" }
-litebox_common_optee = { path = "../litebox_common_optee/", version = "0.1.0" }
-litebox_util_log = { version = "0.1.0", path = "../litebox_util_log" }
+litebox = { path = "../litebox/", version = "0.2.0" }
+litebox_common_linux = { path = "../litebox_common_linux/", version = "0.2.0" }
+litebox_common_optee = { path = "../litebox_common_optee/", version = "0.2.0" }
+litebox_util_log = { version = "0.2.0", path = "../litebox_util_log" }
 hmac = { version = "0.13", default-features = false }
 num_enum = { version = "0.7.3", default-features = false }
 rangemap = { version = "1.5.1", features = ["const_fn"] }
@@ -38,6 +38,6 @@ allow-unsigned-dynamic-ta = []
 workspace = true
 
 [dev-dependencies]
-litebox_platform_linux_userland = { path = "../litebox_platform_linux_userland/", version = "0.1.0", default-features = false, features = ["optee_syscall"] }
+litebox_platform_linux_userland = { path = "../litebox_platform_linux_userland/", version = "0.2.0", default-features = false, features = ["optee_syscall"] }
 sha2 = { version = "0.11", default-features = false, features = ["oid"] }
 x509-cert = { version = "0.3.1", features = ["builder"] }

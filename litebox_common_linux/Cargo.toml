@@ -1,6 +1,6 @@
 [package]
 name = "litebox_common_linux"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/microsoft/litebox"
@@ -10,8 +10,8 @@ description = "Common Linux-related definitions shared across LiteBox shims and 
 bitflags = "2.9.0"
 cfg-if = "1.0.0"
 elf = { version = "0.8.0", default-features = false }
-litebox = { path = "../litebox/", version = "0.1.0" }
-litebox_util_log = { version = "0.1.0", path = "../litebox_util_log" }
+litebox = { path = "../litebox/", version = "0.2.0" }
+litebox_util_log = { version = "0.2.0", path = "../litebox_util_log" }
 thiserror = { version = "2.0.6", default-features = false }
 int-enum = "1.2.0"
 rangemap = { version = "1.5.1", features = ["const_fn"] }

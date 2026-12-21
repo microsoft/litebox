@@ -704,7 +704,7 @@ dependencies = [
 
 [[package]]
 name = "dev_bench"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -717,7 +717,7 @@ dependencies = [
 
 [[package]]
 name = "dev_tests"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "fs-err",
@@ -1575,7 +1575,7 @@ checksum = "df1d3c3b53da64cf5760482273a98e575c651a67eec7f77df96b5b642de8f039"
 
 [[package]]
 name = "litebox"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arrayvec",
  "bitflags 2.13.1",
@@ -1598,7 +1598,7 @@ dependencies = [
 
 [[package]]
 name = "litebox_common_linux"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bitflags 2.13.1",
  "cfg-if",
@@ -1615,7 +1615,7 @@ dependencies = [
 
 [[package]]
 name = "litebox_common_lvbs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bitflags 2.13.1",
  "litebox",
@@ -1627,7 +1627,7 @@ dependencies = [
 
 [[package]]
 name = "litebox_common_optee"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bitflags 2.13.1",
  "elf",
@@ -1638,7 +1638,7 @@ dependencies = [
 
 [[package]]
 name = "litebox_packager"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1656,7 +1656,7 @@ dependencies = [
 
 [[package]]
 name = "litebox_platform_linux_kernel"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arrayvec",
  "bindgen",
@@ -1675,7 +1675,7 @@ dependencies = [
 
 [[package]]
 name = "litebox_platform_linux_userland"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arrayvec",
  "cfg-if",
@@ -1692,7 +1692,7 @@ dependencies = [
 
 [[package]]
 name = "litebox_platform_lvbs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aligned-vec",
  "arrayvec",
@@ -1722,7 +1722,7 @@ dependencies = [
 
 [[package]]
 name = "litebox_platform_windows_userland"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.3.4",
  "litebox",
@@ -1733,7 +1733,7 @@ dependencies = [
 
 [[package]]
 name = "litebox_runner_linux_on_windows_userland"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1747,7 +1747,7 @@ dependencies = [
 
 [[package]]
 name = "litebox_runner_linux_userland"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1767,7 +1767,7 @@ dependencies = [
 
 [[package]]
 name = "litebox_runner_lvbs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "litebox",
  "litebox_common_linux",
@@ -1785,7 +1785,7 @@ dependencies = [
 
 [[package]]
 name = "litebox_runner_optee_on_linux_userland"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -1804,7 +1804,7 @@ dependencies = [
 
 [[package]]
 name = "litebox_runner_snp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arrayvec",
  "litebox",
@@ -1818,7 +1818,7 @@ dependencies = [
 
 [[package]]
 name = "litebox_service_heki"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "authenticode",
  "cms",
@@ -1843,7 +1843,7 @@ dependencies = [
 
 [[package]]
 name = "litebox_shim_linux"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arrayvec",
  "bitflags 2.13.1",
@@ -1867,7 +1867,7 @@ dependencies = [
 
 [[package]]
 name = "litebox_shim_optee"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "ctr",
@@ -1895,7 +1895,7 @@ dependencies = [
 
 [[package]]
 name = "litebox_syscall_rewriter"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1910,7 +1910,7 @@ dependencies = [
 
 [[package]]
 name = "litebox_util_log"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "env_logger",
  "litebox_util_log_macros",
@@ -1921,7 +1921,7 @@ dependencies = [
 
 [[package]]
 name = "litebox_util_log_macros"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proc-macro2",
  "quote",

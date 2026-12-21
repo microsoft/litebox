@@ -1,6 +1,6 @@
 [package]
 name = "litebox_packager"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/microsoft/litebox"
@@ -9,7 +9,7 @@ description = "Package Linux ELF programs and their shared libraries for executi
 [dependencies]
 anyhow = "1.0.97"
 clap = { version = "4.5.33", features = ["derive"] }
-litebox_syscall_rewriter = { version = "0.1.0", path = "../litebox_syscall_rewriter" }
+litebox_syscall_rewriter = { version = "0.2.0", path = "../litebox_syscall_rewriter" }
 rayon = "1.10"
 tar = "0.4"
 object = { version = "0.41", default-features = false, features = ["elf", "read_core"] }
