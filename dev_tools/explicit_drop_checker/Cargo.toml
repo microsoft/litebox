@@ -1,0 +1,14 @@
+[package]
+name = "explicit_drop_checker"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/microsoft/litebox"
+description = "Checks that Verus-verified code releases ExplicitDrop values via explicit_drop"
+publish = false
+
+[dependencies]
+clap = { version = "4.5.33", features = ["derive"] }
+
+# A standalone workspace, so the tool doesn't affect the LiteBox workspace.
+[workspace]
