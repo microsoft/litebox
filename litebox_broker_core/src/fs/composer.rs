@@ -846,6 +846,8 @@ impl<Platform: RawSyncPrimitivesProvider> Composer<Platform> {
         let path = append_components(path, &[name]);
         if self.mount_relation(&path) != MountRelation::Unrelated {
             // TODO(jayb): Define mutation semantics for exact mount points.
+            // TODO: For unlink, rmdir and rename, check sticky ownership of the covered
+            // entry before rejecting an exact mount point so non-owners get EPERM.
             return Err(error);
         }
         Ok(path)

@@ -4,6 +4,7 @@
 // litebox-test: explicitly-driven-sweep-excluded = "the driver stages another user's entries in a sticky directory"
 
 #include "helpers.h"
+#include <sys/mount.h>
 
 static void test_ownership(const char *operation) {
     if (strcmp(operation, "root") == 0) {
@@ -14,6 +15,9 @@ static void test_ownership(const char *operation) {
                     "set foreign child owner");
         TEST_ASSERT(rmdir("foreign") == 0, "root removes another user's directory");
         TEST_ASSERT(mkdir("first", 0700) == 0 && mkdir("second", 0700) == 0, "create root's entries");
+        TEST_ASSERT(mkdir("covered", 0700) == 0 && mount(NULL, "covered", "tmpfs", 0, NULL) == 0,
+                    "mount over root's directory");
+        TEST_ASSERT(chown("covered", 1002, -1) == 0, "give mounted root to non-owner");
         return;
     }
     TEST_ASSERT(chdir("shared") == 0, "enter shared directory");
@@ -21,6 +25,13 @@ static void test_ownership(const char *operation) {
         expect_errno(rmdir("second"), EPERM, "sticky bit protects root's entry");
         struct stat st;
         TEST_ASSERT(stat("second", &st) == 0 && S_ISDIR(st.st_mode), "denied entry survives");
+        TEST_ASSERT(rmdir("covered") == -1, "cannot remove mountpoint");
+        TEST_ASSERT(unlink("covered") == -1, "cannot unlink mountpoint");
+        TEST_ASSERT(rename("covered", "moved") == -1, "cannot rename mountpoint");
+        TEST_ASSERT(mkdir("mine", 0700) == 0, "create replacement source");
+        TEST_ASSERT(rename("mine", "covered") == -1, "cannot replace mountpoint");
+        TEST_ASSERT(stat("covered", &st) == 0 && st.st_uid == geteuid() && rmdir("mine") == 0,
+                    "mount and replacement source survive");
     } else if (strcmp(operation, "owner") == 0) {
         TEST_ASSERT(rmdir("first") == 0, "directory owner removes root's entry");
         TEST_ASSERT(chmod(".", 0777) == 0, "directory owner clears sticky bit");
@@ -47,12 +58,22 @@ int main(int argc, char **argv) {
     expect_errno(rename("foreign-dir", "foreign-dir/x"), EINVAL, "move directory into itself");
     expect_errno(rename("foreign-dir/child", "foreign-dir"), ENOTEMPTY, "replace ancestor with child");
 
+    struct stat before, st;
+    TEST_ASSERT(mkdir("foreign-dir/mine", 0700) == 0 && stat("foreign-dir/mine", &before) == 0,
+                "create owned mount target beneath another user's directory");
+    expect_errno(mount(NULL, "foreign-dir/mine", "tmpfs", 0, NULL), EPERM,
+                 "mount beneath a protected sticky entry");
+    TEST_ASSERT(stat("foreign-dir/mine", &st) == 0 && st.st_dev == before.st_dev &&
+                st.st_ino == before.st_ino, "denied mount leaves target visible");
+
+    TEST_ASSERT(close(open("mine", O_CREAT | O_EXCL | O_WRONLY, 0600)) == 0, "create own file");
+    expect_errno(rename("mine", "foreign-file"), EPERM, "replace untouched foreign file");
+    TEST_ASSERT(stat("mine", &st) == 0 && st.st_uid == geteuid() &&
+                stat("foreign-file", &st) == 0 && st.st_uid != geteuid(), "both files survive");
     TEST_ASSERT(close(open("foreign-file", O_WRONLY)) == 0, "open shared file for writing");
     expect_errno(rename("foreign-file", "moved"), EPERM, "rename another user's file");
-    TEST_ASSERT(close(open("mine", O_CREAT | O_EXCL | O_WRONLY, 0600)) == 0, "create own file");
     expect_errno(rename("mine", "foreign-file"), EPERM, "replace another user's file");
 
-    struct stat st;
     TEST_ASSERT(stat("foreign-dir", &st) == 0 && S_ISDIR(st.st_mode), "directory survives");
     TEST_ASSERT(stat("foreign-dir/child", &st) == 0 && S_ISDIR(st.st_mode), "child survives");
     expect_errno(stat("moved", &st), ENOENT, "failed rename created no destination");

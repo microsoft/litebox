@@ -1503,7 +1503,7 @@ fn test_file_service(
         (
             "/tmp".to_owned(),
             InitialNode::Directory {
-                mode: directory_mode,
+                mode: directory_mode | Mode::SVTX,
                 owner: UserInfo::ROOT,
             },
         ),

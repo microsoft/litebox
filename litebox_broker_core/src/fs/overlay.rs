@@ -179,6 +179,13 @@ pub struct OverlayWalkingDir<'a, Platform: RawSyncPrimitivesProvider> {
     locked: NamespaceGuard<'a, Platform>,
 }
 
+struct Removal<'a, Platform: RawSyncPrimitivesProvider> {
+    path: Vec<String>,
+    resolved: ResolvedDir,
+    entry: ResolvedEntry,
+    locked: NamespaceGuard<'a, Platform>,
+}
+
 pub struct OverlayResolvedFile<'a, Platform: RawSyncPrimitivesProvider> {
     parent: Vec<String>,
     name: String,
@@ -1043,6 +1050,45 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
                 rdev,
                 ..self.alloc.next()
             })
+    }
+
+    fn prepare_removal<'a, E: From<PathError>>(
+        &self,
+        caller_uid: u32,
+        dir: ScopedDir<'a>,
+        name: &str,
+        map_error: fn(OpenError) -> E,
+        not_owner: E,
+    ) -> Result<Removal<'a, Platform>, E> {
+        if !valid(name) {
+            return Err(PathError::InvalidPathname.into());
+        }
+        let PermissionCheck::ByResolver(parent) = &dir.permissions else {
+            return Err(map_error(OpenError::Io));
+        };
+        let (mode, uid) = (parent.mode, parent.owner.user);
+        let OverlayWalkingDir {
+            path,
+            resolved,
+            locked,
+        } = dir.into_typed::<Self>();
+        let path = linked_path_or_enoent(path)?;
+        let entry = self
+            .entry(&resolved, name)
+            .map_err(map_error)?
+            .ok_or(PathError::NoSuchFileOrDirectory)?;
+        if !self
+            .may_remove(caller_uid, &resolved, &entry, mode, uid)
+            .map_err(map_error)?
+        {
+            return Err(not_owner);
+        }
+        Ok(Removal {
+            path,
+            resolved,
+            entry,
+            locked,
+        })
     }
 
     fn may_rename_entry(
@@ -2037,34 +2083,18 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
                 _ => UnlinkError::Io,
             }
         }
-        if !valid(name) {
-            return Err(PathError::InvalidPathname.into());
-        }
-        let PermissionCheck::ByResolver(parent) = dir.permissions.clone() else {
-            return Err(UnlinkError::Io);
-        };
-        let OverlayWalkingDir {
+        let Removal {
             path,
             resolved,
+            entry,
             locked,
-        } = dir.into_typed::<Self>();
-        let path = linked_path_or_enoent(path)?;
-        let entry = self
-            .entry(&resolved, name)
-            .map_err(open_to_unlink_error)?
-            .ok_or(PathError::NoSuchFileOrDirectory)?;
-        if !self
-            .may_remove(
-                caller_uid,
-                &resolved,
-                &entry,
-                parent.mode,
-                parent.owner.user,
-            )
-            .map_err(open_to_unlink_error)?
-        {
-            return Err(UnlinkError::NotTheOwner);
-        }
+        } = self.prepare_removal(
+            caller_uid,
+            dir,
+            name,
+            open_to_unlink_error,
+            UnlinkError::NotTheOwner,
+        )?;
         if entry.entry.file_type == FileType::Directory {
             return Err(UnlinkError::IsADirectory);
         }
@@ -2107,34 +2137,18 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
                 _ => RmdirError::Io,
             }
         }
-        if !valid(name) {
-            return Err(PathError::InvalidPathname.into());
-        }
-        let PermissionCheck::ByResolver(parent) = dir.permissions.clone() else {
-            return Err(RmdirError::Io);
-        };
-        let OverlayWalkingDir {
+        let Removal {
             path,
             resolved,
+            entry,
             mut locked,
-        } = dir.into_typed::<Self>();
-        let path = linked_path_or_enoent(path)?;
-        let entry = self
-            .entry(&resolved, name)
-            .map_err(open_to_rmdir_error)?
-            .ok_or(PathError::NoSuchFileOrDirectory)?;
-        if !self
-            .may_remove(
-                caller_uid,
-                &resolved,
-                &entry,
-                parent.mode,
-                parent.owner.user,
-            )
-            .map_err(open_to_rmdir_error)?
-        {
-            return Err(RmdirError::NotTheOwner);
-        }
+        } = self.prepare_removal(
+            caller_uid,
+            dir,
+            name,
+            open_to_rmdir_error,
+            RmdirError::NotTheOwner,
+        )?;
         if entry.entry.file_type != FileType::Directory {
             return Err(RmdirError::NotADirectory);
         }

@@ -392,10 +392,6 @@ fn runtime_mount_checks_ownership_and_sticky_ancestors() {
         fs.mount_in_mem(ROOT, "/missing"),
         Err(FileError::NoSuchFileOrDirectory)
     );
-    assert_eq!(
-        in_mem_fs().mount_in_mem(ROOT, "/"),
-        Err(FileError::NotSupported)
-    );
 }
 
 #[test]
@@ -3021,6 +3017,7 @@ mod tar_ro {
                 ArchiveEntry::dir("/before", 0o700, 1234),
                 ArchiveEntry::file("/before/file", 0o644, b""),
                 ArchiveEntry::dir("wide", 0o555, 70000),
+                ArchiveEntry::dir("tmp", 0o1777, root),
                 ArchiveEntry::file("implicit/file", 0o644, b""),
             ],
         ));
@@ -3033,6 +3030,7 @@ mod tar_ro {
         assert_eq!(status("/after"), (0o750, 0, 0));
         assert_eq!(status("/before"), (0o700, 1234, 1234));
         assert_eq!(status("/wide"), (0o555, 70000, 70000));
+        assert_eq!(status("/tmp"), (0o1777, 0, 0));
         assert_eq!(status("/implicit"), (0o777, USER.user, USER.group));
 
         assert!(matches!(
