@@ -325,11 +325,13 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             {
                 return Err(FileError::NotOwner);
             }
+            // The mount lock excludes directory renames and removals across views.
+            // Under a foreign sticky directory, require ownership of the entry we
+            // traverse, not of the shared directory itself (e.g. /tmp).
+            let mut child_owner = user;
             // Overlay walking handles hold its namespace lock; release it before rewalking.
             drop(target);
-            // XXX(jayb): Path-based mount can race renames; refusing foreign sticky ancestors is a
-            // stopgap.
-            for len in 0..path.components.len() {
+            for len in (0..path.components.len()).rev() {
                 let components: Vec<_> =
                     path.components[..len].iter().map(String::as_str).collect();
                 let Resolution::Found(ResolvedTarget::Dir(ancestor)) = self
@@ -338,11 +340,15 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                 else {
                     return Err(FileError::NotOwner);
                 };
-                match ancestor.permissions {
-                    PermissionCheck::ByResolver(info)
-                        if info.owner.user == user.user || !info.mode.contains(Mode::SVTX) => {}
-                    _ => return Err(FileError::NotOwner),
+                let PermissionCheck::ByResolver(info) = ancestor.permissions else {
+                    return Err(FileError::NotOwner);
+                };
+                if super::backend::requires_entry_owner(user.user, info.mode, info.owner.user)
+                    && child_owner.user != user.user
+                {
+                    return Err(FileError::NotOwner);
                 }
+                child_owner = info.owner;
             }
         }
         let composer = composer.ok_or(FileError::NotSupported)?;
@@ -1930,7 +1936,8 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                 },
             );
         }
-        self.backend.unlink_at(parent, &name)
+        self.backend
+            .unlink_at(context.acting_user().user, parent, &name)
     }
 
     /// Create a symbolic link at `linkpath`; `target` is stored verbatim, without resolving it.
@@ -2064,10 +2071,13 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             .into_iter()
             .any(|writable| matches!(writable, Err(RenameError::ReadOnlyFileSystem)))
         {
-            return match self
-                .backend
-                .rename_at(old_dir, &old_name, new_dir, &new_name)
-            {
+            return match self.backend.rename_at(
+                context.acting_user().user,
+                old_dir,
+                &old_name,
+                new_dir,
+                &new_name,
+            ) {
                 Err(RenameError::CrossDevice) => Err(RenameError::CrossDevice),
                 _ => Err(RenameError::ReadOnlyFileSystem),
             };
@@ -2099,10 +2109,14 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             }
         }
         old_writable.and(new_writable)?;
-        // XXX(jayb): like unlink, rename omits sticky-bit checks and write permission on a moved
-        // directory for updating `..`.
-        self.backend
-            .rename_at(old_dir, &old_name, new_dir, &new_name)
+        // XXX(jayb): rename omits write permission on a moved directory for updating `..`.
+        self.backend.rename_at(
+            context.acting_user().user,
+            old_dir,
+            &old_name,
+            new_dir,
+            &new_name,
+        )
     }
 
     /// Create a new directory.
@@ -2248,7 +2262,8 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                 },
             );
         }
-        self.backend.rmdir_at(parent, &name)
+        self.backend
+            .rmdir_at(context.acting_user().user, parent, &name)
     }
 
     /// Read directory entries from a directory file descriptor.

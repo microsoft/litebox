@@ -243,6 +243,8 @@ pub enum ChownError {
 /// Possible errors from [`super::resolver::Resolver::unlink`]
 #[derive(Error, Debug)]
 pub enum UnlinkError {
+    #[error("the caller is not allowed to remove this entry")]
+    NotTheOwner,
     #[error("the parent directory does not allow write permission")]
     NoWritePerms,
     #[error("pathname is a directory")]
@@ -275,6 +277,8 @@ pub enum SymlinkError {
 /// Possible errors from [`super::resolver::Resolver::rename`].
 #[derive(Error, Debug)]
 pub enum RenameError {
+    #[error("the caller is not allowed to rename or replace this entry")]
+    NotTheOwner,
     #[error("a parent directory does not allow write permission")]
     NoWritePerms,
     #[error("the path is a root, mount point, or otherwise busy")]
@@ -344,6 +348,8 @@ fn regular_node_creation_preserves_backend_failures() {
 /// Possible errors from [`super::resolver::Resolver::rmdir`]
 #[derive(Error, Debug)]
 pub enum RmdirError {
+    #[error("the caller is not allowed to remove this directory")]
+    NotTheOwner,
     #[error("the parent directory does not allow write permission")]
     NoWritePerms,
     #[error(

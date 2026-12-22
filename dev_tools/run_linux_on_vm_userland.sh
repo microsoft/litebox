@@ -541,7 +541,6 @@ if [[ $hosted -ne 0 ]]; then
     # For programs that start shells.
     mkdir -p "$WORK/rootfs/bin" "$WORK/rootfs/tmp"
     cp /usr/bin/dash "$WORK/rootfs/bin/sh"
-    : >"$WORK/rootfs/tmp/.keep"
     extra_programs+=(/usr/bin/dash)
 fi
 # ldd's lines are `soname => /path (address)` or `/path (address)`, after a
@@ -577,6 +576,8 @@ copy_rewritten "$WORK/container_init" "$WORK/rootfs/container_init"
 (cd "$WORK/rootfs" && find . -type f -printf '%P\n' |
     tar --format=ustar --owner=0 --group=0 -cf "$WORK/rootfs.tar" -T -)
 if [[ $hosted -ne 0 ]]; then
+    tar --format=ustar --owner=0 --group=0 --mode=1777 --no-recursion -rf "$WORK/rootfs.tar" \
+        -C "$WORK/rootfs" tmp
     # For held_lower_dir.c.
     mkdir -p "$WORK/held/held/lower"
     : >"$WORK/held/held/lower/entry"

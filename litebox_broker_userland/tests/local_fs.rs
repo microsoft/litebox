@@ -557,7 +557,7 @@ fn canonical_root_live_io_and_open_file_handles() {
     local.write(&file, b"live", 0).unwrap();
     assert_eq!(fs::read(root.join("moved_file")).unwrap(), b"liveial");
     assert_eq!(fs::read(root.join("file")).unwrap(), b"decoy");
-    local.unlink_at(dir, "file").unwrap();
+    local.unlink_at(UserInfo::ROOT.user, dir, "file").unwrap();
     assert_eq!(local.read(&file, &mut buf, 0).unwrap(), 7);
     local.truncate(&file, 3, Some(2)).unwrap();
     assert!(matches!(
@@ -751,13 +751,21 @@ fn invalid_components_are_rejected() {
         );
         assert!(
             local
-                .unlink_at(local.root(Caller::default()).unwrap(), bad)
+                .unlink_at(
+                    UserInfo::ROOT.user,
+                    local.root(Caller::default()).unwrap(),
+                    bad
+                )
                 .is_err(),
             "{bad:?}"
         );
         assert!(
             local
-                .rmdir_at(local.root(Caller::default()).unwrap(), bad)
+                .rmdir_at(
+                    UserInfo::ROOT.user,
+                    local.root(Caller::default()).unwrap(),
+                    bad
+                )
                 .is_err(),
             "{bad:?}"
         );
@@ -1104,10 +1112,18 @@ fn direct_backend_mutations_and_flags() {
     );
     assert!(local.walking_dir_at(&dir).is_ok());
     local
-        .unlink_at(local.root(Caller::default()).unwrap(), "new")
+        .unlink_at(
+            UserInfo::ROOT.user,
+            local.root(Caller::default()).unwrap(),
+            "new",
+        )
         .unwrap();
     local
-        .rmdir_at(local.root(Caller::default()).unwrap(), "dir")
+        .rmdir_at(
+            UserInfo::ROOT.user,
+            local.root(Caller::default()).unwrap(),
+            "dir",
+        )
         .unwrap();
     assert!(!temp.path().join("new").exists());
     assert!(!temp.path().join("dir").exists());
@@ -1520,7 +1536,11 @@ fn final_symlink_removal_does_not_follow_the_link() {
 
     assert!(
         local
-            .rmdir_at(local.root(Caller::default()).unwrap(), "dir_link")
+            .rmdir_at(
+                UserInfo::ROOT.user,
+                local.root(Caller::default()).unwrap(),
+                "dir_link"
+            )
             .is_err()
     );
     assert!(temp.path().join("directory").is_dir());
@@ -1532,7 +1552,11 @@ fn final_symlink_removal_does_not_follow_the_link() {
     );
 
     local
-        .unlink_at(local.root(Caller::default()).unwrap(), "file_link")
+        .unlink_at(
+            UserInfo::ROOT.user,
+            local.root(Caller::default()).unwrap(),
+            "file_link",
+        )
         .unwrap();
     assert!(fs::symlink_metadata(temp.path().join("file_link")).is_err());
 }
@@ -1641,7 +1665,11 @@ fn foreign_handles_are_not_usable_and_host_modes_are_live() {
     assert!(second.walking_dir_at(&foreign).is_err());
     assert!(
         second
-            .unlink_at(first.root(Caller::default()).unwrap(), "f")
+            .unlink_at(
+                UserInfo::ROOT.user,
+                first.root(Caller::default()).unwrap(),
+                "f"
+            )
             .is_err()
     );
     assert_eq!(fs::read(a.path().join("f")).unwrap(), b"one");

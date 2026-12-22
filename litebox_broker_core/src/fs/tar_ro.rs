@@ -470,16 +470,27 @@ impl super::backend::Backend for TarRo {
         Err(MkdirError::ReadOnlyFileSystem)
     }
 
-    fn unlink_at(&self, _dir: ResolvedDir<'_>, _name: &str) -> Result<(), UnlinkError> {
+    fn unlink_at(
+        &self,
+        _caller_uid: u32,
+        _dir: ResolvedDir<'_>,
+        _name: &str,
+    ) -> Result<(), UnlinkError> {
         Err(UnlinkError::ReadOnlyFileSystem)
     }
 
-    fn rmdir_at(&self, _dir: ResolvedDir<'_>, _name: &str) -> Result<(), RmdirError> {
+    fn rmdir_at(
+        &self,
+        _caller_uid: u32,
+        _dir: ResolvedDir<'_>,
+        _name: &str,
+    ) -> Result<(), RmdirError> {
         Err(RmdirError::ReadOnlyFileSystem)
     }
 
     fn rename_at(
         &self,
+        _caller_uid: u32,
         _old_dir: DirHandle,
         _old_name: &str,
         _new_dir: DirHandle,
@@ -639,7 +650,6 @@ impl TarIndex {
             litebox_util_log::warn!(path = path; "skipping tar path containing `..`");
             return;
         };
-        let mode = Mode::from_bits_truncate(u16::try_from(entry.mode & 0o777).unwrap());
         let owner = UserInfo {
             user: u32::try_from(entry.uid).unwrap_or(OVERFLOW_ID),
             group: u32::try_from(entry.gid).unwrap_or(OVERFLOW_ID),
@@ -660,14 +670,17 @@ impl TarIndex {
             EntryType::Directory => {
                 let dir = self.dir_at(path, &components, owner, inode_allocator);
                 self.dirs[dir].times = times;
-                self.dirs[dir].mode = mode;
+                self.dirs[dir].mode = Mode::from_u32_bits_truncate(entry.mode & 0o1777);
                 self.dirs[dir].owner = Some(owner);
                 self.dirs[dir].archived = true;
                 return;
             }
-            EntryType::Regular | EntryType::Continuous => {
-                (IndexedContent::Regular(data_range), times, mode, owner)
-            }
+            EntryType::Regular | EntryType::Continuous => (
+                IndexedContent::Regular(data_range),
+                times,
+                Mode::from_u32_bits_truncate(entry.mode & 0o777),
+                owner,
+            ),
             EntryType::Symlink => {
                 let target = entry.link_target.as_deref().unwrap_or_default();
                 let Ok(target) = core::str::from_utf8(target) else {

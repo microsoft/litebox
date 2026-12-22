@@ -933,16 +933,27 @@ where
         }))
     }
 
-    fn unlink_at(&self, dir: ResolvedDir<'_>, name: &str) -> Result<(), UnlinkError> {
+    fn unlink_at(
+        &self,
+        _caller_uid: u32,
+        dir: ResolvedDir<'_>,
+        name: &str,
+    ) -> Result<(), UnlinkError> {
         Ok(self.remove_at(&dir.into_typed::<Self>(), name, true)?)
     }
 
-    fn rmdir_at(&self, dir: ResolvedDir<'_>, name: &str) -> Result<(), RmdirError> {
+    fn rmdir_at(
+        &self,
+        _caller_uid: u32,
+        dir: ResolvedDir<'_>,
+        name: &str,
+    ) -> Result<(), RmdirError> {
         Ok(self.remove_at(&dir.into_typed::<Self>(), name, false)?)
     }
 
     fn rename_at(
         &self,
+        _caller_uid: u32,
         old_dir: DirHandle,
         old_name: &str,
         new_dir: DirHandle,

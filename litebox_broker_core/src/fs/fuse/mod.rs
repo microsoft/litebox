@@ -1194,7 +1194,12 @@ where
         }))
     }
 
-    fn unlink_at(&self, dir: ResolvedDir<'_>, name: &str) -> Result<(), UnlinkError> {
+    fn unlink_at(
+        &self,
+        _caller_uid: u32,
+        dir: ResolvedDir<'_>,
+        name: &str,
+    ) -> Result<(), UnlinkError> {
         let dir = dir.into_typed::<Self>();
         let namespace = self.namespace.lock();
         // As Linux, by the name's lookup, which moves a directory there.
@@ -1205,7 +1210,12 @@ where
         Ok(self.client.remove(dir.node.id, name, false)?)
     }
 
-    fn rmdir_at(&self, dir: ResolvedDir<'_>, name: &str) -> Result<(), RmdirError> {
+    fn rmdir_at(
+        &self,
+        _caller_uid: u32,
+        dir: ResolvedDir<'_>,
+        name: &str,
+    ) -> Result<(), RmdirError> {
         let dir = dir.into_typed::<Self>();
         let namespace = self.namespace.lock();
         // As Linux, by the name's lookup: a removed directory keeps its parent at its removal.
@@ -1219,6 +1229,7 @@ where
     /// The server's `renameat` neither follows a final symlink nor moves a directory into itself.
     fn rename_at(
         &self,
+        _caller_uid: u32,
         old_dir: DirHandle,
         old_name: &str,
         new_dir: DirHandle,

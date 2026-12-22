@@ -254,6 +254,68 @@ fn test_held_lower_directory_removal() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn test_sticky_directory() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let target = common::compile(
+        "./tests/sticky_directory.c",
+        "sticky_directory",
+        true,
+        false,
+    );
+    let mut runner = Runner::new(&target, "sticky_directory");
+    let tmp = runner.tar_dir().join("tmp");
+    std::fs::create_dir_all(tmp.join("foreign-dir/child")).unwrap();
+    std::os::unix::fs::symlink("missing", tmp.join("foreign-link")).unwrap();
+    let file = tmp.join("foreign-file");
+    std::fs::write(&file, b"original").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o660)).unwrap();
+    std::fs::set_permissions(
+        tmp.join("foreign-dir"),
+        std::fs::Permissions::from_mode(0o770),
+    )
+    .unwrap();
+    let owner = std::fs::metadata(&file).unwrap();
+    let output = runner
+        .guest_uid(if owner.uid() == 1000 { 1001 } else { 1000 })
+        .guest_gid(owner.gid())
+        .arg("/tmp")
+        .output();
+    assert!(String::from_utf8_lossy(&output).contains("sticky directory ok"));
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn test_sticky_directory_ownership() {
+    let name = "sticky_directory_ownership";
+    let target = common::compile("./tests/sticky_directory_ownership.c", name, true, false);
+    let mut root = Runner::new(&target, name);
+    let socket = unique_test_socket_path(name);
+    let guests = [(1002, "denied"), (1000, "owner"), (1002, "cleared")];
+    let broker = spawn_test_broker(
+        &socket,
+        litebox_broker_core::PolicyEngine::with_host_guaranteed_rights(
+            litebox_broker_core::ObjectRights::all(),
+        ),
+        &[root.tar_dir()],
+        1 + guests.len(),
+    );
+    root.broker_socket(&socket)
+        .guest_uid(0)
+        .args(["/tmp", "root"])
+        .run();
+    for (uid, operation) in guests {
+        Runner::new_with_rootfs(&target, name)
+            .broker_socket(&socket)
+            .guest_uid(uid)
+            .args(["/tmp", operation])
+            .run();
+    }
+    broker.join();
+}
+
+#[test]
 fn test_mount_tmpfs() {
     let target = common::compile("./tests/mount.c", "mount_tmpfs", true, false);
     let output = Runner::new(&target, "mount_tmpfs").output();
@@ -1441,7 +1503,7 @@ fn test_file_service(
         (
             "/tmp".to_owned(),
             InitialNode::Directory {
-                mode: directory_mode,
+                mode: directory_mode | Mode::SVTX,
                 owner: UserInfo::ROOT,
             },
         ),

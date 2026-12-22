@@ -2668,6 +2668,7 @@ fn file_chown_error(error: ChownError) -> FileError {
 
 fn file_unlink_error(error: UnlinkError) -> FileError {
     match error {
+        UnlinkError::NotTheOwner => FileError::NotOwner,
         UnlinkError::NoWritePerms => FileError::NoWritePermissions,
         UnlinkError::IsADirectory => FileError::IsDirectory,
         UnlinkError::ReadOnlyFileSystem => FileError::ReadOnlyFs,
@@ -2689,6 +2690,7 @@ fn file_symlink_error(error: SymlinkError) -> FileError {
 
 fn file_rename_error(error: RenameError) -> FileError {
     match error {
+        RenameError::NotTheOwner => FileError::NotOwner,
         RenameError::NoWritePerms => FileError::NoWritePermissions,
         RenameError::Busy => FileError::Busy,
         RenameError::CrossDevice => FileError::CrossDevice,
@@ -2716,6 +2718,7 @@ fn file_mkdir_error(error: MkdirError) -> FileError {
 
 fn file_rmdir_error(error: RmdirError) -> FileError {
     match error {
+        RmdirError::NotTheOwner => FileError::NotOwner,
         RmdirError::NoWritePerms => FileError::NoWritePermissions,
         RmdirError::Busy => FileError::Busy,
         RmdirError::NotEmpty => FileError::NotEmpty,

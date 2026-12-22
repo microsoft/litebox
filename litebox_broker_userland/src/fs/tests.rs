@@ -120,7 +120,9 @@ fn ancestor_replacement_preserves_directory_and_live_parent() {
             .unwrap(),
         "../../../ancestor/sub/replacement"
     );
-    local.unlink_at(walking, "original").unwrap();
+    local
+        .unlink_at(UserInfo::ROOT.user, walking, "original")
+        .unwrap();
     assert!(!root.join("destination/moved/sub/original").exists());
     assert!(root.join("ancestor/sub/replacement").is_file());
 
@@ -241,7 +243,7 @@ fn rename_into_own_subtree_is_invalid_before_destination_type() {
     let dir = open_path_dir(&local, &["dir"]);
     // Linux: rename("dir", "dir/file") fails with EINVAL, not ENOTDIR (native probe).
     assert!(matches!(
-        local.rename_at(parent, "dir", dir, "file"),
+        local.rename_at(UserInfo::ROOT.user, parent, "dir", dir, "file"),
         Err(RenameError::InvalidArgument)
     ));
     assert!(root.join("dir/file").is_file());

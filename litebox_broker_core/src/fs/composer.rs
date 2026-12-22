@@ -846,6 +846,8 @@ impl<Platform: RawSyncPrimitivesProvider> Composer<Platform> {
         let path = append_components(path, &[name]);
         if self.mount_relation(&path) != MountRelation::Unrelated {
             // TODO(jayb): Define mutation semantics for exact mount points.
+            // TODO: For unlink, rmdir and rename, check sticky ownership of the covered
+            // entry before rejecting an exact mount point so non-owners get EPERM.
             return Err(error);
         }
         Ok(path)
@@ -1765,7 +1767,12 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
         ))
     }
 
-    fn unlink_at(&self, dir: ResolvedDir<'_>, name: &str) -> Result<(), UnlinkError> {
+    fn unlink_at(
+        &self,
+        caller_uid: u32,
+        dir: ResolvedDir<'_>,
+        name: &str,
+    ) -> Result<(), UnlinkError> {
         let dir = dir.into_typed::<Self>();
         match dir.inner {
             ComposerWalkingDirHandleInner::Virtual { .. } => Err(UnlinkError::ReadOnlyFileSystem),
@@ -1778,12 +1785,18 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
                     unreachable!()
                 };
                 self.checked_child_path(path, name, UnlinkError::ReadOnlyFileSystem)?;
-                self.backend(mount_index).unlink_at(handle, name)
+                self.backend(mount_index)
+                    .unlink_at(caller_uid, handle, name)
             }
         }
     }
 
-    fn rmdir_at(&self, dir: ResolvedDir<'_>, name: &str) -> Result<(), RmdirError> {
+    fn rmdir_at(
+        &self,
+        caller_uid: u32,
+        dir: ResolvedDir<'_>,
+        name: &str,
+    ) -> Result<(), RmdirError> {
         let dir = dir.into_typed::<Self>();
         match dir.inner {
             ComposerWalkingDirHandleInner::Virtual { .. } => Err(RmdirError::ReadOnlyFileSystem),
@@ -1797,13 +1810,14 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
                 };
                 let path = self.checked_child_path(path, name, RmdirError::ReadOnlyFileSystem)?;
                 self.check_backing_mount(mount_index, &path, RmdirError::Busy)?;
-                self.backend(mount_index).rmdir_at(handle, name)
+                self.backend(mount_index).rmdir_at(caller_uid, handle, name)
             }
         }
     }
 
     fn rename_at(
         &self,
+        caller_uid: u32,
         old_dir: DirHandle,
         old_name: &str,
         new_dir: DirHandle,
@@ -1841,7 +1855,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
                 self.check_backing_mount(old_mount, &old_path, RenameError::Busy)?;
                 self.check_backing_mount(old_mount, &new_path, RenameError::Busy)?;
                 self.backend(old_mount)
-                    .rename_at(old_handle, old_name, new_handle, new_name)
+                    .rename_at(caller_uid, old_handle, old_name, new_handle, new_name)
             }
             (ComposerDirHandleInner::Virtual { .. }, ComposerDirHandleInner::Virtual { .. }) => {
                 Err(RenameError::ReadOnlyFileSystem)
@@ -2222,8 +2236,12 @@ mod tests {
         };
         assert!(matches!(held_links(), 1 | 3));
         let host = composer.backend(0);
-        host.rmdir_at(host.root(Caller::default()).unwrap(), "host")
-            .unwrap();
+        host.rmdir_at(
+            UserInfo::ROOT.user,
+            host.root(Caller::default()).unwrap(),
+            "host",
+        )
+        .unwrap();
         assert_eq!(held_links(), 0);
 
         let virtual_status = || {
@@ -2532,7 +2550,7 @@ mod tests {
             panic!("expected directory");
         };
         assert!(matches!(
-            composer.rmdir_at(rootfs, "data"),
+            composer.rmdir_at(UserInfo::ROOT.user, rootfs, "data"),
             Err(RmdirError::Busy)
         ));
     }

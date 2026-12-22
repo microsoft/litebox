@@ -66,11 +66,11 @@ pub(crate) fn setup(
         .context("reading test input")?;
     stdio.push_input(&input);
 
-    let directory = || InitialNode::Directory {
-        mode: FileMode::RWXU | FileMode::RWXG | FileMode::RWXO,
+    let tmp = InitialNode::Directory {
+        mode: FileMode::RWXU | FileMode::RWXG | FileMode::RWXO | FileMode::SVTX,
         owner: FileUser::ROOT,
     };
-    let mut entries = vec![("/tmp".to_owned(), directory())];
+    let mut entries = vec![("/tmp".to_owned(), tmp)];
     if let Some(path) = host_program {
         entries.push((
             HOST_PROGRAM_PATH.to_owned(),

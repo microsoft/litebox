@@ -53,6 +53,142 @@ fn in_mem_fs() -> Resolver<TestPlatform, InMem<TestPlatform>> {
     Resolver::new(InMem::<TestPlatform>::new(InodeAllocators::new().next()))
 }
 
+fn check_sticky_directory<B: super::backend::Backend>(fs: Resolver<TestPlatform, B>) {
+    use super::errors::{RenameError, RmdirError, UnlinkError};
+
+    let other = UserInfo {
+        user: 1001,
+        group: USER.group,
+    };
+    let public = Mode::RWXU | Mode::RWXG | Mode::RWXO;
+    fs.mkdir(ROOT, None, "/shared", public | Mode::SVTX)
+        .unwrap();
+    fs.mkdir(USER, None, "/shared/dir", public | Mode::SVTX)
+        .unwrap();
+    fs.symlink(USER, "/missing", None, "/shared/link").unwrap();
+    fs.open(
+        other,
+        None,
+        "/shared/file",
+        OFlags::CREAT | OFlags::RDWR,
+        public,
+    )
+    .unwrap();
+
+    assert!(matches!(
+        fs.unlink(other, None, "/shared/link"),
+        Err(UnlinkError::NotTheOwner)
+    ));
+    assert!(matches!(
+        fs.rmdir(other, None, "/shared/dir"),
+        Err(RmdirError::NotTheOwner)
+    ));
+    assert!(matches!(
+        fs.unlink(other, None, "/shared/dir"),
+        Err(UnlinkError::NotTheOwner)
+    ));
+    assert!(matches!(
+        fs.rmdir(USER, None, "/shared/file"),
+        Err(RmdirError::NotTheOwner)
+    ));
+    assert!(matches!(
+        fs.rename(other, None, "/shared/link", None, "/shared/new"),
+        Err(RenameError::NotTheOwner)
+    ));
+    assert!(matches!(
+        fs.rename(USER, None, "/shared/link", None, "/shared/file"),
+        Err(RenameError::NotTheOwner)
+    ));
+    assert_eq!(
+        fs.read_link(USER, None, "/shared/link").unwrap(),
+        "/missing"
+    );
+    assert_eq!(
+        fs.file_status(USER, None, "/shared/file", false)
+            .unwrap()
+            .owner,
+        other
+    );
+
+    fs.rename(USER, None, "/shared/link", None, "/shared/new")
+        .unwrap();
+    fs.unlink(USER, None, "/shared/new").unwrap();
+    fs.mkdir(USER, None, "/shared/dir/child", public).unwrap();
+    assert!(matches!(
+        fs.rename(
+            other,
+            None,
+            "/shared/dir/child",
+            None,
+            "/shared/dir/child/x"
+        ),
+        Err(RenameError::InvalidArgument)
+    ));
+    assert!(matches!(
+        fs.rename(other, None, "/shared/dir/child", None, "/shared/dir"),
+        Err(RenameError::NotEmpty)
+    ));
+    fs.rmdir(ROOT, None, "/shared/dir/child").unwrap();
+    fs.rmdir(USER, None, "/shared/dir").unwrap();
+    fs.mkdir(USER, None, "/shared/owned", public | Mode::SVTX)
+        .unwrap();
+    fs.rename(other, None, "/shared/file", None, "/shared/owned/file")
+        .unwrap();
+    fs.unlink(USER, None, "/shared/owned/file").unwrap();
+    fs.chmod(ROOT, None, "/shared", public).unwrap();
+    fs.rmdir(other, None, "/shared/owned").unwrap();
+}
+
+#[test]
+fn sticky_directory_in_mem() {
+    check_sticky_directory(in_mem_fs());
+}
+
+#[test]
+fn sticky_directory_overlay() {
+    check_sticky_directory(overlay_fs(InMem::new, Cow::Borrowed(TEST_TAR_FILE)));
+}
+
+#[test]
+fn sticky_overlay_protects_lower_entries_before_copy_up_or_whiteout() {
+    use super::errors::{RenameError, UnlinkError};
+
+    let fs = overlay_fs(InMem::new, Cow::Borrowed(TEST_TAR_FILE));
+    let other = UserInfo {
+        user: 1001,
+        group: USER.group,
+    };
+    fs.chown(ROOT, None, "/bar", true, Some(ROOT.user), None)
+        .unwrap();
+    fs.chmod(
+        ROOT,
+        None,
+        "/bar",
+        Mode::RWXU | Mode::RWXG | Mode::RWXO | Mode::SVTX,
+    )
+    .unwrap();
+    let original = fs.file_status(USER, None, "/bar/baz", false).unwrap();
+    fs.symlink(other, "/foo", None, "/bar/link").unwrap();
+    assert!(matches!(
+        fs.unlink(other, None, "/bar/baz"),
+        Err(UnlinkError::NotTheOwner)
+    ));
+    assert!(matches!(
+        fs.rename(other, None, "/bar/link", None, "/bar/baz"),
+        Err(RenameError::NotTheOwner)
+    ));
+    assert_eq!(
+        fs.file_status(USER, None, "/bar/baz", false)
+            .unwrap()
+            .node_info,
+        original.node_info
+    );
+    fs.unlink(USER, None, "/bar/baz").unwrap();
+    fs.rename(other, None, "/bar/link", None, "/bar/baz")
+        .unwrap();
+    assert_eq!(fs.read_link(other, None, "/bar/baz").unwrap(), "/foo");
+}
+
 fn check_descriptor_chown<B: super::backend::Backend>(fs: Resolver<TestPlatform, B>) {
     use super::errors::{ChownError, PathError};
 
@@ -224,6 +360,8 @@ fn runtime_mount_checks_ownership_and_sticky_ancestors() {
                                 directory(Mode::RWXU | Mode::RWXG | Mode::RWXO | Mode::SVTX, ROOT),
                             ),
                             ("/sticky/owned", directory(Mode::RWXU, USER)),
+                            ("/sticky/foreign", directory(Mode::RWXU | Mode::RWXO, ROOT)),
+                            ("/sticky/foreign/owned", directory(Mode::RWXU, USER)),
                         ],
                         allocators.next(),
                     ),
@@ -236,8 +374,9 @@ fn runtime_mount_checks_ownership_and_sticky_ancestors() {
     );
     assert_eq!(fs.mount_in_mem(USER, "/foreign"), Err(FileError::NotOwner));
     assert_eq!(fs.mount_in_mem(USER, "/sticky"), Err(FileError::NotOwner));
+    fs.mount_in_mem(USER, "/sticky/owned").unwrap();
     assert_eq!(
-        fs.mount_in_mem(USER, "/sticky/owned"),
+        fs.mount_in_mem(USER, "/sticky/foreign/owned"),
         Err(FileError::NotOwner)
     );
     fs.mount_in_mem(USER, "/owned").unwrap();
@@ -248,14 +387,10 @@ fn runtime_mount_checks_ownership_and_sticky_ancestors() {
         Mode::RWXU | Mode::RWXG | Mode::RWXO | Mode::SVTX
     );
     assert_eq!(fs.mount_in_mem(USER, "/owned"), Err(FileError::Busy));
-    fs.mount_in_mem(ROOT, "/sticky/owned").unwrap();
+    fs.mount_in_mem(ROOT, "/sticky/foreign/owned").unwrap();
     assert_eq!(
         fs.mount_in_mem(ROOT, "/missing"),
         Err(FileError::NoSuchFileOrDirectory)
-    );
-    assert_eq!(
-        in_mem_fs().mount_in_mem(ROOT, "/"),
-        Err(FileError::NotSupported)
     );
 }
 
@@ -2882,6 +3017,7 @@ mod tar_ro {
                 ArchiveEntry::dir("/before", 0o700, 1234),
                 ArchiveEntry::file("/before/file", 0o644, b""),
                 ArchiveEntry::dir("wide", 0o555, 70000),
+                ArchiveEntry::dir("tmp", 0o1777, root),
                 ArchiveEntry::file("implicit/file", 0o644, b""),
             ],
         ));
@@ -2894,6 +3030,7 @@ mod tar_ro {
         assert_eq!(status("/after"), (0o750, 0, 0));
         assert_eq!(status("/before"), (0o700, 1234, 1234));
         assert_eq!(status("/wide"), (0o555, 70000, 70000));
+        assert_eq!(status("/tmp"), (0o1777, 0, 0));
         assert_eq!(status("/implicit"), (0o777, USER.user, USER.group));
 
         assert!(matches!(

@@ -286,6 +286,8 @@ pub enum SymlinkError {
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum UnlinkError {
+    #[error("the caller is not allowed to remove this entry")]
+    NotTheOwner,
     #[error("the parent directory does not allow write permission")]
     NoWritePerms,
     #[error("pathname is a directory")]
@@ -302,6 +304,8 @@ pub enum UnlinkError {
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum RenameError {
+    #[error("the caller is not allowed to rename or replace this entry")]
+    NotTheOwner,
     #[error("the parent directory does not allow write permission")]
     NoWritePerms,
     #[error("the path is in use by the system")]
@@ -351,6 +355,8 @@ pub type MkdirError = CreateNodeError;
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum RmdirError {
+    #[error("the caller is not allowed to remove this directory")]
+    NotTheOwner,
     #[error("the parent directory does not allow write permission")]
     NoWritePerms,
     #[error(

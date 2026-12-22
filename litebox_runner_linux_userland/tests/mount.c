@@ -108,6 +108,9 @@ static void test_mount_boundaries(const char *directory) {
 }
 
 int main(void) {
+    struct stat tmp;
+    TEST_ASSERT(stat("/tmp", &tmp) == 0 && tmp.st_uid == 0 && (tmp.st_mode & 07777) == 01777,
+                "shared temporary directory is root-owned and sticky");
     char *directory = mkdtemp(test_path("lb_mount_XXXXXX"));
     TEST_ASSERT(directory != NULL && chdir(directory) == 0, "enter mount test directory");
     TEST_ASSERT(mkdir("target", 0700) == 0, "create mountpoint");
