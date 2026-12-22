@@ -12,7 +12,9 @@ use crate::fs::{
     FileStatus, FileStatusFlags, FileUser, MapFileResponse, OpenFileRequest, ReadDirectoryResponse,
     SetFileTimes,
 };
-use crate::process::{ChildExit, JoinedNamespaces, OpenProcessHandleRequest, ResourceLimit};
+use crate::process::{
+    ChildExit, ChildWaitMode, JoinedNamespaces, OpenProcessHandleRequest, ResourceLimit,
+};
 use crate::readiness::ReadinessFlags;
 use crate::readiness_queue::{ReadinessQueueError, ReadinessQueueInterest};
 use crate::shared_buffer::{
@@ -612,10 +614,10 @@ wire_enum! {
         Terminal { file: FdIoTarget, operation: TerminalOperation },
         SetIoctlCloexec { fd: GuestFd, cloexec: bool },
         PidfdSignal { fd: GuestFd, signal: u32 },
-        /// Collect an exited child, or retain its pidfd in a `WouldBlock` reply for a blocking
+        /// Return a child's exit, or retain its pidfd in a `WouldBlock` reply for a blocking
         /// wait. If the child is still live, `nohang` returns `Done` and a nonblocking pidfd
         /// without `nohang` fails with `NonBlockingWouldBlock`.
-        PidfdWait { target: PidfdWaitTarget, nohang: bool },
+        PidfdWait { target: PidfdWaitTarget, nohang: bool, mode: ChildWaitMode },
         /// Select no namespaces to check that the source still has joinable namespaces.
         PidfdJoin { fd: GuestFd, children_pid_namespace: bool, mount_view: bool },
         EpollCtl { queue: GuestFd, target: GuestFd, control: EpollControl },

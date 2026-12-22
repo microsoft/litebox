@@ -107,6 +107,12 @@ static void check_invalid(void) {
 static void check_exited(void) {
     pid_t child = fork_exiting(7);
     siginfo_t info = filled_info();
+    TEST_ASSERT(waitid(P_PID, child, &info, WEXITED | WNOWAIT) == 0, "wait without reaping");
+    TEST_ASSERT(reports(&info, child, CLD_EXITED, 7), "WNOWAIT reports the exit");
+    info = filled_info();
+    TEST_ASSERT(waitid(P_ALL, 0, &info, WEXITED | WNOWAIT | WNOHANG) == 0, "peek again");
+    TEST_ASSERT(reports(&info, child, CLD_EXITED, 7), "the same exit is still waitable");
+    info = filled_info();
     TEST_ASSERT(waitid(P_PID, child, &info, WEXITED) == 0, "waitid P_PID");
     TEST_ASSERT(reports(&info, child, CLD_EXITED, 7), "exit by PID");
     expect_no_children();

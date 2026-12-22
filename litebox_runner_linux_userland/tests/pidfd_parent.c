@@ -160,7 +160,10 @@ static void check_lifecycle(void) {
 
     TEST_ASSERT(sys_pidfd_send_signal(pidfd, SIGTERM, NULL, 0) == 0, "signal a child");
     wait_readable(pidfd, "poll on an exited child");
-    expect_poll_lacks(pidfd, POLLIN, POLLHUP, "an exited but unreaped child");
+    TEST_ASSERT(waitid_pidfd(pidfd, &info, WEXITED | WNOWAIT) == 0 && info.si_pid == child &&
+                    info.si_code == CLD_KILLED && info.si_status == SIGTERM,
+                "wait by pidfd without reaping");
+    expect_poll_lacks(pidfd, POLLIN, POLLHUP, "WNOWAIT leaves the child unreaped");
     TEST_ASSERT(epoll_wait(epfd, &event, 1, 10000) == 1 &&
                     (event.events & (EPOLLIN | EPOLLHUP)) == EPOLLIN && event.data.u32 == 7,
                 "epoll on an exited child");

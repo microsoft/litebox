@@ -24,9 +24,10 @@ use litebox_broker_protocol::fs::{
     FileAccessMode, FileError, FileOpenFlags, FileStatusFlags, SetStatusFlagsRequest,
 };
 use litebox_broker_protocol::process::{
-    AllocateChildRequest, ChildExit, ChildSelector, CloneIo, CpuTime, CreateNamespacesRequest,
-    HostName, HostNameKind, HostNames, JoinedNamespaces, PidNamespaceOptions, ProcessExitStatus,
-    ProcessIdentity, ProcessInfo, ResourceKind, ResourceLimit, ThreadInfo,
+    AllocateChildRequest, ChildExit, ChildSelector, ChildWaitMode, CloneIo, CpuTime,
+    CreateNamespacesRequest, HostName, HostNameKind, HostNames, JoinedNamespaces,
+    PidNamespaceOptions, ProcessExitStatus, ProcessIdentity, ProcessInfo, ResourceKind,
+    ResourceLimit, ThreadInfo,
 };
 
 use crate::pid_namespace::PerNamespaceIds;
@@ -1895,14 +1896,22 @@ impl BrokerProcess {
         Ok(())
     }
 
-    /// Collects the exit of this running process's oldest exited child that
-    /// `selector` matches, removing the child from the process tree.
+    #[cfg(test)]
+    pub(crate) fn collect_child_exit(&self, selector: ChildSelector) -> Result<ChildExit> {
+        self.try_wait_child(selector, ChildWaitMode::Collect)
+    }
+
+    /// Returns the exit of the oldest matching child that has exited. A peek does not
+    /// reserve the exit against another waiter.
     ///
-    /// Returns `WouldBlock` if only live children match, `UnknownObject` if
-    /// none does. Each matching child's exit or removal is then posted to this process's
-    /// signals.
-    pub fn collect_child_exit(&self, selector: ChildSelector) -> Result<ChildExit> {
-        self.collect_matching_child_exit(|child, node, caller_group| match selector {
+    /// Returns `UnknownObject` if no children match and `WouldBlock` if all matches are
+    /// live. Retry on a child exit or removal in the caller's signals, which may coalesce.
+    pub fn try_wait_child(
+        &self,
+        selector: ChildSelector,
+        mode: ChildWaitMode,
+    ) -> Result<ChildExit> {
+        self.try_wait_matching_child(mode, |child, node, caller_group| match selector {
             ChildSelector::Any => true,
             ChildSelector::Process(id) => {
                 child.process_id_in_namespace(self.pid_namespace()) == Some(id)
@@ -1914,12 +1923,17 @@ impl BrokerProcess {
         })
     }
 
-    pub(crate) fn collect_pidfd_exit(&self, target: &Weak<Self>) -> Result<ChildExit> {
-        self.collect_matching_child_exit(|child, _, _| core::ptr::eq(target.as_ptr(), child))
+    pub(crate) fn try_wait_pidfd(
+        &self,
+        target: &Weak<Self>,
+        mode: ChildWaitMode,
+    ) -> Result<ChildExit> {
+        self.try_wait_matching_child(mode, |child, _, _| core::ptr::eq(target.as_ptr(), child))
     }
 
-    fn collect_matching_child_exit(
+    fn try_wait_matching_child(
         &self,
+        mode: ChildWaitMode,
         mut predicate: impl FnMut(&Self, &ProcessTreeNode, &ProcessGroup) -> bool,
     ) -> Result<ChildExit> {
         let _tree = self.core.process_tree_lock.lock();
@@ -1930,31 +1944,34 @@ impl BrokerProcess {
         // since no other lock is taken while one is held.
         let caller_group = self.process_group();
         let mut children = core::mem::take(&mut self.tree_node.lock().children);
-        let mut matched = false;
-        let exited = children.iter().position(|child| {
+        let mut result = Err(BrokerError::UnknownObject);
+        let mut to_collect = None;
+        for (index, child) in children.iter().enumerate() {
             let node = child.tree_node.lock();
-            let selected = predicate(child, &node, &caller_group);
-            matched |= selected;
-            selected && node.exit_status.is_some()
-        });
-        let collected = exited.map(|index| children.remove(index));
-        self.tree_node.lock().children = children;
-        let Some(child) = collected else {
-            return Err(if matched {
-                BrokerError::WouldBlock
-            } else {
-                BrokerError::UnknownObject
-            });
-        };
-        let exit = {
-            let mut node = child.tree_node.lock();
-            node.released = true;
-            child
+            if !predicate(child, &node, &caller_group) {
+                continue;
+            }
+            if node.exit_status.is_none() {
+                result = Err(BrokerError::WouldBlock);
+                continue;
+            }
+            result = child
                 .process_id_in_namespace(self.pid_namespace())
                 .and_then(|id| node.exit(id))
+                .ok_or(BrokerError::Internal);
+            if mode == ChildWaitMode::Collect {
+                to_collect = Some(index);
+            }
+            break;
+        }
+        let collected = to_collect.map(|index| children.remove(index));
+        self.tree_node.lock().children = children;
+        let Some(child) = collected else {
+            return result;
         };
+        child.tree_node.lock().released = true;
         child.exit.set_released();
-        let exit = exit.ok_or(BrokerError::Internal)?;
+        let exit = result?;
         child.finish_withheld_exits();
         let mut node = self.tree_node.lock();
         node.children_cpu_time = node
@@ -2445,8 +2462,7 @@ impl BrokerProcess {
         self.publish_exited(exit_status, cpu_time)
     }
 
-    /// Like Linux, before the exit becomes observable, so a parent that
-    /// collects the child's exit sees its pipes and sockets closed.
+    /// Drop the child's references to pipes and sockets before its parent can observe the exit.
     fn release_for_exit(&self, release_thread_ids: bool) {
         let invariant_fault = self.release_references();
         if invariant_fault {
@@ -2724,9 +2740,8 @@ impl BrokerProcess {
         drop(removed);
     }
 
-    /// Removes this process, whose startup failed, from the process tree,
-    /// telling its parent, which may have found it live while collecting a
-    /// child's exit.
+    /// Removes this process after a failed startup and notifies its parent, which
+    /// may be waiting for an exit that will never be reported.
     ///
     /// Callers hold the core's process tree lock.
     fn release_unstarted(&self) {
@@ -4170,6 +4185,7 @@ mod tests {
         FileAccessMode, FileError, FileMode, FileOpenFlags, FileSeekWhence, FileStatusFlags,
         FileType, FileUser, SetStatusFlagsRequest, decode_directory_entries,
     };
+    use litebox_broker_protocol::process::ChildWaitMode::{Collect, Peek};
     use litebox_broker_protocol::process::{
         ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest, HostName, HostNameKind,
         HostNames, OpenProcessHandleRequest, PidNamespaceOptions, ProcessExitStatus, ResourceKind,
@@ -5212,16 +5228,15 @@ mod tests {
         child.complete_exit(EXITED, cpu_time(10, 20)).unwrap();
 
         assert_eq!(child.children_cpu_time(), Err(BrokerError::PeerClosed));
+        let exit = ChildExit {
+            process_id: child.id(),
+            exit_status: EXITED,
+            cpu_time: cpu_time(10, 20),
+            children_cpu_time: cpu_time(1, 2),
+        };
+        assert_eq!(root.try_wait_child(ChildSelector::Any, Peek), Ok(exit));
         assert_eq!(root.children_cpu_time(), Ok(CpuTime::default()));
-        assert_eq!(
-            root.collect_child_exit(ChildSelector::Any),
-            Ok(ChildExit {
-                process_id: child.id(),
-                exit_status: EXITED,
-                cpu_time: cpu_time(10, 20),
-                children_cpu_time: cpu_time(1, 2),
-            })
-        );
+        assert_eq!(root.collect_child_exit(ChildSelector::Any), Ok(exit));
         assert_eq!(root.children_cpu_time(), Ok(cpu_time(11, 22)));
     }
 
@@ -8010,9 +8025,12 @@ mod tests {
         );
         run_to_exit(&reused, EXITED);
         assert_eq!(
-            root.initial_task()
-                .unwrap()
-                .fd_pidfd_wait(&root, PidfdWaitTarget::Number(pidfd), true),
+            root.initial_task().unwrap().fd_pidfd_wait(
+                &root,
+                PidfdWaitTarget::Number(pidfd),
+                true,
+                Collect
+            ),
             Ok(FdResponse::PidfdMissing { thread: false })
         );
         assert_eq!(
@@ -8075,7 +8093,7 @@ mod tests {
             }))
         );
         assert_eq!(
-            root.fd_pidfd_wait(&root, PidfdWaitTarget::Number(pidfd), true),
+            root.fd_pidfd_wait(&root, PidfdWaitTarget::Number(pidfd), true, Collect),
             Ok(FdResponse::Done)
         );
         // Neither a sibling nor the caller is a child, even with an exited
@@ -8084,13 +8102,13 @@ mod tests {
         run_to_exit(&grandchild, EXITED);
         for selected in [to_sibling, to_itself] {
             assert_eq!(
-                child.fd_pidfd_wait(&child, PidfdWaitTarget::Number(selected), true),
+                child.fd_pidfd_wait(&child, PidfdWaitTarget::Number(selected), true, Collect),
                 Ok(FdResponse::PidfdMissing { thread: false })
             );
         }
         run_to_exit(&child, EXITED);
         assert!(matches!(
-            root.fd_pidfd_wait(&root, PidfdWaitTarget::Number(pidfd), true),
+            root.fd_pidfd_wait(&root, PidfdWaitTarget::Number(pidfd), true, Collect),
             Ok(FdResponse::ChildExit(exit)) if exit.process_id == child.id()
         ));
     }
@@ -8103,22 +8121,28 @@ mod tests {
         let other = child_of(&root);
         let (pidfd, _) = open_pidfd(&root, &child);
         let root = root.initial_task().unwrap();
-        let FdResponse::WouldBlock { retry, .. } = root
-            .fd_pidfd_wait(&root, PidfdWaitTarget::Number(pidfd), false)
-            .unwrap()
-        else {
-            panic!("expected to wait for the original child")
-        };
+        let waits = [Peek, Collect].map(|mode| {
+            let FdResponse::WouldBlock { retry, .. } = root
+                .fd_pidfd_wait(&root, PidfdWaitTarget::Number(pidfd), false, mode)
+                .unwrap()
+            else {
+                panic!("expected to wait for the original child")
+            };
+            (PidfdWaitTarget::Retry(retry), mode)
+        });
         root.close_fd(pidfd).unwrap();
         let (replacement, _) = open_pidfd(&root, &other);
         assert_eq!(replacement, pidfd);
         run_to_exit(&child, EXITED);
-        assert!(matches!(
-            root.fd_pidfd_wait(&root, PidfdWaitTarget::Retry(retry), false),
-            Ok(FdResponse::ChildExit(exit)) if exit.process_id == child.id()
-        ));
+        for (target, mode) in waits {
+            assert!(matches!(
+                root.fd_pidfd_wait(&root, target, false, mode),
+                Ok(FdResponse::ChildExit(exit)) if exit.process_id == child.id()
+            ));
+            assert_eq!(child.is_released(), mode == Collect);
+        }
         assert_eq!(
-            root.fd_pidfd_wait(&root, PidfdWaitTarget::Number(replacement), true),
+            root.fd_pidfd_wait(&root, PidfdWaitTarget::Number(replacement), true, Collect),
             Ok(FdResponse::Done)
         );
     }

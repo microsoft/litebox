@@ -19,7 +19,7 @@ use litebox_broker_protocol::fd::{
 use litebox_broker_protocol::fs::{
     FileError, FileOpenFlags, FileSeekWhence, FileType, MAX_FILE_TRANSFER_SIZE,
 };
-use litebox_broker_protocol::process::{OpenProcessHandleRequest, ResourceKind};
+use litebox_broker_protocol::process::{ChildWaitMode, OpenProcessHandleRequest, ResourceKind};
 use litebox_broker_protocol::readiness::ReadinessFlags;
 use litebox_broker_protocol::readiness_queue::ReadyEvent;
 use litebox_broker_protocol::terminal::TerminalOperation;
@@ -1103,12 +1103,13 @@ impl BrokerTask<'_> {
         })
     }
 
-    /// Collects a child's exit by pidfd, retaining the pidfd across blocking attempts.
+    /// Waits for a child's exit by pidfd, retaining the pidfd across blocking attempts.
     pub fn fd_pidfd_wait(
         &self,
         caller: &BrokerProcess,
         target: PidfdWaitTarget,
         nohang: bool,
+        mode: ChildWaitMode,
     ) -> Result<FdResponse> {
         let file = match target {
             PidfdWaitTarget::Number(fd) => self.open_fd_locked(&self.files.0.lock(), fd)?,
@@ -1125,7 +1126,7 @@ impl BrokerTask<'_> {
                     .contains(FileOpenFlags::NONBLOCKING);
             (process.target.clone(), nonblocking)
         };
-        match caller.collect_pidfd_exit(&child) {
+        match caller.try_wait_pidfd(&child, mode) {
             Ok(exit) => Ok(FdResponse::ChildExit(exit)),
             Err(BrokerError::UnknownObject) => Ok(FdResponse::PidfdMissing { thread: false }),
             Err(BrokerError::WouldBlock) if nohang => Ok(FdResponse::Done),

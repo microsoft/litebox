@@ -8,9 +8,9 @@ use litebox_broker_protocol::message::{
     BrokerOperation, BrokerResult, ProcessRequest, ProcessResponse,
 };
 use litebox_broker_protocol::process::{
-    AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest,
-    DuplicateObjectsToChildRequest, ExitChildProcessRequest, GetHostNamesRequest,
-    GetResourceLimitRequest, HostName, HostNameKind, HostNameSizes, HostNames,
+    AllocateChildRequest, ChildExit, ChildSelector, ChildWaitMode, CpuTime,
+    CreateNamespacesRequest, DuplicateObjectsToChildRequest, ExitChildProcessRequest,
+    GetHostNamesRequest, GetResourceLimitRequest, HostName, HostNameKind, HostNameSizes, HostNames,
     MAX_CHILD_MEMORY_WRITE_SIZE, MAX_CHILD_OBJECT_DUPLICATES, MAX_HOST_NAME_SIZE,
     MAX_PROCESS_BOOTSTRAP_SIZE, MAX_RUNNER_DESCRIPTOR_SIZE, ProcessExitStatus, ProcessIdentity,
     ProcessInfo, ProcessStartupDescriptor, ResourceKind, ResourceLimit, SetHostNameRequest,
@@ -296,8 +296,8 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         }
     }
 
-    /// Collects the exit of this process's oldest exited child that
-    /// `selector` matches, removing the child from the process tree.
+    /// Returns the exit of this process's oldest exited child that `selector` matches,
+    /// removing the child only for [`ChildWaitMode::Collect`].
     ///
     /// Returns `WouldBlock` if only live children match, and `UnknownObject`
     /// if none does.
@@ -305,9 +305,13 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
     /// # Panics
     ///
     /// Panics if the broker returns a response for another operation.
-    pub fn collect_child_exit(&self, selector: ChildSelector) -> Result<ChildExit, Channel::Error> {
-        match self.request_process(ProcessRequest::CollectChildExit(selector))? {
-            ProcessResponse::CollectChildExit(exit) => Ok(exit),
+    pub fn try_wait_child(
+        &self,
+        selector: ChildSelector,
+        mode: ChildWaitMode,
+    ) -> Result<ChildExit, Channel::Error> {
+        match self.request_process(ProcessRequest::WaitChild { selector, mode })? {
+            ProcessResponse::WaitChild(exit) => Ok(exit),
             response => panic!("broker returned unexpected process response: {response:?}"),
         }
     }

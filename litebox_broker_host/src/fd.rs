@@ -232,7 +232,8 @@ pub(super) fn handle<Memory: SharedMemory>(
             FdOperation::PidfdWait {
                 target: wait,
                 nohang,
-            } => target.fd_pidfd_wait(process, wait, nohang)?,
+                mode,
+            } => target.fd_pidfd_wait(process, wait, nohang, mode)?,
             FdOperation::PidfdJoin {
                 fd,
                 children_pid_namespace,

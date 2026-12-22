@@ -702,9 +702,9 @@ fn handle_process_request<Memory: SharedMemory>(
         ProcessRequest::SetOrphanAdoption(enabled) => process
             .set_orphan_adoption(enabled)
             .map(|()| ProcessResponse::SetOrphanAdoption),
-        ProcessRequest::CollectChildExit(selector) => process
-            .collect_child_exit(selector)
-            .map(ProcessResponse::CollectChildExit),
+        ProcessRequest::WaitChild { selector, mode } => process
+            .try_wait_child(selector, mode)
+            .map(ProcessResponse::WaitChild),
         ProcessRequest::GetInfo(process_id) => process
             .process_info(process_id)
             .map(ProcessResponse::GetInfo),

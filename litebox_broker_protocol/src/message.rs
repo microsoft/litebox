@@ -16,12 +16,12 @@ use crate::key::{
     KeyScope, ReadKeyRequest, SearchKeyRequest, UnlinkKeyRequest,
 };
 use crate::process::{
-    AllocateChildRequest, ChildExit, ChildSelector, CloneIo, CpuTime, CreateNamespacesRequest,
-    DuplicateObjectsToChildRequest, ExitChildProcessRequest, GetHostNamesRequest,
-    GetResourceLimitRequest, HostNameSizes, ProcessExitStatus, ProcessIdentity, ProcessInfo,
-    ProcessStartupDescriptor, ResourceLimit, SetHostNameRequest, SetParentExitSignalRequest,
-    SetResourceLimitRequest, StartChildProcessRequest, StartChildWithExistingRunnerRequest,
-    ThreadInfo, WriteChildMemoryRequest,
+    AllocateChildRequest, ChildExit, ChildSelector, ChildWaitMode, CloneIo, CpuTime,
+    CreateNamespacesRequest, DuplicateObjectsToChildRequest, ExitChildProcessRequest,
+    GetHostNamesRequest, GetResourceLimitRequest, HostNameSizes, ProcessExitStatus,
+    ProcessIdentity, ProcessInfo, ProcessStartupDescriptor, ResourceLimit, SetHostNameRequest,
+    SetParentExitSignalRequest, SetResourceLimitRequest, StartChildProcessRequest,
+    StartChildWithExistingRunnerRequest, ThreadInfo, WriteChildMemoryRequest,
 };
 use crate::process_group::{
     ProcessGroupError, ProcessGroupMembership, SetControllingTerminalRequest,
@@ -181,7 +181,7 @@ impl BrokerOperation {
                 | ProcessRequest::ReportExitStatus(_)
                 | ProcessRequest::SetChildExitRetention(_)
                 | ProcessRequest::SetOrphanAdoption(_)
-                | ProcessRequest::CollectChildExit(_)
+                | ProcessRequest::WaitChild { .. }
                 | ProcessRequest::GetInfo(_)
                 | ProcessRequest::GetThreadInfo(_)
                 | ProcessRequest::CreateChildConnection(_)
@@ -361,13 +361,13 @@ wire_enum! {
         /// When a process exits, its children move to its nearest running ancestor
         /// that adopts orphans, and otherwise have their exits discarded.
         SetOrphanAdoption(bool),
-        /// Collect the exit of one exited child matching the selector, oldest
-        /// first, without blocking, removing the child from the process tree.
+        /// Return the exit of one exited child matching the selector, oldest
+        /// first, without blocking.
         ///
         /// The broker returns `WouldBlock` if only live children match, and
         /// `UnknownObject` if none does. Each matching child's exit or removal is
         /// then reported through the caller's signals.
-        CollectChildExit(ChildSelector),
+        WaitChild { selector: ChildSelector, mode: ChildWaitMode },
         /// Read a process's place in the process tree and its initial thread.
         ///
         /// The broker returns `UnknownObject` if no such process exists.
@@ -622,8 +622,8 @@ wire_enum! {
         SetChildExitRetention,
         /// This process's orphan-adoption setting was recorded.
         SetOrphanAdoption,
-        /// An exited child's exit was collected.
-        CollectChildExit(ChildExit),
+        /// The matching child's exit.
+        WaitChild(ChildExit),
         /// A process's place in the process tree and its initial thread.
         GetInfo(ProcessInfo),
         /// The process a thread belongs to.
