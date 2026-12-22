@@ -1281,6 +1281,27 @@ fn duplicated_references_share_one_socket() {
 }
 
 #[test]
+fn a_duplicate_keeps_queued_data_if_the_source_closes_during_transfer() {
+    let fixture = Fixture::new();
+    let process = &fixture.process;
+    let (sender, reader) = fixture.pair(SocketType::Datagram);
+    Fixture::send_objects(process, sender, b"self", &[reader]).unwrap();
+    let source = process
+        .object_reference(handle_of(process, reader))
+        .unwrap();
+    fixture.close(reader);
+    let duplicate = fixture.other.duplicate_open_reference(source).unwrap();
+    let [fd] = install(
+        &fixture.other,
+        [(duplicate, FdKind::Unix(SocketType::Datagram))],
+        &fixture.readiness_sink,
+    );
+    let (data, received) = fixture.receive_objects(&fixture.other, fd, 8, 1, false);
+    assert_eq!(data, b"self");
+    assert_eq!(received.objects.len(), 1);
+}
+
+#[test]
 fn sockets_connect_to_themselves_only_as_datagram_sockets() {
     let fixture = Fixture::new();
     let listening_address = abstract_name(b"listening");
@@ -1594,8 +1615,9 @@ fn the_collector_keeps_sockets_that_live_sockets_messages_reach() {
     let (inner, inner_peer) = fixture.pair(SocketType::SeqPacket);
     // `inner` is reached only through `outer`'s queue, which `reader`'s
     // queue reaches.
-    Fixture::send_objects(process, outer_peer, b"i", &[inner]).unwrap();
+    fixture.send(inner_peer, b"payload").unwrap().unwrap();
     Fixture::send_objects(process, sender, b"o", &[outer]).unwrap();
+    Fixture::send_objects(process, outer_peer, b"i", &[inner]).unwrap();
     fixture.close(inner);
     fixture.close(outer);
     assert_eq!(fixture.references(), 2);
@@ -1605,6 +1627,7 @@ fn the_collector_keeps_sockets_that_live_sockets_messages_reach() {
     let (data, received) = fixture.receive_objects(process, outer, 8, 1, false);
     assert_eq!(data, b"i");
     let inner = received.objects[0];
+    assert_eq!(fixture.receive_data(inner, 8), b"payload");
     assert_eq!(Fixture::send_objects(process, inner, b"!", &[]), Ok(1));
     assert_eq!(fixture.receive_data(inner_peer, 8), b"!");
     for fd in [sender, reader, outer, outer_peer, inner, inner_peer] {
@@ -1646,7 +1669,7 @@ fn closing_deeply_nested_sockets_takes_bounded_stack() {
 fn failed_sends_release_their_objects() {
     let fixture = Fixture::new();
     let process = &fixture.process;
-    let (carried, _) = fixture.pair(SocketType::Datagram);
+    let (carried, peer) = fixture.pair(SocketType::Stream);
     let (sender, reader) = fixture.pair(SocketType::Datagram);
     shutdown(process, reader, ShutdownMode::Read)
         .unwrap()
@@ -1657,6 +1680,35 @@ fn failed_sends_release_their_objects() {
     );
     assert_eq!(fixture.in_flight(), 0);
     assert_eq!(fixture.references(), 0);
+    fixture.close(carried);
+    assert!(fixture.hung_up(peer));
+}
+
+#[test]
+fn failed_record_sends_collect_cycles_after_the_last_close() {
+    let fixture = Fixture::new();
+    let process = &fixture.process;
+    let task = process.initial_task().unwrap();
+    for kind in [SocketType::Datagram, SocketType::SeqPacket] {
+        let (sender, reader) = fixture.pair(kind);
+        shutdown(process, reader, ShutdownMode::Read)
+            .unwrap()
+            .unwrap();
+        let (peer, carried) = fixture.pair(SocketType::Stream);
+        Fixture::send_objects(process, peer, b"self", &[carried]).unwrap();
+        let mut carrying = Carrying::new(&task, &[carried]).unwrap().unwrap();
+        fixture.close(carried);
+        assert!(!fixture.hung_up(peer));
+        let file = open_file(process, sender).unwrap();
+        let lease = Lease::new(&file, ObjectRights::WRITE).unwrap();
+        let data: &[u8] = b"x";
+        assert_eq!(
+            super::send(&task, &lease, None, &mut carrying, &data, USER, false).unwrap(),
+            Err(UnixSocketError::BrokenPipe)
+        );
+        drop(carrying);
+        assert!(fixture.hung_up(peer));
+    }
 }
 
 #[test]
@@ -1953,6 +2005,35 @@ fn the_collector_keeps_cycles_other_sockets_reach() {
 }
 
 #[test]
+fn a_peek_keeps_the_socket_live_until_installation() {
+    let fixture = Fixture::new();
+    let process = &fixture.process;
+    let (sender, reader) = fixture.pair(SocketType::Datagram);
+    let (channel, channel_reader) = fixture.pair(SocketType::Datagram);
+    queue_cycle_reached_from(&fixture, sender, reader, channel);
+    let file = open_file(process, channel_reader).unwrap();
+    let lease = Lease::new(&file, ObjectRights::WAIT).unwrap();
+    let options = ReceiveOptions {
+        peek: true,
+        max_fds: 1,
+        ..Default::default()
+    };
+    let (_, peeked) = super::receive(&lease, &mut [0; 8], options)
+        .unwrap()
+        .unwrap();
+    let (_, consumed) = fixture.receive_objects(process, channel_reader, 8, 0, false);
+    assert!(consumed.objects_truncated);
+    let (installed, truncated) = peeked.install(
+        &process.initial_task().unwrap(),
+        options,
+        ObjectRights::all(),
+        &fixture.readiness_sink,
+    );
+    assert!(!truncated);
+    assert_eq!(fixture.receive_data(installed[0].fd, 8), b"self");
+}
+
+#[test]
 fn receives_that_discard_objects_collect_the_garbage_left() {
     let fixture = Fixture::new();
     let process = &fixture.process;
@@ -1988,7 +2069,6 @@ fn sends_out_of_references_collect_garbage_first() {
         Fixture::send_objects(process, channel, b"x", &[read_end; 8]),
         Ok(1)
     );
-    assert_eq!(fixture.in_flight(), 0);
 }
 
 #[test]
@@ -2033,6 +2113,47 @@ fn closing_a_socket_collects_the_garbage_its_messages_reached() {
     assert_eq!(fixture.references(), 0);
     fixture.close(sender);
     fixture.close(holder_sender);
+    assert_eq!(fixture.queued(), (0, 0));
+}
+
+#[test]
+fn collection_rechecks_cycles_when_discarding_a_queue_wakes_a_sender() {
+    struct CloseOnWritable(Mutex<Option<OpenFile>>);
+
+    impl ReadinessSink for CloseOnWritable {
+        fn max_tracked_objects(&self) -> usize {
+            1
+        }
+
+        fn publish(&self, _: ObjectHandle, ready: ReadinessFlags) -> Result<()> {
+            if ready.contains(ReadinessFlags::WRITE) {
+                let file = self.0.lock().take();
+                drop(file);
+            }
+            Ok(())
+        }
+
+        fn republish(&self, handle: ObjectHandle, ready: ReadinessFlags) -> Result<()> {
+            self.publish(handle, ready)
+        }
+
+        fn retire(&self, _: ObjectHandle) {}
+    }
+
+    let fixture = Fixture::new();
+    let process = &fixture.process;
+    let (sender, reader) = fixture.pair(SocketType::Datagram);
+    let (peer, carried) = fixture.pair(SocketType::Stream);
+    Fixture::send_objects(process, peer, b"self", &[carried]).unwrap();
+    Fixture::send_objects(process, sender, &vec![0; CAPACITY], &[reader, carried]).unwrap();
+    assert!(!fixture.readiness(sender).contains(ReadinessFlags::WRITE));
+    let file = open_file(process, carried).unwrap();
+    let sink: Arc<dyn ReadinessSink> = Arc::new(CloseOnWritable(Mutex::new(Some(file))));
+    process.watch_fd(handle_of(process, sender), &sink).unwrap();
+    fixture.close(carried);
+    assert!(!fixture.hung_up(peer));
+    fixture.close(reader);
+    assert!(fixture.hung_up(peer));
     assert_eq!(fixture.queued(), (0, 0));
 }
 

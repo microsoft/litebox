@@ -527,6 +527,26 @@ static void test_sockets_sent_over_themselves(void) {
     close(pipe_fds[0]);
 }
 
+static void test_reachable_socket_cycle(void) {
+    int pair[2], channel[2];
+    socket_pair(SOCK_DGRAM, pair);
+    socket_pair(SOCK_DGRAM, channel);
+    TEST_ASSERT(send_fds(pair[0], "self", &pair[1], 1) == 4, "send the receiver to itself");
+    TEST_ASSERT(send_fds(channel[0], "held", &pair[1], 1) == 4, "pass the receiver");
+    close(pair[1]);
+
+    struct received held = recv_fds(channel[1], CMSG_SPACE(sizeof(int)), MSG_DONTWAIT);
+    TEST_ASSERT(held.count == 1, "receive the externally reachable socket");
+    struct received self = recv_fds(held.fds[0], CMSG_SPACE(sizeof(int)), MSG_DONTWAIT);
+    TEST_ASSERT(self.count == 1 && self.length == 4 && memcmp(self.data, "self", 4) == 0,
+                "the reachable socket kept its queued message");
+    close(self.fds[0]);
+    close(held.fds[0]);
+    close(pair[0]);
+    close(channel[0]);
+    close(channel[1]);
+}
+
 static int hung_up(int fd) {
     struct pollfd entry = {.fd = fd, .events = POLLIN};
     return poll(&entry, 1, 0) == 1 && (entry.revents & POLLHUP);
@@ -718,6 +738,7 @@ int main(void) {
     test_large_stream_send();
     test_polling_a_passed_descriptor();
     test_sockets_sent_over_themselves();
+    test_reachable_socket_cycle();
     test_listeners_sent_over_their_backlogs();
     test_other_descriptor_kinds();
     test_peeking_a_datagram_passes_its_descriptors();

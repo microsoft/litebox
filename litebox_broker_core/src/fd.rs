@@ -432,7 +432,7 @@ impl BrokerTask<'_> {
     }
 
     /// Finds the kind of an installed descriptor for broker test instrumentation.
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn fd_kind(&self, number: GuestFd) -> Result<FdKind> {
         let table = self.files.0.lock();
         table.slots[table.installed(number)?]
@@ -496,14 +496,14 @@ impl BrokerTask<'_> {
                 let duplicate = match duplicates.entry(reference.handle) {
                     hashbrown::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                     hashbrown::hash_map::Entry::Vacant(entry) => {
-                        let (object, rights) = {
+                        let source = {
                             let references = self.core.references.read();
                             let original = references
                                 .get(&reference.handle)
                                 .ok_or(BrokerError::Internal)?;
-                            (Arc::clone(&original.object), original.rights)
+                            original.for_transfer()
                         };
-                        let handle = child.duplicate_open_reference(object, rights)?;
+                        let handle = child.duplicate_open_reference(source)?;
                         let [duplicate] = child.take_fd_handles([handle])?;
                         entry.insert(duplicate)
                     }

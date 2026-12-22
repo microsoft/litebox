@@ -3135,7 +3135,7 @@ mod tests {
         assert_eq!(read_cwd(&pid_cwd), Ok(Ok("/old".into())));
         let reopened = open_dir(self_cwd);
         assert_eq!(
-            owner.object_reference(reopened).unwrap().1,
+            owner.object_reference(reopened).unwrap().rights,
             ObjectRights::WAIT
         );
         owner.close_object_reference(reopened).unwrap();
@@ -3307,7 +3307,7 @@ mod tests {
         .unwrap();
         assert_eq!(handle_status(&child, reopened), Ok(Ok(program_status)));
         assert_eq!(
-            child.object_reference(reopened).unwrap().1,
+            child.object_reference(reopened).unwrap().rights,
             ObjectRights::WAIT
         );
 
@@ -3446,7 +3446,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            process.object_reference(handle).unwrap().1,
+            process.object_reference(handle).unwrap().rights,
             ObjectRights::all()
         );
         let ([fd], _) = process
@@ -3551,7 +3551,7 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(
-            owner.object_reference(reopened).unwrap().1,
+            owner.object_reference(reopened).unwrap().rights,
             ObjectRights::WAIT
         );
         let mut bytes = [0; 5];

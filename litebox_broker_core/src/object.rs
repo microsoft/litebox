@@ -63,6 +63,32 @@ pub(crate) struct ObjectReference {
     pub(crate) readiness: Option<ReadinessRegistration>,
 }
 
+pub(crate) struct ObjectTransfer {
+    pub(crate) object: Arc<RwLock<ObjectEntry>>,
+    pub(crate) unix_hold: Option<SocketHold>,
+    pub(crate) rights: ObjectRights,
+}
+
+impl ObjectTransfer {
+    pub(crate) fn new(object: ObjectEntry, rights: ObjectRights) -> Self {
+        Self {
+            unix_hold: SocketHold::new(&object),
+            object: Arc::new(RwLock::new(object)),
+            rights,
+        }
+    }
+}
+
+impl ObjectReference {
+    pub(crate) fn for_transfer(&self) -> ObjectTransfer {
+        ObjectTransfer {
+            object: Arc::clone(&self.object),
+            unix_hold: self.unix_hold.as_ref().map(SocketHold::duplicate),
+            rights: self.rights,
+        }
+    }
+}
+
 pub(crate) enum ObjectEntry {
     Event(EventObject),
     File(File),
