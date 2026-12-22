@@ -52,11 +52,7 @@ use litebox_platform_magnetar::platform::MagnetarPlatform;
 use litebox_platform_magnetar::sha256::Sha256;
 use litebox_platform_magnetar::xip::XipRegion;
 
-/// The user that the program runs as, which owns every file of a root file
-/// system that `litebox_packager` makes, as `litebox_runner_linux_userland`'s
-/// guest does.
 const GUEST_UID: u32 = 1000;
-/// The program's group, which owns those files too.
 const GUEST_GID: u32 = 1000;
 
 /// The program, how to start it, and its root file system, which the image's

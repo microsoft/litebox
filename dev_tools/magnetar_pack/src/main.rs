@@ -183,15 +183,14 @@ impl Launch {
         }
     }
 
-    /// Runs the image whose root file system is `root`, as Docker runs it by
-    /// its configuration, [`IMAGE_CONFIG`], with `command`, unless empty,
+    /// Runs the image whose root file system is `root` by its configuration,
+    /// [`IMAGE_CONFIG`], with `command`, unless empty,
     /// replacing its own: the arguments are its entrypoint, unless that is
     /// one empty string, which Docker reads as none, and then its command,
     /// the environment its own as Docker gives it (see [`environment`]), and
     /// the working directory its own, or `/`. The program is found as
     /// `execvp` finds it (see [`find_program`]). Only images whose user is
-    /// unset or root are supported; [`GUEST`], which owns every file of a
-    /// root file system that `litebox_packager` makes, stands in for root.
+    /// unset or root are supported; the program runs as [`GUEST`].
     fn image(root: &RootFs, command: Vec<String>) -> Result<Self> {
         let config = root.regular_file(IMAGE_CONFIG).with_context(|| {
             format!("it holds no image configuration {IMAGE_CONFIG}: without one, pass --program")
@@ -691,9 +690,8 @@ mod tests {
         Symlink(&'e str),
     }
 
-    /// The root file system of a tar archive of `entries`, which the
-    /// program's user owns, as `litebox_packager` makes them, unless they say
-    /// otherwise.
+    /// The root file system of a tar archive of `entries`, owned by the
+    /// program's user unless otherwise specified.
     fn root(entries: &[(&str, Entry)]) -> RootFs {
         let mut builder = tar::Builder::new(Vec::new());
         for (path, entry) in entries {

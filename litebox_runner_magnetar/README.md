@@ -89,10 +89,11 @@ cargo run --release -p magnetar_pack -- \
     --rootfs rootfs.tar -o image
 ```
 
-Without `--program`, the image runs the program as Docker would run the OCI
-image, by that configuration. Its user must be unset or root (`0` or `root`,
-and its group, if given, also `0` or `root`); user 1000, which owns every file
-of the archive, stands in for root (see Running):
+Without `--program`, `magnetar_pack` accepts only images whose configured
+user is unset or root (`0` or `root`, and its group, if given, also `0` or
+`root`).
+
+`magnetar_pack` uses the rest of the image configuration as follows:
 
 - the arguments are the entrypoint, unless it is one empty string, which
   Docker reads as none, then the command, or instead of the command any
@@ -177,12 +178,10 @@ which it shares with LiteBox's own code, so the segment is best placed at
 
 ## Running
 
-The program runs as the only process, with one thread, as user and group
-1000, which own every file of an archive that `litebox_packager` makes or
-that is archived as above, so the owner's permissions apply: the program must
-be readable, and each directory on its path searchable, by its owner. Its
-arguments, environment and working directory are those that `magnetar_pack`
-packed (see Building), its standard input is empty, and its clock is virtual:
+The program runs as the only process, with one thread, as UID and GID 1000.
+This user must be able to read the program and search each directory on
+its path. `magnetar_pack` sets the arguments, environment and working
+directory (see Building). Standard input is empty, and the clock is virtual:
 it starts at the Unix epoch, each reading advances it by 1 µs, and blocking
 advances it to when the program wakes.
 

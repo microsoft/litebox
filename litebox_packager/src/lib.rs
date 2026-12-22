@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use tar::{Builder, Header};
 
 /// Package Linux ELF programs for execution under LiteBox.
@@ -27,7 +27,8 @@ use tar::{Builder, Header};
 ///   from a registry or reads it from a local OCI image layout archive, merges
 ///   its layers, rewrites the executable ELFs built for `--target-arch`, and
 ///   produces a tar that keeps the image's directories, symlinks and hard
-///   links, preserving numeric UIDs and GIDs from the image layers.
+///   links, preserving numeric UIDs and GIDs except for `/`, which is always
+///   owned by `0:0`.
 #[derive(Parser, Debug)]
 #[command(name = "litebox-packager")]
 pub struct CliArgs {
@@ -345,11 +346,7 @@ fn run_host_mode(
                 let tar_path = tar_path.strip_prefix('/').unwrap_or(tar_path).to_string();
                 entries.push((
                     tar_path,
-                    FileObject {
-                        data: rewritten.clone(),
-                        mode,
-                        owner: Owner::GUEST,
-                    },
+                    FileObject::new(rewritten.clone(), mode, Owner::GUEST),
                 ));
             }
             Ok(entries)
@@ -406,11 +403,7 @@ fn run_host_mode(
         }
         nodes.insert(
             inc.tar_path.clone(),
-            RootfsNode::File(Arc::new(FileObject {
-                data: rewritten,
-                mode,
-                owner: Owner::GUEST,
-            })),
+            RootfsNode::File(Arc::new(FileObject::new(rewritten, mode, Owner::GUEST))),
         );
     }
 
@@ -444,7 +437,7 @@ fn run_oci(
     // --- Phase 3: Store config.json and generate config_and_run.sh from image config ---
     add_image_files(&mut rootfs, &config, config_json, args.verbose)?;
 
-    finalize_tar(&rootfs.nodes, args)?;
+    finalize_tar(&rootfs.into_tar_nodes(), args)?;
 
     Ok(())
 }
@@ -471,19 +464,15 @@ fn add_image_files(
     let files = [
         (
             CONFIG_JSON_TAR_PATH,
-            FileObject {
-                data: config_json,
-                mode: 0o644,
-                owner: Owner::GUEST,
-            },
+            FileObject::new(config_json, 0o644, Owner::GUEST),
         ),
         (
             CONFIG_AND_RUN_TAR_PATH,
-            FileObject {
-                data: oci::generate_config_and_run_script(config).into_bytes(),
-                mode: 0o755,
-                owner: Owner::GUEST,
-            },
+            FileObject::new(
+                oci::generate_config_and_run_script(config).into_bytes(),
+                0o755,
+                Owner::GUEST,
+            ),
         ),
     ];
     for (path, file) in files {
@@ -570,11 +559,7 @@ fn rewrite_executables(
                 rewrite_options,
                 target_arch,
             )?;
-            Some(Arc::new(FileObject {
-                data,
-                mode: file.mode,
-                owner: file.owner,
-            }))
+            Some(Arc::new(FileObject::new(data, file.mode, file.owner())))
         })
         .collect();
 
@@ -880,10 +865,8 @@ fn rewrite_elf(
 /// Numeric ownership stored in a rootfs tar header.
 #[derive(Clone, Copy)]
 pub struct Owner {
-    /// User ID.
-    pub uid: u64,
-    /// Group ID.
-    pub gid: u64,
+    pub uid: u32,
+    pub gid: u32,
 }
 
 impl Owner {
@@ -899,8 +882,27 @@ pub struct FileObject {
     pub data: Vec<u8>,
     /// Unix permission bits.
     pub mode: u32,
-    /// Shared by all names for this file.
-    pub owner: Owner,
+    owner: Mutex<Owner>,
+}
+
+impl FileObject {
+    /// Create a regular file with the given contents, permissions and owner.
+    pub fn new(data: Vec<u8>, mode: u32, owner: Owner) -> Self {
+        Self {
+            data,
+            mode,
+            owner: Mutex::new(owner),
+        }
+    }
+
+    /// The owner after applying all hard-link entries for this file.
+    pub fn owner(&self) -> Owner {
+        *self.owner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_owner(&self, owner: Owner) {
+        *self.owner.lock().unwrap_or_else(PoisonError::into_inner) = owner;
+    }
 }
 
 /// A node of a packaged filesystem.
@@ -923,10 +925,10 @@ fn build_tar(nodes: &BTreeMap<String, RootfsNode>, output: impl Write) -> anyhow
         let mut header = Header::new_ustar();
         let owner = match node {
             RootfsNode::Dir { owner, .. } | RootfsNode::Symlink { owner, .. } => *owner,
-            RootfsNode::File(file) => file.owner,
+            RootfsNode::File(file) => file.owner(),
         };
-        header.set_uid(owner.uid);
-        header.set_gid(owner.gid);
+        header.set_uid(owner.uid.into());
+        header.set_gid(owner.gid.into());
         header.set_size(0);
         let result = match node {
             RootfsNode::Dir { mode, .. } => {
@@ -1063,11 +1065,22 @@ mod tests {
     }
 
     fn file_object(data: &[u8], mode: u32) -> Arc<FileObject> {
-        Arc::new(FileObject {
-            data: data.to_vec(),
-            mode,
-            owner: Owner::GUEST,
-        })
+        Arc::new(FileObject::new(data.to_vec(), mode, Owner::GUEST))
+    }
+
+    pub(super) fn packaged_owners(rootfs: oci::Rootfs) -> BTreeMap<String, (u64, u64)> {
+        let mut output = Vec::new();
+        build_tar(&rootfs.into_tar_nodes(), &mut output).unwrap();
+        tar::Archive::new(output.as_slice())
+            .entries()
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let path = String::from_utf8(entry.path_bytes().into_owned()).unwrap();
+                let header = entry.header();
+                (path, (header.uid().unwrap(), header.gid().unwrap()))
+            })
+            .collect()
     }
 
     fn finalize_patch_count(binary: &mut [u8]) -> usize {
@@ -1115,7 +1128,12 @@ mod tests {
         let elf = |mode| file_object(AARCH64_ELF, mode);
         let mut x86_64_elf = AARCH64_ELF.to_vec();
         x86_64_elf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
-        let (shared, kept, kept_by_alias) = (elf(0o755), elf(0o755), elf(0o755));
+        let shared = Arc::new(FileObject::new(
+            AARCH64_ELF.to_vec(),
+            0o755,
+            Owner { uid: 42, gid: 84 },
+        ));
+        let (kept, kept_by_alias) = (elf(0o755), elf(0o755));
         let unchanged = [
             ("bin/d", elf(0o644)),
             ("bin/script", file_object(b"#!/bin/sh\n", 0o755)),
@@ -1181,6 +1199,9 @@ mod tests {
         for (path, original) in &unchanged {
             assert!(Arc::ptr_eq(&file(path), original), "{path}");
         }
+        let owners = packaged_owners(rootfs);
+        assert_eq!(owners["bin/a"], (42, 84));
+        assert_eq!(owners["bin/b"], (42, 84));
     }
 
     #[test]
