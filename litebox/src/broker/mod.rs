@@ -23,10 +23,10 @@ use litebox_broker_protocol::key::{
     KeyError, KeyFormat, KeyId, KeyInfo, KeyOperation, KeyScope, KeyType,
 };
 use litebox_broker_protocol::process::{
-    AllocateChildRequest, ChildExit, ChildSelector, CloneIo, CpuTime, CreateNamespacesRequest,
-    HostName, HostNameKind, HostNames, MAX_CHILD_MEMORY_WRITE_SIZE, MAX_CHILD_OBJECT_DUPLICATES,
-    MAX_HOST_NAME_SIZE, MAX_PROCESS_BOOTSTRAP_SIZE, ProcessExitStatus, ProcessIdentity,
-    ProcessInfo, ResourceKind, ResourceLimit, ThreadInfo,
+    AllocateChildRequest, ChildExit, ChildSelector, ChildWaitMode, CloneIo, CpuTime,
+    CreateNamespacesRequest, HostName, HostNameKind, HostNames, MAX_CHILD_MEMORY_WRITE_SIZE,
+    MAX_CHILD_OBJECT_DUPLICATES, MAX_HOST_NAME_SIZE, MAX_PROCESS_BOOTSTRAP_SIZE, ProcessExitStatus,
+    ProcessIdentity, ProcessInfo, ResourceKind, ResourceLimit, ThreadInfo,
 };
 use litebox_broker_protocol::process_group::{ProcessGroupError, ProcessGroupMembership};
 use litebox_broker_protocol::random::MAX_RANDOM_TRANSFER_SIZE;
@@ -199,9 +199,10 @@ pub(crate) trait BrokerControl: SegmentControl + KeyControl {
 
     fn set_orphan_adoption(&self, enabled: bool) -> core::result::Result<(), BrokerControlError>;
 
-    fn collect_child_exit(
+    fn try_wait_child(
         &self,
         selector: ChildSelector,
+        mode: ChildWaitMode,
     ) -> core::result::Result<ChildExit, BrokerControlError>;
 
     fn process_info(
@@ -1093,11 +1094,12 @@ where
         self.request(|local| local.set_orphan_adoption(enabled))
     }
 
-    fn collect_child_exit(
+    fn try_wait_child(
         &self,
         selector: ChildSelector,
+        mode: ChildWaitMode,
     ) -> core::result::Result<ChildExit, BrokerControlError> {
-        self.request(|local| local.collect_child_exit(selector))
+        self.request(|local| local.try_wait_child(selector, mode))
     }
 
     fn process_info(

@@ -34,13 +34,13 @@ use crate::message::{
     SharedFutexResponse, SignalRequest, SignalResponse, ThreadRequest, ThreadResponse,
 };
 use crate::process::{
-    AllocateChildRequest, ChildExit, ChildSelector, CloneIo, CpuTime, CreateNamespacesRequest,
-    DuplicateObjectsToChildRequest, ExitChildProcessRequest, GetHostNamesRequest,
-    GetResourceLimitRequest, HostNameKind, HostNameSizes, JoinedNamespaces, MAX_HOST_NAME_SIZE,
-    PidNamespaceOptions, ProcessExitStatus, ProcessIdentity, ProcessInfo, ProcessStartupDescriptor,
-    ResourceKind, ResourceLimit, SetHostNameRequest, SetResourceLimitRequest,
-    StartChildProcessRequest, StartChildWithExistingRunnerRequest, ThreadInfo,
-    WriteChildMemoryRequest,
+    AllocateChildRequest, ChildExit, ChildSelector, ChildWaitMode, CloneIo, CpuTime,
+    CreateNamespacesRequest, DuplicateObjectsToChildRequest, ExitChildProcessRequest,
+    GetHostNamesRequest, GetResourceLimitRequest, HostNameKind, HostNameSizes, JoinedNamespaces,
+    MAX_HOST_NAME_SIZE, PidNamespaceOptions, ProcessExitStatus, ProcessIdentity, ProcessInfo,
+    ProcessStartupDescriptor, ResourceKind, ResourceLimit, SetHostNameRequest,
+    SetResourceLimitRequest, StartChildProcessRequest, StartChildWithExistingRunnerRequest,
+    ThreadInfo, WriteChildMemoryRequest,
 };
 use crate::process_group::{
     ProcessGroupError, ProcessGroupMembership, SetControllingTerminalRequest,
@@ -748,11 +748,13 @@ fn request_codec_round_trips_all_variants() {
         }),
         fd(FdOperation::PidfdWait {
             target: PidfdWaitTarget::Number(GuestFd(3)),
-            nohang: false
+            nohang: false,
+            mode: ChildWaitMode::Peek
         }),
         fd(FdOperation::PidfdWait {
             target: PidfdWaitTarget::Retry(u64::MAX),
-            nohang: true
+            nohang: true,
+            mode: ChildWaitMode::Collect
         }),
         BrokerOperation::Process(ProcessRequest::DuplicateObjectsToChild(
             DuplicateObjectsToChildRequest {
@@ -802,13 +804,18 @@ fn request_codec_round_trips_all_variants() {
         BrokerOperation::Process(ProcessRequest::SetChildExitRetention(true)),
         BrokerOperation::Process(ProcessRequest::SetOrphanAdoption(false)),
         BrokerOperation::Process(ProcessRequest::SetOrphanAdoption(true)),
-        BrokerOperation::Process(ProcessRequest::CollectChildExit(ChildSelector::Any)),
-        BrokerOperation::Process(ProcessRequest::CollectChildExit(ChildSelector::Process(
-            process_id(u32::MAX)
-        ))),
-        BrokerOperation::Process(ProcessRequest::CollectChildExit(
-            ChildSelector::ProcessGroup(ProcessGroupId(7))
-        )),
+        BrokerOperation::Process(ProcessRequest::WaitChild {
+            selector: ChildSelector::Any,
+            mode: ChildWaitMode::Peek,
+        }),
+        BrokerOperation::Process(ProcessRequest::WaitChild {
+            selector: ChildSelector::Process(process_id(u32::MAX)),
+            mode: ChildWaitMode::Collect,
+        }),
+        BrokerOperation::Process(ProcessRequest::WaitChild {
+            selector: ChildSelector::ProcessGroup(ProcessGroupId(7)),
+            mode: ChildWaitMode::Collect,
+        }),
         BrokerOperation::Process(ProcessRequest::GetInfo(process_id(u32::MAX))),
         BrokerOperation::Process(ProcessRequest::GetThreadInfo(thread_id(u32::MAX))),
         BrokerOperation::Process(ProcessRequest::CreateChildConnection(process_id(u32::MAX))),
@@ -1575,7 +1582,7 @@ fn response_codec_round_trips_all_variants() {
         BrokerResult::Fd(FdResponse::JoinedNamespaces(JoinedNamespaces {
             children_pid_namespace_nested: true,
         })),
-        BrokerResult::Process(ProcessResponse::CollectChildExit(ChildExit {
+        BrokerResult::Process(ProcessResponse::WaitChild(ChildExit {
             process_id: process_id(u32::MAX),
             exit_status: ProcessExitStatus::Exited { code: u32::MAX },
             cpu_time: CpuTime {
@@ -1587,7 +1594,7 @@ fn response_codec_round_trips_all_variants() {
                 system: Duration::new(u64::MAX, 999_999_999)
             },
         })),
-        BrokerResult::Process(ProcessResponse::CollectChildExit(ChildExit {
+        BrokerResult::Process(ProcessResponse::WaitChild(ChildExit {
             process_id: process_id(1),
             exit_status: ProcessExitStatus::Signaled { signal: 11 },
             cpu_time: CpuTime {
@@ -2112,7 +2119,10 @@ fn decode_rejects_malformed_request_frames() {
     );
     let mut unknown_child_selector = encode_request(&BrokerRequest {
         request_id: TEST_REQUEST_ID,
-        operation: BrokerOperation::Process(ProcessRequest::CollectChildExit(ChildSelector::Any)),
+        operation: BrokerOperation::Process(ProcessRequest::WaitChild {
+            selector: ChildSelector::Any,
+            mode: ChildWaitMode::Collect,
+        }),
     });
     unknown_child_selector[11] = 0xff;
     assert_eq!(
@@ -2562,7 +2572,7 @@ fn decode_rejects_malformed_response_frames() {
 
     let mut invalid_exit_status = encode_response(&BrokerResponse {
         request_id: TEST_REQUEST_ID,
-        result: BrokerResult::Process(ProcessResponse::CollectChildExit(ChildExit {
+        result: BrokerResult::Process(ProcessResponse::WaitChild(ChildExit {
             process_id: process_id(1),
             exit_status: ProcessExitStatus::Unknown,
             cpu_time: CpuTime::default(),

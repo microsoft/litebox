@@ -34,8 +34,9 @@ use litebox::utils::TruncateExt as _;
 use litebox_broker_protocol::fd::{FdOperation, FdResponse, GuestFd, IoTarget, PidfdWaitTarget};
 use litebox_broker_protocol::process::MAX_CHILD_MEMORY_WRITE_SIZE;
 use litebox_broker_protocol::process::{
-    AllocateChildRequest, ChildExit, ChildSelector, CloneIo, CreateNamespacesRequest,
-    PidNamespaceOptions, ProcessExitStatus, ResourceKind, ResourceLimit, ThreadInfo,
+    AllocateChildRequest, ChildExit, ChildSelector, ChildWaitMode, CloneIo,
+    CreateNamespacesRequest, PidNamespaceOptions, ProcessExitStatus, ResourceKind, ResourceLimit,
+    ThreadInfo,
 };
 use litebox_broker_protocol::process_group::ProcessGroupMembership;
 use litebox_broker_protocol::signal::{SignalEvent, SignalTarget};
@@ -902,8 +903,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
     ///
     /// Unless `force` is set, this only takes signals after being notified of them. A forced take
     /// does not wait for the notification, so, like Linux, a process that signals its own process
-    /// group handles the signal before `kill` returns, and one that reaps a child handles its
-    /// `SIGCHLD` before `wait4` returns.
+    /// group handles the signal before `kill` returns, and a parent queues `SIGCHLD` for a
+    /// reported exit before `wait4` or `waitid` returns.
     ///
     /// During a `vfork` window the signal state is the child's, so the parent takes the signals
     /// once it resumes.
@@ -3502,14 +3503,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
         exited.map(|_| 0)
     }
 
-    /// Waits like `waitid` for a child that `idtype` and `id` select to terminate and collects
-    /// its exit, or returns `None` if `options` has `WNOHANG` and none has terminated yet.
+    /// Waits like `waitid` for a child that `idtype` and `id` select to terminate, or returns
+    /// `None` if `options` has `WNOHANG` and none has terminated yet.
     ///
-    /// Like [`Self::sys_wait4`], only terminated children are reported. Since LiteBox does not
-    /// keep an exited child waitable once its exit is collected, and children never stop or
-    /// continue, `WNOWAIT` and options without `WEXITED` are unsupported. Like Linux, waiting on
-    /// a nonblocking pidfd (`P_PIDFD`) never blocks, and fails with `EAGAIN` if the child has not
-    /// terminated, unless `options` has `WNOHANG`.
+    /// Only terminated children are reported, so `WEXITED` is required. A nonblocking pidfd
+    /// (`P_PIDFD`) gives `EAGAIN` for a live child unless `options` has `WNOHANG`.
     fn wait_child_exit_by_id(
         &self,
         idtype: i32,
@@ -3540,10 +3538,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
             }
             WaitIdType::Pid | WaitIdType::Pgid | WaitIdType::Pidfd => return Err(Errno::EINVAL),
         };
-        if options.contains(WaitOptions::WNOWAIT) {
-            log_unsupported!("waitid with WNOWAIT");
-            return Err(Errno::ENOSYS);
-        }
         if !options.contains(WaitOptions::WEXITED) {
             log_unsupported!("waitid without WEXITED");
             return Err(Errno::ENOSYS);
@@ -3561,8 +3555,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
         }
     }
 
-    /// Waits for a child that `target` selects to terminate and collects its exit, or returns
-    /// `None` if `options` has `WNOHANG` and none has terminated yet.
+    /// Waits for a matching child to terminate, collecting its exit unless `WNOWAIT` is set.
+    /// Returns `None` for `WNOHANG` if no matching child has terminated yet.
     fn wait_child_exit(
         &self,
         mut target: WaitTarget,
@@ -3573,9 +3567,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
         if options.contains(WaitOptions::WCLONE) && !options.contains(WaitOptions::WALL) {
             return Err(Errno::ECHILD);
         }
-        let mut reap_child = |nohang| match &mut target {
+        let mode = if options.contains(WaitOptions::WNOWAIT) {
+            ChildWaitMode::Peek
+        } else {
+            ChildWaitMode::Collect
+        };
+        let mut try_wait = |nohang| match &mut target {
             WaitTarget::Children(selector) => {
-                match self.global.litebox.collect_child_exit(*selector) {
+                match self.global.litebox.try_wait_child(*selector, mode) {
                     Ok(Some(exit)) => Ok(exit),
                     Ok(None) => Err(TryOpError::TryAgain),
                     // Without a process service, or a matching child, there is nothing to wait for.
@@ -3589,6 +3588,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 .fd_request(FdOperation::PidfdWait {
                     target: *target,
                     nohang,
+                    mode,
                 })
                 .map_err(TryOpError::Other)?
             {
@@ -3606,17 +3606,17 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let process = &self.thread.process;
         let exited = match process
             .child_exits
-            .wait(&self.wait_cx(), nohang, Events::IN, || reap_child(nohang))
+            .wait(&self.wait_cx(), nohang, Events::IN, || try_wait(nohang))
         {
             // Report a child whose termination queued the interrupting `SIGCHLD`. If the child
             // hasn't exited, this last attempt consumes the retry without retaining the pidfd.
-            Err(TryOpError::WaitError(WaitError::Interrupted)) => match reap_child(true) {
+            Err(TryOpError::WaitError(WaitError::Interrupted)) => match try_wait(true) {
                 Err(TryOpError::TryAgain) => Err(TryOpError::WaitError(WaitError::Interrupted)),
                 result => result,
             },
             result => result,
         };
-        // The broker posts the child's exit before it can be collected, but its readiness
+        // The broker posts the child's exit before a wait can observe it, but the readiness
         // notification may arrive later. Drain it even on ECHILD: an automatically reaped
         // child's notification must be handled under the current SIGCHLD disposition.
         self.take_signals(true);

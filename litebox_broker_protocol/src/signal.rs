@@ -93,7 +93,7 @@ wire_enum! {
         /// One or more children left the caller without exiting since it last
         /// took this event, such as a child whose startup failed.
         ///
-        /// A collection that found only such children live no longer finds them.
+        /// A wait that matched only those children can now finish without an exit.
         ChildRemoved,
     }
 }

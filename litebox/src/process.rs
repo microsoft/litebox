@@ -10,9 +10,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{GuestFd, IoTarget};
 use litebox_broker_protocol::process::{
-    AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest, HostName,
-    HostNameKind, HostNames, MAX_CHILD_MEMORY_WRITE_SIZE, ProcessExitStatus, ProcessIdentity,
-    ProcessInfo, ResourceKind, ResourceLimit, ThreadInfo,
+    AllocateChildRequest, ChildExit, ChildSelector, ChildWaitMode, CpuTime,
+    CreateNamespacesRequest, HostName, HostNameKind, HostNames, MAX_CHILD_MEMORY_WRITE_SIZE,
+    ProcessExitStatus, ProcessIdentity, ProcessInfo, ResourceKind, ResourceLimit, ThreadInfo,
 };
 use litebox_broker_protocol::process_group::{ProcessGroupError, ProcessGroupMembership};
 use litebox_broker_protocol::signal::{SignalEvent, SignalTarget};
@@ -149,20 +149,21 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform> {
         Ok(broker.set_orphan_adoption(enabled)?)
     }
 
-    /// Collects the exit of the oldest of this process's terminated children
-    /// that `selector` matches, in the order this process gained them,
-    /// removing the child from the process tree.
+    /// Returns the exit of the oldest of this process's terminated children
+    /// that `selector` matches, in the order this process gained them.
+    /// Only [`ChildWaitMode::Collect`] removes the child from the process tree.
     ///
     /// Returns `None` if every matching child is live, and
     /// [`ProcessError::NoSuchProcess`] if no child matches. Each child that
     /// terminates, or leaves without terminating, such as a child whose
     /// startup failed, is also reported through [`Signals`].
-    pub fn collect_child_exit(
+    pub fn try_wait_child(
         &self,
         selector: ChildSelector,
+        mode: ChildWaitMode,
     ) -> Result<Option<ChildExit>, ProcessError> {
         let broker = self.broker_control().ok_or(ProcessError::Unavailable)?;
-        match broker.collect_child_exit(selector) {
+        match broker.try_wait_child(selector, mode) {
             Ok(exit) => Ok(Some(exit)),
             Err(BrokerControlError::Broker(ErrorCode::WouldBlock)) => Ok(None),
             Err(error) => Err(no_such_process(error)),
@@ -518,9 +519,8 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> Signals<Platform> {
     /// pending signal, or else a pending child exit, or else a pending child
     /// removal, or returns `None` if none is pending.
     ///
-    /// Child events are coalesced: while one is pending, later events of its
-    /// kind are not reported, so a taker collects child exits until none
-    /// remains.
+    /// Child events coalesce. Recheck matching children with [`LiteBox::try_wait_child`]
+    /// rather than relying on a separate notification for each child.
     pub fn take(&self) -> Result<Option<SignalEvent>, ProcessError> {
         match self.broker.take_signal(self.handle) {
             Ok(event) => Ok(Some(event)),

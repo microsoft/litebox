@@ -492,7 +492,18 @@ wire_struct! {
 }
 
 wire_enum! {
-    /// Selects which of the caller's children an exit collection considers.
+    /// What to do with a matching child's exit.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum ChildWaitMode {
+        /// Leave the exit available to subsequent waits.
+        Peek,
+        /// Remove the child from the process tree and account for its CPU time.
+        Collect,
+    }
+}
+
+wire_enum! {
+    /// Selects which of the caller's children a wait considers.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum ChildSelector {
         /// Any child.
