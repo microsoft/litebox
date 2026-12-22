@@ -21,7 +21,7 @@ use oci_client::config::ConfigFile;
 use oci_client::secrets::RegistryAuth;
 use oci_client::{Client, Reference};
 
-use crate::{CliTargetArch, FileObject, RootfsNode};
+use crate::{CliTargetArch, FileObject, Owner, RootfsNode};
 
 /// Media types of the layers that can be merged, whatever the image's source.
 const LAYER_MEDIA_TYPES: [&str; 3] = [
@@ -434,8 +434,9 @@ impl Rootfs {
                     .and_then(|target| self.nodes.get(&target));
                 match node {
                     Some(RootfsNode::File(file)) => RootfsNode::File(file.clone()),
-                    Some(RootfsNode::Symlink { target }) => RootfsNode::Symlink {
+                    Some(RootfsNode::Symlink { target, owner }) => RootfsNode::Symlink {
                         target: target.clone(),
+                        owner: *owner,
                     },
                     Some(RootfsNode::Dir { .. }) | None => return Some(target),
                 }
@@ -470,15 +471,12 @@ impl Rootfs {
                 .entry(path[..end].to_owned())
                 .or_insert(RootfsNode::Dir {
                     mode: IMPLICIT_DIR_MODE,
+                    owner: Owner::ROOT,
                 });
         }
-        if let (Some(RootfsNode::Dir { mode }), RootfsNode::Dir { mode: new_mode }) =
-            (self.nodes.get_mut(&path), &node)
-        {
-            *mode = *new_mode;
-            return;
+        if !matches!(node, RootfsNode::Dir { .. }) {
+            self.remove(&path);
         }
-        self.remove(&path);
         self.nodes.insert(path, node);
     }
 
@@ -536,7 +534,7 @@ impl Rootfs {
                 _ => {
                     resolved.push(component);
                     match self.nodes.get(&resolved.join("/")) {
-                        Some(RootfsNode::Symlink { target }) => {
+                        Some(RootfsNode::Symlink { target, .. }) => {
                             expansions += 1;
                             if expansions > MAX_SYMLINK_EXPANSIONS {
                                 return None;
@@ -588,13 +586,28 @@ fn read_layer(reader: impl Read, verbose: bool) -> anyhow::Result<Vec<(String, L
             continue;
         }
         let entry_type = entry.header().entry_type();
+        let owner = || -> anyhow::Result<Owner> {
+            Ok(Owner {
+                uid: entry
+                    .header()
+                    .uid()
+                    .with_context(|| format!("invalid UID for {path}"))?,
+                gid: entry
+                    .header()
+                    .gid()
+                    .with_context(|| format!("invalid GID for {path}"))?,
+            })
+        };
         let mode = || {
             let mode = entry.header().mode();
             mode.map(|mode| mode & 0o7777)
                 .with_context(|| format!("invalid mode for {path}"))
         };
         let change = match entry_type {
-            tar::EntryType::Directory => LayerChange::Node(RootfsNode::Dir { mode: mode()? }),
+            tar::EntryType::Directory => LayerChange::Node(RootfsNode::Dir {
+                mode: mode()?,
+                owner: owner()?,
+            }),
             tar::EntryType::Symlink | tar::EntryType::Link => {
                 let target = entry
                     .link_name_bytes()
@@ -606,16 +619,20 @@ fn read_layer(reader: impl Read, verbose: bool) -> anyhow::Result<Vec<(String, L
                 if entry_type == tar::EntryType::Link {
                     LayerChange::HardLink(normalize_path(&target))
                 } else {
-                    LayerChange::Node(RootfsNode::Symlink { target })
+                    LayerChange::Node(RootfsNode::Symlink {
+                        target,
+                        owner: owner()?,
+                    })
                 }
             }
             tar::EntryType::Regular | tar::EntryType::Continuous | tar::EntryType::GNUSparse => {
                 let mode = mode()?;
+                let owner = owner()?;
                 let mut data = Vec::new();
                 entry
                     .read_to_end(&mut data)
                     .with_context(|| format!("failed to read {path}"))?;
-                LayerChange::Node(RootfsNode::File(Arc::new(FileObject { data, mode })))
+                LayerChange::Node(RootfsNode::File(Arc::new(FileObject { data, mode, owner })))
             }
             tar::EntryType::Fifo | tar::EntryType::Char | tar::EntryType::Block => {
                 if verbose {
@@ -675,9 +692,15 @@ mod tests {
     }
 
     fn layer(entries: &[Entry<'_>]) -> Vec<u8> {
+        owned_layer(entries, Owner::ROOT)
+    }
+
+    fn owned_layer(entries: &[Entry<'_>], owner: Owner) -> Vec<u8> {
         let mut builder = tar::Builder::new(Vec::new());
         for entry in entries {
             let mut header = tar::Header::new_gnu();
+            header.set_uid(owner.uid);
+            header.set_gid(owner.gid);
             header.set_size(0);
             match *entry {
                 Entry::Dir(path, mode) => {
@@ -718,6 +741,41 @@ mod tests {
         rootfs
     }
 
+    #[test]
+    fn packaged_ownership_follows_layer_replacements_and_link_targets() {
+        let mut rootfs = Rootfs::default();
+        let lower = owned_layer(
+            &[
+                Entry::Dir("root", 0o755),
+                Entry::File("root/file", b"data"),
+                Entry::Symlink("link", "root/file"),
+            ],
+            Owner { uid: 42, gid: 84 },
+        );
+        rootfs.apply_layer(&lower, LAYER_MEDIA_TYPE, false).unwrap();
+        let upper = layer(&[
+            Entry::Dir("root", 0o700),
+            Entry::HardLink("alias", "root/file"),
+        ]);
+        rootfs.apply_layer(&upper, LAYER_MEDIA_TYPE, false).unwrap();
+
+        let mut output = Vec::new();
+        crate::build_tar(&rootfs.nodes, &mut output).unwrap();
+        let mut archive = tar::Archive::new(output.as_slice());
+        let mut entries = archive.entries().unwrap();
+        for (name, ids) in [
+            ("alias", (42, 84)),
+            ("link", (42, 84)),
+            ("root", (0, 0)),
+            ("root/file", (42, 84)),
+        ] {
+            let entry = entries.next().unwrap().unwrap();
+            assert_eq!(entry.path_bytes().as_ref(), name.as_bytes());
+            let header = entry.header();
+            assert_eq!((header.uid().unwrap(), header.gid().unwrap()), ids);
+        }
+    }
+
     /// Each node of `rootfs`, as a path and a description of the node.
     fn describe(rootfs: &Rootfs) -> Vec<(&str, String)> {
         rootfs
@@ -725,11 +783,11 @@ mod tests {
             .iter()
             .map(|(path, node)| {
                 let description = match node {
-                    RootfsNode::Dir { mode } => format!("dir {mode:o}"),
+                    RootfsNode::Dir { mode, .. } => format!("dir {mode:o}"),
                     RootfsNode::File(file) => {
                         format!("file {}", String::from_utf8_lossy(&file.data))
                     }
-                    RootfsNode::Symlink { target } => format!("symlink {target}"),
+                    RootfsNode::Symlink { target, .. } => format!("symlink {target}"),
                 };
                 (path.as_str(), description)
             })
