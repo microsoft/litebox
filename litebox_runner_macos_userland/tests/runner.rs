@@ -832,3 +832,77 @@ fn dynamic_guest_cache_instance_is_private() {
         "host libsystem_kernel __TEXT changed"
     );
 }
+
+/// Runs `command` with a minute to exit, and returns its exit code, stdout and stderr.
+#[cfg(feature = "test-broker")]
+fn run_with_timeout(command: &mut Command) -> (Option<i32>, Vec<u8>, String) {
+    let child = command
+        .env_remove("LITEBOX_LOG")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id().to_string();
+    let (exited, output) = std::sync::mpsc::channel();
+    std::thread::spawn(move || exited.send(child.wait_with_output().unwrap()));
+    let wait = |seconds| output.recv_timeout(std::time::Duration::from_secs(seconds));
+    let output = wait(60).unwrap_or_else(|_| {
+        Command::new("kill").args(["-KILL", &pid]).status().unwrap();
+        // Bounded too: a process the killed one started may hold its pipes.
+        let stderr = wait(10).map_or_else(|_| Vec::new(), |output| output.stderr);
+        let stderr = String::from_utf8_lossy(&stderr);
+        panic!("{command:?} did not exit within a minute; stderr:\n{stderr}");
+    });
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    (output.status.code(), output.stdout, stderr)
+}
+
+#[cfg(feature = "test-broker")]
+fn run_runner_with_timeout(arguments: &[&str]) -> (Option<i32>, Vec<u8>, String) {
+    run_with_timeout(
+        Command::new(env!("CARGO_BIN_EXE_litebox_runner_macos_userland")).args(arguments),
+    )
+}
+
+/// Builds `tests/c/<name>.c`, which checks itself and ends its output with `<name>: OK`, and
+/// runs it natively, so its expectations hold on XNU, then under the runner.
+#[cfg(feature = "test-broker")]
+fn run_c_test(name: &str, source: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let binary = compile(dir.path(), "clang", &format!("{name}.c"), source, &["-O1"]);
+    let ok = format!("{name}: OK");
+    for (how, (code, stdout, stderr)) in [
+        ("natively", run_with_timeout(&mut Command::new(&binary))),
+        (
+            "under LiteBox",
+            run_runner_with_timeout(&[binary.to_str().unwrap()]),
+        ),
+    ] {
+        let stdout = String::from_utf8(stdout).unwrap();
+        assert_eq!(
+            (code, stdout.lines().last(), stderr.as_str()),
+            (Some(0), Some(ok.as_str()), ""),
+            "{how}"
+        );
+    }
+}
+
+#[cfg(feature = "test-broker")]
+mod c {
+    /// Runs `tests/c/<name>.c` with [`super::run_c_test`].
+    macro_rules! c_test {
+        ($name:ident) => {
+            #[test]
+            fn $name() {
+                let source = include_str!(concat!("c/", stringify!($name), ".c"));
+                super::run_c_test(stringify!($name), source);
+            }
+        };
+    }
+
+    c_test!(thread_state);
+    c_test!(main_thread_exit);
+    c_test!(exit_ends_waits);
+    c_test!(ulock);
+}
