@@ -4,30 +4,21 @@ description: >-
   built from source.
 
 inputs:
-  packages:
-    description: Space-separated apt packages to install besides virtiofsd.
-    default: ''
-  vhost-device-vsock:
-    description: Install vhost-device-vsock, QEMU's vsock device.
+  qemu:
+    description: Install QEMU and vhost-device-vsock, its vsock device.
     default: 'false'
   cloud-hypervisor:
     description: Install Cloud Hypervisor.
     default: 'false'
-  passt:
-    description: Install passt, Cloud Hypervisor's network device.
+  shim-tests:
+    description: >-
+      Also install what the containerd shim's VM tests need: uidmap, and passt, Cloud
+      Hypervisor's network device.
     default: 'false'
+  # Pins that cache keys use.
   vhost-device-vsock-version:
     description: The pinned vhost-device-vsock version.
     default: 0.3.0
-  cloud-hypervisor-version:
-    description: The pinned Cloud Hypervisor release.
-    default: v54.1
-  cloud-hypervisor-sha256:
-    description: The SHA-256 of the pinned Cloud Hypervisor release's static binary.
-    default: f9ffb9646783233d1f0fb09e77db1fca66499d1041e63bc011b90683c0d49933
-  passt-version:
-    description: The pinned passt tag.
-    default: 2026_10_02.cba3570
   passt-commit:
     description: The commit of the pinned passt tag.
     default: cba357068dc586e7540971eb40bb56c5e62c4de1
@@ -39,10 +30,12 @@ runs:
       # virtiofsd serves the virtiofs test's share (in /usr/libexec, not on the PATH).
       shell: bash
       env:
-        PACKAGES: ${{ inputs.packages }}
+        QEMU: ${{ inputs.qemu }}
+        SHIM_TESTS: ${{ inputs.shim-tests }}
       run: |
-        # shellcheck disable=SC2206 # a list of package names
-        packages=(virtiofsd $PACKAGES)
+        packages=(virtiofsd)
+        if [[ $QEMU == true ]]; then packages+=(qemu-system-x86); fi
+        if [[ $SHIM_TESTS == true ]]; then packages+=(uidmap); fi
         if ! sudo apt-get install -y --no-install-recommends "${packages[@]}"; then
           sudo timeout --kill-after=10s 90s apt-get update
           sudo apt-get install -y --no-install-recommends "${packages[@]}"
@@ -50,7 +43,7 @@ runs:
         /usr/libexec/virtiofsd --version
 
     - name: Restore vhost-device-vsock
-      if: inputs.vhost-device-vsock == 'true'
+      if: inputs.qemu == 'true'
       id: vhost-device-vsock
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
@@ -58,7 +51,7 @@ runs:
         key: vhost-device-vsock-${{ inputs.vhost-device-vsock-version }}-${{ runner.os }}-${{ runner.arch }}
     - name: Install vhost-device-vsock
       # It has no release binaries.
-      if: inputs.vhost-device-vsock == 'true' && steps.vhost-device-vsock.outputs.cache-hit != 'true'
+      if: inputs.qemu == 'true' && steps.vhost-device-vsock.outputs.cache-hit != 'true'
       shell: bash
       env:
         VERSION: ${{ inputs.vhost-device-vsock-version }}
@@ -67,14 +60,14 @@ runs:
           vhost-device-vsock --version "$VERSION"
     - name: Save vhost-device-vsock
       if: >-
-        inputs.vhost-device-vsock == 'true' && github.event_name != 'merge_group' &&
+        inputs.qemu == 'true' && github.event_name != 'merge_group' &&
         steps.vhost-device-vsock.outputs.cache-hit != 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/vhost-device-vsock
         key: ${{ steps.vhost-device-vsock.outputs.cache-primary-key }}
     - name: Put vhost-device-vsock on the PATH
-      if: inputs.vhost-device-vsock == 'true'
+      if: inputs.qemu == 'true'
       shell: bash
       run: echo "$HOME/vhost-device-vsock/bin" >> "$GITHUB_PATH"
 
@@ -82,8 +75,8 @@ runs:
       if: inputs.cloud-hypervisor == 'true'
       shell: bash
       env:
-        VERSION: ${{ inputs.cloud-hypervisor-version }}
-        SHA256: ${{ inputs.cloud-hypervisor-sha256 }}
+        VERSION: v54.1
+        SHA256: f9ffb9646783233d1f0fb09e77db1fca66499d1041e63bc011b90683c0d49933
       run: |
         mkdir -p ~/cloud-hypervisor
         curl -fsSL --retry 3 -o ~/cloud-hypervisor/cloud-hypervisor \
@@ -93,7 +86,7 @@ runs:
         echo "$HOME/cloud-hypervisor" >> "$GITHUB_PATH"
 
     - name: Restore passt
-      if: inputs.passt == 'true'
+      if: inputs.shim-tests == 'true'
       id: passt
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
@@ -102,10 +95,10 @@ runs:
           ~/passt/passt.avx2
         key: passt-${{ inputs.passt-commit }}-${{ runner.os }}-${{ runner.arch }}
     - name: Install passt
-      if: inputs.passt == 'true' && steps.passt.outputs.cache-hit != 'true'
+      if: inputs.shim-tests == 'true' && steps.passt.outputs.cache-hit != 'true'
       shell: bash
       env:
-        VERSION: ${{ inputs.passt-version }}
+        VERSION: 2026_10_02.cba3570
         COMMIT: ${{ inputs.passt-commit }}
       run: |
         git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$VERSION" \
@@ -115,7 +108,7 @@ runs:
         make -C ~/passt passt passt.avx2
     - name: Save passt
       if: >-
-        inputs.passt == 'true' && github.event_name != 'merge_group' &&
+        inputs.shim-tests == 'true' && github.event_name != 'merge_group' &&
         steps.passt.outputs.cache-hit != 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
@@ -124,6 +117,6 @@ runs:
           ~/passt/passt.avx2
         key: ${{ steps.passt.outputs.cache-primary-key }}
     - name: Put passt on the PATH
-      if: inputs.passt == 'true'
+      if: inputs.shim-tests == 'true'
       shell: bash
       run: echo "$HOME/passt" >> "$GITHUB_PATH"

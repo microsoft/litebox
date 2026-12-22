@@ -3,7 +3,6 @@ updates:
   - package-ecosystem: "github-actions"
     directories:
       - "/"
-      # The composite actions' pinned actions.
       - "/.github/actions/*"
     groups:
       github-actions:

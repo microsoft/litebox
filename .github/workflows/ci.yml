@@ -88,8 +88,7 @@ jobs:
           components: rustfmt,clippy
           targets: x86_64-unknown-linux-gnu,x86_64-unknown-none
           cache: true
-          # Build and Test's, for the build scripts and proc macros. rust-cache hashes the job's
-          # env into the key, so this job's env must match that job's.
+          # Build and Test's, for the build scripts and proc macros.
           shared-key: build_and_test
           save-if: false
       - run: ./.github/tools/github_actions_run_cargo fmt
@@ -183,9 +182,7 @@ jobs:
           # Not a default member, as its platform proper only builds for Magnetar.
           ./.github/tools/github_actions_run_cargo nextest -p litebox_platform_magnetar
       - name: Test the containerd shim's root file system mounts and unprivileged user
-        # They need mount privilege, which a user namespace of its own gives, and users other than
-        # root for the broker (`LITEBOX_USER`), which `--map-auto` maps from the runner's
-        # subordinate IDs (see the userns action).
+        # They need mount privilege, which a user namespace of its own gives (see the userns action).
         run: |
           unshare --map-auto --map-root-user --mount -- ./.github/tools/github_actions_run_cargo nextest -p litebox_containerd_shim --run-ignored only -E 'not test(/^(vm|ch)::/)'
       - run: |
@@ -234,8 +231,7 @@ jobs:
           save-if: ${{ github.event_name == 'push' && matrix.vmm == 'qemu' && matrix.profile == 'debug' }}
       - uses: ./.github/actions/vm-tools
         with:
-          packages: ${{ matrix.vmm == 'qemu' && 'qemu-system-x86' || '' }}
-          vhost-device-vsock: ${{ matrix.vmm == 'qemu' }}
+          qemu: ${{ matrix.vmm == 'qemu' }}
           cloud-hypervisor: ${{ matrix.vmm == 'cloud-hypervisor' }}
       - uses: ./.github/actions/enable-kvm
       - name: Run static and dynamic Linux programs in a QEMU VM with stacked runners on 2 CPUs with RAM above 4 GiB (KVM)
@@ -289,11 +285,9 @@ jobs:
           save-if: false
       - uses: ./.github/actions/vm-tools
         with:
-          # uidmap: for the containerd shim's privileged tests.
-          packages: qemu-system-x86 uidmap
-          vhost-device-vsock: true
+          qemu: true
           cloud-hypervisor: true
-          passt: true
+          shim-tests: true
       - uses: ./.github/actions/enable-kvm
       - name: Run OP-TEE TAs in a QEMU VM (KVM)
         # Also builds the runner.
@@ -454,9 +448,7 @@ jobs:
       - uses: ./.github/actions/userns
       - run: ./.github/tools/github_actions_run_cargo nextest $AARCH64_CRATES
       - name: Test the containerd shim's root file system mounts and unprivileged user
-        # As in the x86-64 job: they need mount privilege, which a user namespace of its own gives,
-        # and users other than root for the broker (`LITEBOX_USER`), which `--map-auto` maps from
-        # the runner's subordinate IDs (see the userns action).
+        # As in the x86-64 job.
         run: |
           unshare --map-auto --map-root-user --mount -- ./.github/tools/github_actions_run_cargo nextest -p litebox_containerd_shim --run-ignored only -E 'not test(/^(vm|ch)::/)'
       # Nextest does not run doctests.
@@ -490,16 +482,12 @@ jobs:
           targets: aarch64-unknown-none
           nextest: true
           cache: true
-          # build_and_test_arm64's. rust-cache hashes the job's env into the key, so this job's env
-          # must match that job's.
+          # build_and_test_arm64's.
           shared-key: build_and_test_arm64
           save-if: false
       - name: Install iperf3
         run: |
           sudo apt install -y iperf3
-      - name: Install diod
-        run: |
-          sudo apt install -y diod
       # The runner's tests run the broker and the egress proxy that the workspace build puts beside
       # the runner.
       - run: ./.github/tools/github_actions_run_cargo build $AARCH64_CRATES
@@ -780,8 +768,7 @@ jobs:
           components: clippy
           targets: x86_64-pc-windows-msvc,x86_64-unknown-none,x86_64-unknown-linux-musl
           cache: true
-          # build_and_test_windows's, for the build scripts and proc macros. rust-cache hashes the
-          # job's env into the key, so this job's env must match that job's.
+          # build_and_test_windows's, for the build scripts and proc macros.
           shared-key: build_and_test_windows
           save-if: false
       - run: cargo clippy --locked --verbose --all-targets --all-features ($env:WINDOWS_CRATES -split ' ')

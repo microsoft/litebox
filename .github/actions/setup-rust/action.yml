@@ -19,15 +19,14 @@ inputs:
   nextest:
     description: Install Nextest.
     default: 'false'
-  nextest-version:
-    description: The Nextest version to install.
-    # Also pinned in dev_tools/run_riscv64_vm_tests.sh, which installs it in the VM.
-    default: 0.9.152
   cache:
     description: Restore (and, per save-if, save) the Rust build cache.
     default: 'false'
   shared-key:
-    description: rust-cache's shared key; the job ID if empty.
+    description: >-
+      rust-cache's shared key; the job ID if empty. Jobs that share a key must install the same
+      toolchains and agree on the environment variables that rust-cache hashes into it, those
+      prefixed CARGO, CC, CFLAGS, CXX, CMAKE or RUST (such as RUSTFLAGS).
     default: ''
   save-if:
     description: Whether rust-cache saves the cache at the end of the job.
@@ -56,7 +55,8 @@ runs:
       if: inputs.nextest == 'true'
       uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
       with:
-        tool: nextest@${{ inputs.nextest-version }}
+        # Also pinned in dev_tools/run_riscv64_vm_tests.sh, which installs it in the VM.
+        tool: nextest@0.9.152
     - name: Restore the Rust build cache
       if: inputs.cache == 'true'
       uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
