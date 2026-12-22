@@ -44,9 +44,9 @@ pub(crate) use service::{File, HeldFile, open_without_reference};
 pub use service::{
     FileResult, FileService, UnsupportedFileService, bind_mount, chdir, chmod, chown, create_node,
     fchdir, fd_map_shared, fd_operation, file_attribute_operation, getcwd, handle_path,
-    handle_status, mount_in_mem, move_mount, open, open_for_fd, path_status, read, read_directory,
-    read_link, rename, rmdir, seek, set_path_times, set_process_executable, set_times, stat,
-    symlink, unlink, write,
+    handle_status, mount_in_mem, move_mount, open, open_for_fd, path_status, read, read_link,
+    rename, rmdir, seek, set_path_times, set_process_executable, set_times, stat, symlink, unlink,
+    write,
 };
 #[cfg(test)]
 pub(crate) use service::{handle_terminal, handle_terminal_access, terminal_control};

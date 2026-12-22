@@ -8,7 +8,6 @@ use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use int_enum::IntEnum;
-use litebox::fd::{FdEnabledSubsystem, FdEnabledSubsystemEntry};
 use litebox::mm::page::NonZeroPageSize;
 use litebox::platform::{RawConstPointer as _, RawMutPointer as _};
 use litebox_common_linux::vmem::CreatePagesFlags;
@@ -56,15 +55,11 @@ enum SectionBacking {
 
 pub(crate) struct SectionSubsystem<Platform>(PhantomData<fn(Platform)>);
 
-impl<Platform: ShimPlatform> FdEnabledSubsystem for SectionSubsystem<Platform> {
-    type Entry = SectionHandleObject<Platform>;
-}
-
-impl<Platform: ShimPlatform> FdEnabledSubsystemEntry for SectionHandleObject<Platform> {}
-
 impl<Platform: ShimPlatform> crate::WindowsHandleSubsystem<Platform>
     for SectionSubsystem<Platform>
 {
+    type Entry = SectionHandleObject<Platform>;
+
     fn normalize_desired_access(desired_access: u32) -> u32 {
         SectionAccess::from_desired_access(desired_access).bits()
     }

@@ -3,14 +3,16 @@
 
 use litebox_broker_core::CallerCredential;
 use litebox_broker_protocol::error::ErrorCode;
-use litebox_broker_protocol::fd::{FdCreate, FdOperation, FdRequest, FdResponse, IoTarget};
+use litebox_broker_protocol::fd::{
+    DirectoryReadMode, FdCreate, FdFileOperation, FdOperation, FdRequest, FdResponse, IoTarget,
+};
 use litebox_broker_protocol::fs::{
     FileAccessMode, FileError, FileMode, FileOpenFlags, FilePathResponse, FileSeekWhence,
     FileStatusFlags, FileTimeUpdate, FileTimestamp, FileTimestamps, FileType,
     HandleFilePathRequest, HandleFileStatusRequest, MountFileRequest, MountOperation,
-    OpenFileRequest, PathFileStatusRequest, ReadDirectoryRequest, ReadFileRequest,
-    ReadFileResponse, SeekFileRequest, SeekFileResponse, SetFileTimes, SetStatusFlagsRequest,
-    SetTimesFileRequest, WriteFileRequest, WriteFileResponse, decode_directory_entries,
+    OpenFileRequest, PathFileStatusRequest, ReadFileRequest, ReadFileResponse, SeekFileRequest,
+    SeekFileResponse, SetFileTimes, SetStatusFlagsRequest, SetTimesFileRequest, WriteFileRequest,
+    WriteFileResponse, decode_directory_entries,
 };
 use litebox_broker_protocol::message::{BrokerOperation, BrokerResult, FileRequest, FileResponse};
 use litebox_broker_protocol::shared_buffer::{SHARED_BUFFER_SLOT_SIZE, SharedBufferSlotIndex};
@@ -192,29 +194,43 @@ fn association_shared_buffer_sequences_stage_file_data() {
         .unwrap();
     let directory = handle_test_request_with_buffers(
         &process,
-        BrokerOperation::File(FileRequest::Open(OpenFileRequest {
-            dir: litebox_broker_protocol::fs::PathAnchor::None,
-            path: single_slot_sequence(3, 1),
-            user: ROOT,
-            access: FileAccessMode::ReadOnly,
-            flags: FileOpenFlags::DIRECTORY,
-            mode: FileMode::default(),
-        })),
+        BrokerOperation::Fd(FdRequest {
+            io: IoTarget::Caller,
+            operation: FdOperation::Create {
+                object: FdCreate::Open(OpenFileRequest {
+                    dir: litebox_broker_protocol::fs::PathAnchor::None,
+                    path: single_slot_sequence(3, 1),
+                    user: ROOT,
+                    access: FileAccessMode::ReadOnly,
+                    flags: FileOpenFlags::DIRECTORY,
+                    mode: FileMode::default(),
+                }),
+                cloexec: false,
+            },
+        }),
         &shared_buffers,
     );
-    let BrokerResult::File(FileResponse::Open(directory)) = directory else {
+    let BrokerResult::Fd(FdResponse::Installed {
+        first: directory, ..
+    }) = directory
+    else {
         panic!("expected successful directory open");
     };
     let response = handle_test_request_with_buffers(
         &process,
-        BrokerOperation::File(FileRequest::ReadDirectory(ReadDirectoryRequest {
-            handle: directory.handle,
-            buffer: single_slot_sequence(4, 64),
-            start: 0,
-        })),
+        BrokerOperation::Fd(FdRequest {
+            io: IoTarget::Caller,
+            operation: FdOperation::File {
+                fd: directory,
+                operation: FdFileOperation::Directory {
+                    buffer: single_slot_sequence(4, 64),
+                    mode: DirectoryReadMode::List(0),
+                },
+            },
+        }),
         &shared_buffers,
     );
-    let BrokerResult::File(FileResponse::ReadDirectory(response)) = response else {
+    let BrokerResult::Fd(FdResponse::Directory(response)) = response else {
         panic!("expected successful directory read");
     };
     let mut payload = std::vec![0; response.length as usize];
@@ -311,7 +327,17 @@ fn association_shared_buffer_sequences_stage_file_data() {
     );
 
     process.close_object_reference(opened.handle).unwrap();
-    process.close_object_reference(directory.handle).unwrap();
+    assert_eq!(
+        handle_test_request_with_buffers(
+            &process,
+            BrokerOperation::Fd(FdRequest {
+                io: IoTarget::Caller,
+                operation: FdOperation::Close(directory),
+            }),
+            &shared_buffers,
+        ),
+        BrokerResult::Fd(FdResponse::Done)
+    );
 }
 
 #[test]

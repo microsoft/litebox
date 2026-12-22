@@ -11,12 +11,13 @@ use hashbrown::HashMap;
 use litebox_broker_local::BrokerLocal;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
-    FdIoMode, FdIoTarget, FdOperation, FdPollEvent, FdRequest, FdResponse, GuestFd, IoTarget,
+    DirectoryReadMode, FdIoMode, FdIoTarget, FdOperation, FdPollEvent, FdRequest, FdResponse,
+    GuestFd, IoTarget,
 };
 use litebox_broker_protocol::fs::{
-    DirectoryRecordBudget, FileAccessMode, FileDirectoryEntry, FileError, FileMode, FileOpenFlags,
-    FileSeekWhence, FileStatus, FileStatusFlags, FileType, FileUser, MAX_FILE_TRANSFER_SIZE,
-    MountOperation, OpenFileRequest, PathAnchor, ReadDirectoryResponse, SetFileTimes,
+    FileAccessMode, FileDirectoryEntry, FileError, FileMode, FileOpenFlags, FileSeekWhence,
+    FileStatus, FileStatusFlags, FileType, FileUser, MAX_FILE_TRANSFER_SIZE, MountOperation,
+    OpenFileRequest, PathAnchor, ReadDirectoryResponse, SetFileTimes,
 };
 use litebox_broker_protocol::key::{
     KeyError, KeyFormat, KeyId, KeyInfo, KeyOperation, KeyScope, KeyType,
@@ -358,15 +359,6 @@ pub(crate) trait BrokerControl: SegmentControl + KeyControl {
         whence: FileSeekWhence,
     ) -> core::result::Result<core::result::Result<u64, FileError>, BrokerControlError>;
 
-    fn read_directory(
-        &self,
-        handle: ObjectHandle,
-        start: u64,
-    ) -> Result<
-        Result<(ReadDirectoryResponse, Vec<FileDirectoryEntry>), FileError>,
-        BrokerControlError,
-    >;
-
     fn path_file_status(
         &self,
         dir: PathAnchor,
@@ -536,7 +528,7 @@ pub(crate) trait BrokerControl: SegmentControl + KeyControl {
         &self,
         io: IoTarget,
         fd: GuestFd,
-        budget: DirectoryRecordBudget,
+        mode: DirectoryReadMode,
     ) -> Result<
         Result<(ReadDirectoryResponse, Vec<FileDirectoryEntry>), FileError>,
         BrokerControlError,
@@ -1336,18 +1328,6 @@ where
         self.request(|local| local.seek_file(handle, offset, whence))
     }
 
-    fn read_directory(
-        &self,
-        handle: ObjectHandle,
-        start: u64,
-    ) -> Result<
-        Result<(ReadDirectoryResponse, Vec<FileDirectoryEntry>), FileError>,
-        BrokerControlError,
-    > {
-        let lease = self.acquire_shared_buffer(SHARED_BUFFER_SLOT_SIZE as usize)?;
-        self.request(|local| local.read_directory(handle, lease.sequence(), start))
-    }
-
     fn path_file_status(
         &self,
         dir: PathAnchor,
@@ -1614,17 +1594,20 @@ where
         &self,
         io: IoTarget,
         fd: GuestFd,
-        budget: DirectoryRecordBudget,
+        mode: DirectoryReadMode,
     ) -> Result<
         Result<(ReadDirectoryResponse, Vec<FileDirectoryEntry>), FileError>,
         BrokerControlError,
     > {
-        // Broker entries encode to at most 1.5x the space of Linux dirents, plus the count.
-        let length = ((budget.capacity as usize).saturating_mul(3) / 2)
-            .saturating_add(size_of::<u32>())
-            .min(MAX_FILE_TRANSFER_SIZE as usize);
+        let length = match mode {
+            DirectoryReadMode::List(_) => SHARED_BUFFER_SLOT_SIZE as usize,
+            // Broker entries encode to at most 1.5x the space of Linux dirents, plus the count.
+            DirectoryReadMode::Cursor(budget) => ((budget.capacity as usize).saturating_mul(3) / 2)
+                .saturating_add(size_of::<u32>())
+                .min(MAX_FILE_TRANSFER_SIZE as usize),
+        };
         let lease = self.acquire_shared_buffer(length)?;
-        self.request(|local| local.fd_directory(io, fd, lease.sequence(), budget))
+        self.request(|local| local.fd_directory(io, fd, lease.sequence(), mode))
     }
 
     fn fd_io(

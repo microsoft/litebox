@@ -9,7 +9,6 @@ use litebox::event::observer::Observer;
 use litebox::event::polling::TryOpError;
 use litebox::event::wait::WaitError;
 use litebox::event::{Events, IOPollable as _};
-use litebox::fd::TypedFd;
 use litebox::platform::RawConstPointer as _;
 use litebox_common_windows::nt_status::NtStatus;
 use litebox_platform::time::SystemTime as _;
@@ -20,7 +19,7 @@ use crate::syscalls::mutant::MutantObject;
 use crate::syscalls::semaphore::SemaphoreObject;
 use crate::syscalls::thread::ThreadObject;
 use crate::syscalls::{Handle, WaitAcquireResult};
-use crate::{ConstPtr, ShimPlatform, Task, TypedHandleOperation, WindowsHandleSubsystem};
+use crate::{ConstPtr, ShimPlatform, Task};
 
 /// A dispatcher object that a guest thread can block on.
 pub(crate) enum WaitableObject<Platform: ShimPlatform> {
@@ -63,32 +62,18 @@ impl<Platform: ShimPlatform> WaitableObject<Platform> {
     }
 }
 
-/// Resolves a handle to its [`WaitableObject`].
-///
-/// Like the host, `SYNCHRONIZE` access is checked before whether the object is waitable at all.
-struct ResolveWaitableObject;
-
-impl<Platform: ShimPlatform> TypedHandleOperation<Platform> for ResolveWaitableObject {
-    type Output = WaitableObject<Platform>;
-
-    fn apply<Subsystem: WindowsHandleSubsystem<Platform>>(
-        self,
-        task: &Task<Platform>,
-        _handle: Handle,
-        typed: &TypedFd<Subsystem>,
-    ) -> Result<WaitableObject<Platform>, NtStatus> {
-        task.require_typed_handle_access(typed, AccessMask::SYNCHRONIZE.bits())?;
-        task.entry_handle_for(typed)?
-            .with_entry(Subsystem::waitable_object)
-            .ok_or(NtStatus::OBJECT_TYPE_MISMATCH)
-    }
-}
-
 impl<Platform: ShimPlatform> Task<Platform> {
     /// Resolves `handle` to the dispatcher object it names, requiring
     /// `SYNCHRONIZE` access.
     fn waitable_object(&self, handle: Handle) -> Result<WaitableObject<Platform>, NtStatus> {
-        let result = self.with_typed_handle(handle, ResolveWaitableObject);
+        let entry = self.lookup_handle(handle)?;
+        if entry.metadata.granted_access & AccessMask::SYNCHRONIZE.bits() == 0 {
+            return Err(NtStatus::ACCESS_DENIED);
+        }
+        let result = entry
+            .object
+            .waitable_object()
+            .ok_or(NtStatus::OBJECT_TYPE_MISMATCH);
         if matches!(result, Err(NtStatus::OBJECT_TYPE_MISMATCH)) {
             // TODO(waitable-objects): timers, processes and
             // I/O completion ports are waitable on the host but not yet modeled.

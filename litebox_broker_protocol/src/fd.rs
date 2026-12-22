@@ -280,12 +280,23 @@ wire_enum! {
 }
 
 wire_enum! {
+    /// How to select a page of directory entries.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum DirectoryReadMode {
+        /// List from this index without moving the open directory's cursor.
+        List(u64),
+        /// Read and advance the open directory's cursor.
+        Cursor(DirectoryRecordBudget),
+    }
+}
+
+wire_enum! {
     /// Operations specific to open filesystem objects.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum FdFileOperation {
         Seek { offset: i64, whence: FileSeekWhence },
         Truncate(u64),
-        Directory { buffer: SharedBufferSequence, budget: DirectoryRecordBudget },
+        Directory { buffer: SharedBufferSequence, mode: DirectoryReadMode },
         MapShared { end: u64, write: bool },
         Lock { expected: Option<ObjectHandle>, wait: bool, operation: FileLockOperation },
         Chdir(FileUser),
@@ -334,6 +345,8 @@ wire_enum! {
         Map { expected: Option<ObjectHandle> },
         /// Resolve and validate an fd, without transferring data for an empty iovec array.
         EmptyVector { write: bool },
+        /// One filesystem transfer. The caller keeps the fd open to retry by number.
+        File { write: bool },
     }
 }
 
@@ -712,5 +725,7 @@ wire_enum! {
         WriteRemainder { retry: u64, transferred: u32 },
         /// The descriptor is reserved but not installed.
         OpenPending(ObjectHandle),
+        /// A filesystem transfer would block; the broker has not retained a retry.
+        FileBlocked(ObjectHandle),
     }
 }

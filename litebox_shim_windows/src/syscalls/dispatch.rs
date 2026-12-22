@@ -1104,7 +1104,7 @@ mod tests {
     fn dispatch_decodes_register_arguments_and_stores_status() {
         let task = test_task();
         let mut ctx = regs(NtSysno::NtClose);
-        ctx.r10 = Handle::from_raw_fd(1234).unwrap().as_raw();
+        ctx.r10 = Handle::from_slot(1234).unwrap().as_raw();
         assert!(task.dispatch_nt_syscall(&mut ctx));
         assert_eq!(status(&ctx), NtStatus::INVALID_HANDLE);
     }

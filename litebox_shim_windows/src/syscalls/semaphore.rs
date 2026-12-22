@@ -7,7 +7,6 @@ use alloc::sync::{Arc, Weak};
 use core::marker::PhantomData;
 
 use litebox::event::{Events, IOPollable, observer::Observer, polling::Pollee};
-use litebox::fd::{FdEnabledSubsystem, FdEnabledSubsystemEntry};
 use litebox::platform::RawMutPointer as _;
 use litebox::sync::Mutex;
 use litebox_common_windows::nt_status::NtStatus;
@@ -48,15 +47,11 @@ impl SemaphoreAccess {
 
 pub(crate) struct SemaphoreSubsystem<Platform>(PhantomData<fn(Platform)>);
 
-impl<Platform: crate::ShimPlatform> FdEnabledSubsystem for SemaphoreSubsystem<Platform> {
-    type Entry = SemaphoreHandleObject<Platform>;
-}
-
-impl<Platform: crate::ShimPlatform> FdEnabledSubsystemEntry for SemaphoreHandleObject<Platform> {}
-
 impl<Platform: crate::ShimPlatform> crate::WindowsHandleSubsystem<Platform>
     for SemaphoreSubsystem<Platform>
 {
+    type Entry = SemaphoreHandleObject<Platform>;
+
     fn normalize_desired_access(desired_access: u32) -> u32 {
         SemaphoreAccess::from_desired_access(desired_access).bits()
     }

@@ -20,7 +20,7 @@ use litebox_broker_protocol::fs::{FileMode as Mode, FileUser as UserInfo};
 
 use crate::nt_types::{ObjectAttributes, UnicodeString};
 use crate::syscalls::Handle;
-use crate::syscalls::thread::{ThreadAccess, ThreadObject, ThreadSubsystem};
+use crate::syscalls::thread::{ThreadAccess, ThreadObject};
 use crate::{ConstPtr, MutPtr, Process, ShimPlatform, Task, WindowsShim};
 
 #[cfg(target_os = "linux")]
@@ -383,11 +383,8 @@ fn nt_duplicate_object_materializes_current_thread_pseudo_handle() {
         litebox_common_windows::nt_status::NtStatus::SUCCESS
     );
     assert!(!duplicate.is_null());
-    let typed = task
-        .typed_handle::<ThreadSubsystem<TestPlatform>>(duplicate)
-        .expect("duplicate should be a thread handle");
     assert_eq!(
-        task.typed_handle_metadata(&typed)
+        task.handle_metadata(duplicate)
             .expect("duplicate should have handle metadata")
             .granted_access,
         ThreadAccess::ALL_ACCESS.bits()

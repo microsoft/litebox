@@ -11,7 +11,6 @@ use litebox::event::observer::Observer;
 use litebox::event::polling::{Pollee, TryOpError};
 use litebox::event::wait::WaitError;
 use litebox::event::{Events, IOPollable};
-use litebox::fd::{FdEnabledSubsystem, FdEnabledSubsystemEntry};
 use litebox::platform::{RawConstPointer as _, RawMutPointer as _};
 use litebox::sync::Mutex;
 use litebox_common_windows::nt_status::NtStatus;
@@ -54,15 +53,11 @@ impl IoCompletionAccess {
 
 pub(crate) struct IoCompletionSubsystem<Platform>(PhantomData<fn(Platform)>);
 
-impl<Platform: crate::ShimPlatform> FdEnabledSubsystem for IoCompletionSubsystem<Platform> {
-    type Entry = IoCompletionHandleObject<Platform>;
-}
-
-impl<Platform: crate::ShimPlatform> FdEnabledSubsystemEntry for IoCompletionHandleObject<Platform> {}
-
 impl<Platform: crate::ShimPlatform> crate::WindowsHandleSubsystem<Platform>
     for IoCompletionSubsystem<Platform>
 {
+    type Entry = IoCompletionHandleObject<Platform>;
+
     fn normalize_desired_access(desired_access: u32) -> u32 {
         IoCompletionAccess::from_desired_access(desired_access).bits()
     }

@@ -9,7 +9,6 @@ use core::mem::size_of;
 
 use int_enum::IntEnum;
 use litebox::event::{Events, IOPollable, observer::Observer, polling::Pollee};
-use litebox::fd::{FdEnabledSubsystem, FdEnabledSubsystemEntry};
 use litebox::platform::RawMutPointer as _;
 use litebox::sync::Mutex;
 use litebox_common_windows::nt_status::NtStatus;
@@ -70,15 +69,11 @@ impl EventAccess {
 
 pub(crate) struct EventSubsystem<Platform>(PhantomData<fn(Platform)>);
 
-impl<Platform: crate::ShimPlatform> FdEnabledSubsystem for EventSubsystem<Platform> {
-    type Entry = EventHandleObject<Platform>;
-}
-
-impl<Platform: crate::ShimPlatform> FdEnabledSubsystemEntry for EventHandleObject<Platform> {}
-
 impl<Platform: crate::ShimPlatform> crate::WindowsHandleSubsystem<Platform>
     for EventSubsystem<Platform>
 {
+    type Entry = EventHandleObject<Platform>;
+
     fn normalize_desired_access(desired_access: u32) -> u32 {
         EventAccess::from_desired_access(desired_access).bits()
     }

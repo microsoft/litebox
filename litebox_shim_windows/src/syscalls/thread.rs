@@ -9,7 +9,6 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use int_enum::IntEnum;
 use litebox::event::{Events, IOPollable, observer::Observer, polling::Pollee};
-use litebox::fd::{FdEnabledSubsystem, FdEnabledSubsystemEntry};
 use litebox::platform::{RawConstPointer as _, RawMutPointer as _};
 use litebox::sync::Mutex;
 use litebox::utils::TruncateExt as _;
@@ -89,13 +88,9 @@ impl ThreadAccess {
 
 pub(crate) struct ThreadSubsystem<Platform>(PhantomData<fn(Platform)>);
 
-impl<Platform: ShimPlatform> FdEnabledSubsystem for ThreadSubsystem<Platform> {
-    type Entry = ThreadHandleObject<Platform>;
-}
-
-impl<Platform: ShimPlatform> FdEnabledSubsystemEntry for ThreadHandleObject<Platform> {}
-
 impl<Platform: ShimPlatform> crate::WindowsHandleSubsystem<Platform> for ThreadSubsystem<Platform> {
+    type Entry = ThreadHandleObject<Platform>;
+
     fn normalize_desired_access(desired_access: u32) -> u32 {
         ThreadAccess::from_desired_access(desired_access).bits()
     }

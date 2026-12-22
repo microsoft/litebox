@@ -448,7 +448,7 @@ struct MappedNlsSection {
 }
 
 struct NlsSectionFile<Platform: ShimPlatform> {
-    fd: litebox::fs::File<Platform>,
+    fd: crate::fd_file::FdFile<Platform>,
     len: usize,
 }
 
@@ -788,7 +788,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
     }
 
     fn copy_nls_section_file(
-        fd: &litebox::fs::File<Platform>,
+        fd: &crate::fd_file::FdFile<Platform>,
         section_len: usize,
         output: MutPtr<Platform, u8>,
     ) -> Result<usize, NtStatus> {
@@ -1002,6 +1002,7 @@ fn map_nls_open_error(error: OpenError) -> NtStatus {
         OpenError::PathError(PathError::NoSearchPerms) | OpenError::AccessNotAllowed => {
             NtStatus::ACCESS_DENIED
         }
+        OpenError::TooManyOpenFiles => NtStatus::QUOTA_EXCEEDED,
         _ => NtStatus::UNSUCCESSFUL,
     }
 }

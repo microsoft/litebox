@@ -10,7 +10,6 @@ use core::borrow::Borrow;
 use core::mem::size_of;
 
 use int_enum::IntEnum;
-use litebox::fd::{FdEnabledSubsystem, FdEnabledSubsystemEntry};
 use litebox::platform::{RawConstPointer as _, RawMutPointer as _};
 use litebox::utils::TruncateExt as _;
 use litebox_common_windows::nt_status::NtStatus;
@@ -318,13 +317,9 @@ pub(crate) struct TokenHandleObject {
 
 pub(crate) struct TokenSubsystem;
 
-impl FdEnabledSubsystem for TokenSubsystem {
-    type Entry = TokenHandleObject;
-}
-
-impl FdEnabledSubsystemEntry for TokenHandleObject {}
-
 impl<Platform: crate::ShimPlatform> WindowsHandleSubsystem<Platform> for TokenSubsystem {
+    type Entry = TokenHandleObject;
+
     fn normalize_desired_access(desired_access: u32) -> u32 {
         TokenAccess::from_desired_access(desired_access).bits()
     }

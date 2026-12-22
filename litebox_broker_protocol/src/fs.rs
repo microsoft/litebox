@@ -376,6 +376,9 @@ impl FileOpenFlags {
     pub const PATH: Self = Self(1 << 9);
     /// Require a regular file, rejecting other types before joining a FIFO.
     pub const REGULAR: Self = Self(1 << 10);
+    /// Permit an fd open to check write permissions on a directory, as NT does for handles
+    /// that can modify the directory or its children. Does not permit byte writes to it.
+    pub const ALLOW_DIRECTORY_WRITE: Self = Self(1 << 11);
     /// Every open flag this protocol version defines.
     pub const SUPPORTED: Self = Self(
         Self::CREATE.0
@@ -388,7 +391,8 @@ impl FileOpenFlags {
             | Self::NO_FOLLOW.0
             | Self::APPEND.0
             | Self::PATH.0
-            | Self::REGULAR.0,
+            | Self::REGULAR.0
+            | Self::ALLOW_DIRECTORY_WRITE.0,
     );
     /// Status flags that [`SetStatusFlagsRequest`] can change after open.
     pub const STATUS: Self = Self(Self::NONBLOCKING.0 | Self::APPEND.0);
@@ -624,19 +628,6 @@ impl DirectoryRecordBudget {
         name_len
             .checked_add(usize::from(self.fixed))?
             .checked_next_multiple_of(usize::from(self.alignment))
-    }
-}
-
-wire_struct! {
-    /// Reads one bounded page of directory entries into a shared-buffer region.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct ReadDirectoryRequest {
-        /// Broker-owned directory handle.
-        pub handle: ObjectHandle,
-        /// Shared-buffer destination for encoded entries.
-        pub buffer: SharedBufferSequence,
-        /// Start listing at this index, without changing the open directory's cursor.
-        pub start: u64,
     }
 }
 

@@ -14,6 +14,7 @@ extern crate alloc;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::any::Any;
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicU32, Ordering};
 use litebox_common_windows::nt_status::NtStatus;
@@ -26,27 +27,19 @@ use litebox::platform::{
 use litebox::shim::{ContinueOperation, EnterShim, ExceptionInfo};
 use litebox::sync::{Mutex, RawSyncPrimitivesProvider};
 use litebox::utils::TruncateExt as _;
+use litebox_broker_protocol::error::ErrorCode;
 use litebox_common_windows::loader::PAGE_SIZE;
 use litebox_common_windows::{NtSysno, Win32Sysno};
 use litebox_platform::sync::{RawMutex as _, RawMutexProvider};
 use litebox_platform::time::TimeProvider;
 
-use crate::syscalls::event::EventSubsystem;
-use crate::syscalls::file::FileObject;
-use crate::syscalls::iocp::IoCompletionSubsystem;
-use crate::syscalls::lpc::LpcPortSubsystem;
-use crate::syscalls::mutant::MutantSubsystem;
-use crate::syscalls::object_manager::{DirectoryObjectSubsystem, ObjectManager};
-use crate::syscalls::registry::RegistryKeyObject;
-use crate::syscalls::section::{SectionObject, SectionSubsystem};
-use crate::syscalls::semaphore::SemaphoreSubsystem;
-use crate::syscalls::symlink::SymbolicLinkSubsystem;
+use crate::fd_file::FdFile;
+use crate::syscalls::object_manager::ObjectManager;
+use crate::syscalls::section::SectionObject;
 use crate::syscalls::thread::{ThreadAccess, ThreadHandleObject, ThreadSubsystem};
-use crate::syscalls::timer::TimerSubsystem;
-use crate::syscalls::token::{TokenObject, TokenSubsystem};
-use crate::syscalls::wait_completion_packet::WaitCompletionPacketSubsystem;
-use crate::syscalls::worker_factory::WorkerFactorySubsystem;
+use crate::syscalls::token::TokenObject;
 
+mod fd_file;
 mod fs;
 mod loader;
 mod nt_types;
@@ -105,8 +98,6 @@ pub(crate) type ConstPtr<Platform, T> =
 pub(crate) type MutPtr<Platform, T> =
     <Platform as litebox::platform::RawPointerProvider>::RawMutPointer<T>;
 pub(crate) type WindowsPageManager<Platform> = page_manager::WindowsPageManager<Platform>;
-pub(crate) type WindowsHandleStore<Platform> =
-    litebox::sync::RwLock<Platform, litebox::fd::RawDescriptorStorage>;
 
 bitflags::bitflags! {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -168,9 +159,9 @@ struct WindowsHandleMetadata {
     attributes: HandleAttributes,
 }
 
-pub(crate) trait WindowsHandleSubsystem<Platform: ShimPlatform>:
-    litebox::fd::FdEnabledSubsystem
-{
+pub(crate) trait WindowsHandleSubsystem<Platform: ShimPlatform>: 'static {
+    type Entry: Send + Sync + 'static;
+
     fn normalize_desired_access(desired_access: u32) -> u32;
 
     /// Releases an entry once its last handle is closed, or when a handle that was just
@@ -378,36 +369,90 @@ fn set_guest_teb<Platform: ArchSpecificProvider>(platform: &Platform, teb_addres
     true
 }
 
-/// Looks up `raw_fd` in `handles` as a handle of `Subsystem`.
-///
-/// Returns `INVALID_HANDLE` for an unknown handle and `OBJECT_TYPE_MISMATCH` for a handle of
-/// another subsystem.
-fn typed_fd_from_raw<Subsystem: litebox::fd::FdEnabledSubsystem>(
-    handles: &litebox::fd::RawDescriptorStorage,
-    raw_fd: usize,
-) -> Result<Arc<litebox::fd::TypedFd<Subsystem>>, NtStatus> {
-    handles
-        .fd_from_raw_integer::<Subsystem>(raw_fd)
-        .map_err(|error| match error {
-            litebox::fd::ErrRawIntFd::NotFound => NtStatus::INVALID_HANDLE,
-            litebox::fd::ErrRawIntFd::InvalidSubsystem => NtStatus::OBJECT_TYPE_MISMATCH,
-        })
+struct WindowsHandle<
+    Platform: ShimPlatform,
+    Object: HandleObject<Platform> + ?Sized = dyn HandleObject<Platform>,
+> {
+    // Operations clone the fd owner, so a concurrent close cannot redirect them to a reused fd.
+    fd: Option<Arc<FdFile<Platform>>>,
+    object: Arc<Object>,
+    metadata: WindowsHandleMetadata,
 }
 
-pub(crate) fn raw_handle_entry<Platform, Subsystem: litebox::fd::FdEnabledSubsystem>(
-    litebox: &LiteBox<Platform>,
-    handles: &WindowsHandleStore<Platform>,
-    handle: syscalls::Handle,
-) -> Option<litebox::fd::EntryHandle<Platform, Subsystem>>
-where
-    Platform: RawSyncPrimitivesProvider,
+impl<Platform: ShimPlatform, Object: HandleObject<Platform> + ?Sized>
+    WindowsHandle<Platform, Object>
 {
-    let raw_fd = handle.raw_fd()?;
-    let typed = {
-        let handles = handles.read();
-        handles.fd_from_raw_integer::<Subsystem>(raw_fd).ok()
-    }?;
-    litebox.descriptor_table().entry_handle(&typed)
+    fn fd(&self) -> Option<&FdFile<Platform>> {
+        self.fd.as_deref()
+    }
+
+    fn release(self, task: &Task<Platform>) {
+        drop(self.fd);
+        self.object.close(task);
+    }
+}
+
+trait HandleObject<Platform: ShimPlatform>: Any + Send + Sync {
+    fn duplicate_access(&self, desired_access: u32) -> Result<u32, NtStatus>;
+    fn waitable_object(&self) -> Option<syscalls::wait::WaitableObject<Platform>>;
+    fn close(self: Arc<Self>, task: &Task<Platform>);
+}
+
+struct TypedHandleObject<Platform: ShimPlatform, Subsystem: WindowsHandleSubsystem<Platform>>(
+    Subsystem::Entry,
+);
+
+impl<Platform: ShimPlatform, Subsystem: WindowsHandleSubsystem<Platform>> HandleObject<Platform>
+    for TypedHandleObject<Platform, Subsystem>
+{
+    fn duplicate_access(&self, desired_access: u32) -> Result<u32, NtStatus> {
+        Subsystem::resolve_duplicate_access(&self.0, desired_access)
+    }
+
+    fn waitable_object(&self) -> Option<syscalls::wait::WaitableObject<Platform>> {
+        Subsystem::waitable_object(&self.0)
+    }
+
+    fn close(self: Arc<Self>, task: &Task<Platform>) {
+        if let Some(object) = Arc::into_inner(self) {
+            Subsystem::close_entry(task, object.0);
+        }
+    }
+}
+
+// A lookup can outlive the last table slot, so dropping it must also try final cleanup.
+struct HandleRef<'a, Platform: ShimPlatform, Object: HandleObject<Platform> + ?Sized> {
+    task: &'a Task<Platform>,
+    entry: Option<WindowsHandle<Platform, Object>>,
+}
+
+impl<Platform: ShimPlatform, Object: HandleObject<Platform> + ?Sized> core::ops::Deref
+    for HandleRef<'_, Platform, Object>
+{
+    type Target = WindowsHandle<Platform, Object>;
+
+    fn deref(&self) -> &Self::Target {
+        self.entry.as_ref().unwrap()
+    }
+}
+
+impl<Platform: ShimPlatform, Object: HandleObject<Platform> + ?Sized> Drop
+    for HandleRef<'_, Platform, Object>
+{
+    fn drop(&mut self) {
+        self.entry.take().unwrap().release(self.task);
+    }
+}
+
+type HandleEntry<'a, Platform, Subsystem> =
+    HandleRef<'a, Platform, TypedHandleObject<Platform, Subsystem>>;
+
+impl<Platform: ShimPlatform, Subsystem: WindowsHandleSubsystem<Platform>>
+    HandleEntry<'_, Platform, Subsystem>
+{
+    fn with_entry<T>(&self, f: impl FnOnce(&Subsystem::Entry) -> T) -> T {
+        f(&self.object.0)
+    }
 }
 
 /// Builds a Windows NT shim instance.
@@ -625,7 +670,9 @@ pub struct Process<Platform: ShimPlatform> {
     /// The ntdll image loaded into this process, if any.
     ntdll: Option<loader::NtDllInfo>,
     peb_address: usize,
-    handles: WindowsHandleStore<Platform>,
+    // XXX: When Windows child creation is supported, copy inheritable fd handles via the
+    // broker's fork copy and carry their NT metadata into the child at the same boundary.
+    handles: litebox::sync::RwLock<Platform, BTreeMap<usize, WindowsHandle<Platform>>>,
     token: Arc<TokenObject>,
     condrv_console: syscalls::condrv::CondrvConsole<Platform>,
     object_manager: WindowsObjectManager<Platform>,
@@ -776,7 +823,7 @@ impl<Platform: ShimPlatform> Process<Platform> {
             parent_id: parent_id.unwrap_or(0),
             ntdll: None,
             peb_address: 0,
-            handles: WindowsHandleStore::<Platform>::new(litebox::fd::RawDescriptorStorage::new()),
+            handles: litebox::sync::RwLock::new(BTreeMap::new()),
             token: Arc::new(TokenObject::primary()),
             // TODO(condrv-shared-console): move console ownership to shared state or a broker when
             // LiteBox supports AttachConsole/IOCTL_CONDRV_BIND_PID across guest processes.
@@ -943,119 +990,62 @@ impl<Platform: ShimPlatform> Task<Platform> {
         );
     }
 
-    fn typed_handle_entry<Subsystem>(
+    fn typed_handle_entry<Subsystem: WindowsHandleSubsystem<Platform>>(
         &self,
         handle: syscalls::Handle,
-    ) -> Result<litebox::fd::EntryHandle<Platform, Subsystem>, NtStatus>
-    where
-        Subsystem: litebox::fd::FdEnabledSubsystem,
-    {
-        let typed = self.typed_handle::<Subsystem>(handle)?;
-        self.entry_handle_for(&typed)
+    ) -> Result<HandleEntry<'_, Platform, Subsystem>, NtStatus> {
+        self.typed_handle_entry_with_access_check(handle, |_| true)
     }
 
-    fn entry_handle_for<Subsystem>(
-        &self,
-        typed: &litebox::fd::TypedFd<Subsystem>,
-    ) -> Result<litebox::fd::EntryHandle<Platform, Subsystem>, NtStatus>
-    where
-        Subsystem: litebox::fd::FdEnabledSubsystem,
-    {
-        self.global
-            .litebox
-            .descriptor_table()
-            .entry_handle(typed)
-            .ok_or(NtStatus::INVALID_HANDLE)
-    }
-
-    fn typed_handle_entry_with_access<Subsystem>(
+    fn typed_handle_entry_with_access<Subsystem: WindowsHandleSubsystem<Platform>>(
         &self,
         handle: syscalls::Handle,
         required_access: u32,
-    ) -> Result<litebox::fd::EntryHandle<Platform, Subsystem>, NtStatus>
-    where
-        Subsystem: WindowsHandleSubsystem<Platform>,
-    {
+    ) -> Result<HandleEntry<'_, Platform, Subsystem>, NtStatus> {
         self.typed_handle_entry_with_access_check(handle, |granted_access| {
             granted_access & required_access == required_access
         })
     }
 
-    fn typed_handle_entry_with_any_access<Subsystem>(
+    fn typed_handle_entry_with_any_access<Subsystem: WindowsHandleSubsystem<Platform>>(
         &self,
         handle: syscalls::Handle,
-    ) -> Result<litebox::fd::EntryHandle<Platform, Subsystem>, NtStatus>
-    where
-        Subsystem: WindowsHandleSubsystem<Platform>,
-    {
+    ) -> Result<HandleEntry<'_, Platform, Subsystem>, NtStatus> {
         self.typed_handle_entry_with_access_check(handle, |granted_access| granted_access != 0)
     }
 
-    fn typed_handle_entry_with_access_check<Subsystem>(
+    fn typed_handle_entry_with_access_check<Subsystem: WindowsHandleSubsystem<Platform>>(
         &self,
         handle: syscalls::Handle,
         access_check: impl FnOnce(u32) -> bool,
-    ) -> Result<litebox::fd::EntryHandle<Platform, Subsystem>, NtStatus>
-    where
-        Subsystem: WindowsHandleSubsystem<Platform>,
-    {
-        let typed = self.typed_handle::<Subsystem>(handle)?;
-        if !access_check(self.typed_handle_metadata(&typed)?.granted_access) {
+    ) -> Result<HandleEntry<'_, Platform, Subsystem>, NtStatus> {
+        let slot = handle.slot().ok_or(NtStatus::INVALID_HANDLE)?;
+        let handles = self.process.handles.read();
+        let handle = handles.get(&slot).ok_or(NtStatus::INVALID_HANDLE)?;
+        let object: Arc<dyn Any + Send + Sync> = handle.object.clone();
+        let object = object
+            .downcast()
+            .map_err(|_| NtStatus::OBJECT_TYPE_MISMATCH)?;
+        if !access_check(handle.metadata.granted_access) {
             return Err(NtStatus::ACCESS_DENIED);
         }
-        self.entry_handle_for(&typed)
+        Ok(HandleRef {
+            task: self,
+            entry: Some(WindowsHandle {
+                fd: handle.fd.clone(),
+                object,
+                metadata: handle.metadata,
+            }),
+        })
     }
 
-    fn typed_handle<Subsystem>(
-        &self,
-        handle: syscalls::Handle,
-    ) -> Result<Arc<litebox::fd::TypedFd<Subsystem>>, NtStatus>
-    where
-        Subsystem: litebox::fd::FdEnabledSubsystem,
-    {
-        let raw_fd = handle.raw_fd().ok_or(NtStatus::INVALID_HANDLE)?;
-        typed_fd_from_raw::<Subsystem>(&self.process.handles.read(), raw_fd)
-    }
-
-    fn typed_handle_metadata<Subsystem>(
-        &self,
-        typed: &litebox::fd::TypedFd<Subsystem>,
-    ) -> Result<WindowsHandleMetadata, NtStatus>
-    where
-        Subsystem: WindowsHandleSubsystem<Platform>,
-    {
-        self.global
-            .litebox
-            .descriptor_table()
-            .with_metadata::<Subsystem, WindowsHandleMetadata, _>(typed, |metadata| *metadata)
-            .map_err(|_| NtStatus::INVALID_HANDLE)
-    }
-
-    pub(crate) fn require_handle_access<Subsystem>(
+    pub(crate) fn require_handle_access<Subsystem: WindowsHandleSubsystem<Platform>>(
         &self,
         handle: syscalls::Handle,
         required_access: u32,
-    ) -> Result<(), NtStatus>
-    where
-        Subsystem: WindowsHandleSubsystem<Platform>,
-    {
-        let typed = self.typed_handle::<Subsystem>(handle)?;
-        self.require_typed_handle_access(&typed, required_access)
-    }
-
-    pub(crate) fn require_typed_handle_access<Subsystem>(
-        &self,
-        typed: &litebox::fd::TypedFd<Subsystem>,
-        required_access: u32,
-    ) -> Result<(), NtStatus>
-    where
-        Subsystem: WindowsHandleSubsystem<Platform>,
-    {
-        if self.typed_handle_metadata(typed)?.granted_access & required_access == required_access {
-            Ok(())
-        } else {
-            Err(NtStatus::ACCESS_DENIED)
-        }
+    ) -> Result<(), NtStatus> {
+        self.typed_handle_entry_with_access::<Subsystem>(handle, required_access)
+            .map(drop)
     }
 
     fn insert_typed_handle<Subsystem>(
@@ -1082,77 +1072,65 @@ impl<Platform: ShimPlatform> Task<Platform> {
     where
         Subsystem: WindowsHandleSubsystem<Platform>,
     {
-        let typed = {
-            let mut descriptors = self.global.litebox.descriptor_table_mut();
-            let typed = descriptors.insert::<Subsystem>(entry);
-            let old = descriptors.set_fd_metadata(
-                &typed,
-                WindowsHandleMetadata {
-                    granted_access,
-                    attributes,
-                },
-            );
-            debug_assert!(old.is_none());
-            typed
-        };
-        self.publish_typed_handle(typed)
+        self.insert_handle::<Subsystem>(entry, None, granted_access, attributes)
     }
 
-    /// Assigns a handle value to `typed` in the process handle table.
-    ///
-    /// If no handle value is available, the descriptor is closed through
-    /// [`WindowsHandleSubsystem::close_entry`] and `QUOTA_EXCEEDED` is returned.
-    fn publish_typed_handle<Subsystem>(
+    fn insert_handle<Subsystem: WindowsHandleSubsystem<Platform>>(
         &self,
-        typed: litebox::fd::TypedFd<Subsystem>,
-    ) -> Result<syscalls::Handle, NtStatus>
-    where
-        Subsystem: WindowsHandleSubsystem<Platform>,
-    {
+        entry: Subsystem::Entry,
+        fd: Option<FdFile<Platform>>,
+        granted_access: u32,
+        attributes: HandleAttributes,
+    ) -> Result<syscalls::Handle, NtStatus> {
+        self.publish_handle(WindowsHandle {
+            fd: fd.map(Arc::new),
+            object: Arc::new(TypedHandleObject::<Platform, Subsystem>(entry)),
+            metadata: WindowsHandleMetadata {
+                granted_access,
+                attributes,
+            },
+        })
+    }
+
+    fn publish_handle(&self, entry: WindowsHandle<Platform>) -> Result<syscalls::Handle, NtStatus> {
         let mut handles = self.process.handles.write();
-        let raw_fd = handles.fd_into_raw_integer(typed);
-        if let Some(handle) = syscalls::Handle::from_raw_fd(raw_fd) {
-            return Ok(handle);
-        }
-        let typed = handles.fd_consume_raw_integer::<Subsystem>(raw_fd).ok();
-        drop(handles);
-        if let Some(typed) = typed {
-            self.close_descriptor(&typed);
-        }
-        Err(NtStatus::QUOTA_EXCEEDED)
-    }
-
-    /// Removes `handle` from the process handle table and closes its descriptor.
-    ///
-    /// Does nothing if `handle` does not name a `Subsystem` handle.
-    fn close_typed_handle<Subsystem>(&self, handle: syscalls::Handle)
-    where
-        Subsystem: WindowsHandleSubsystem<Platform>,
-    {
-        let Some(raw_fd) = handle.raw_fd() else {
-            return;
+        // Even slots translate broker fd numbers; odd slots name shim-only objects.
+        let slot = if let Some(fd) = &entry.fd {
+            fd.number().0 as usize * 2
+        } else {
+            let mut slot = 1;
+            for occupied in handles.keys().copied().filter(|slot| slot % 2 == 1) {
+                if occupied != slot {
+                    break;
+                }
+                slot += 2;
+            }
+            slot
         };
-        let typed = self
-            .process
-            .handles
-            .write()
-            .fd_consume_raw_integer::<Subsystem>(raw_fd)
-            .ok();
-        if let Some(typed) = typed {
-            self.close_descriptor(&typed);
-        }
+        let Some(handle) = syscalls::Handle::from_slot(slot) else {
+            drop(handles);
+            entry.release(self);
+            return Err(NtStatus::QUOTA_EXCEEDED);
+        };
+        let alloc::collections::btree_map::Entry::Vacant(slot) = handles.entry(slot) else {
+            unreachable!("new fd already has a Windows handle");
+        };
+        slot.insert(entry);
+        Ok(handle)
     }
 
-    /// Removes `typed` from the descriptor table and releases its entry through
-    /// [`WindowsHandleSubsystem::close_entry`] once no other descriptor refers to it.
-    fn close_descriptor<Subsystem>(&self, typed: &litebox::fd::TypedFd<Subsystem>)
-    where
-        Subsystem: WindowsHandleSubsystem<Platform>,
-    {
-        let entry = self.global.litebox.descriptor_table_mut().remove(typed);
-        if let Some(entry) = entry {
-            Subsystem::close_entry(self, entry);
-        }
+    /// Rolls back a handle created by a syscall that could not publish it to the guest.
+    fn close_typed_handle<Subsystem: WindowsHandleSubsystem<Platform>>(
+        &self,
+        handle: syscalls::Handle,
+    ) {
+        let _ = self.remove_handle(handle, |entry| {
+            if (&*entry.object as &dyn Any).is::<TypedHandleObject<Platform, Subsystem>>() {
+                Ok(())
+            } else {
+                Err(NtStatus::OBJECT_TYPE_MISMATCH)
+            }
+        });
     }
 
     /// Inserts `entry` as a new handle and writes that handle to the guest pointer `output`.
@@ -1284,11 +1262,27 @@ impl<Platform: ShimPlatform> Task<Platform> {
     }
 
     pub(crate) fn sys_nt_close(&self, handle: syscalls::Handle) -> NtStatus {
-        self.remove_handle(handle, true)
+        syscalls::status_from_result(self.remove_handle(handle, |entry| {
+            if entry
+                .metadata
+                .attributes
+                .contains(HandleAttributes::PROTECT_FROM_CLOSE)
+            {
+                Err(NtStatus::HANDLE_NOT_CLOSABLE)
+            } else {
+                Ok(())
+            }
+        }))
     }
 
     fn handle_metadata(&self, handle: syscalls::Handle) -> Result<WindowsHandleMetadata, NtStatus> {
-        self.with_typed_handle(handle, QueryHandleMetadata)
+        let slot = handle.slot().ok_or(NtStatus::INVALID_HANDLE)?;
+        self.process
+            .handles
+            .read()
+            .get(&slot)
+            .map(|entry| entry.metadata)
+            .ok_or(NtStatus::INVALID_HANDLE)
     }
 
     fn set_handle_attributes(
@@ -1297,51 +1291,32 @@ impl<Platform: ShimPlatform> Task<Platform> {
         mask: HandleAttributes,
         attributes: HandleAttributes,
     ) -> Result<(), NtStatus> {
-        self.with_typed_handle(handle, SetHandleAttributes { mask, attributes })
+        let slot = handle.slot().ok_or(NtStatus::INVALID_HANDLE)?;
+        let mut handles = self.process.handles.write();
+        let metadata = &mut handles
+            .get_mut(&slot)
+            .ok_or(NtStatus::INVALID_HANDLE)?
+            .metadata;
+        metadata.attributes.remove(mask);
+        metadata.attributes.insert(attributes & mask);
+        Ok(())
     }
 
-    /// Resolves `handle` to its handle subsystem and applies `operation` to it.
-    ///
-    /// This is the single list of every subsystem that can back a Windows handle.
-    fn with_typed_handle<Operation: TypedHandleOperation<Platform>>(
+    fn lookup_handle(
         &self,
         handle: syscalls::Handle,
-        operation: Operation,
-    ) -> Result<Operation::Output, NtStatus> {
-        let raw_fd = handle.raw_fd().ok_or(NtStatus::INVALID_HANDLE)?;
-        // Resolve the subsystem under one read guard, then release it before `apply`, which may
-        // take the handle table for writing.
+    ) -> Result<HandleRef<'_, Platform, dyn HandleObject<Platform>>, NtStatus> {
+        let slot = handle.slot().ok_or(NtStatus::INVALID_HANDLE)?;
         let handles = self.process.handles.read();
-        macro_rules! try_subsystem {
-            ($subsystem:ty) => {
-                match typed_fd_from_raw::<$subsystem>(&handles, raw_fd) {
-                    Ok(typed) => {
-                        drop(handles);
-                        return operation.apply(self, handle, &typed);
-                    }
-                    Err(NtStatus::OBJECT_TYPE_MISMATCH) => {}
-                    Err(status) => return Err(status),
-                }
-            };
-        }
-
-        try_subsystem!(FileObject<Platform>);
-        try_subsystem!(RegistryKeyObject<Platform>);
-        try_subsystem!(EventSubsystem<Platform>);
-        try_subsystem!(MutantSubsystem<Platform>);
-        try_subsystem!(SemaphoreSubsystem<Platform>);
-        try_subsystem!(DirectoryObjectSubsystem<Platform>);
-        try_subsystem!(SymbolicLinkSubsystem<Platform>);
-        try_subsystem!(IoCompletionSubsystem<Platform>);
-        try_subsystem!(LpcPortSubsystem<Platform>);
-        try_subsystem!(TimerSubsystem<Platform>);
-        try_subsystem!(WaitCompletionPacketSubsystem<Platform>);
-        try_subsystem!(WorkerFactorySubsystem<Platform>);
-        try_subsystem!(SectionSubsystem<Platform>);
-        try_subsystem!(TokenSubsystem);
-        try_subsystem!(ThreadSubsystem<Platform>);
-
-        Err(NtStatus::INVALID_HANDLE)
+        let entry = handles.get(&slot).ok_or(NtStatus::INVALID_HANDLE)?;
+        Ok(HandleRef {
+            task: self,
+            entry: Some(WindowsHandle {
+                fd: entry.fd.clone(),
+                object: entry.object.clone(),
+                metadata: entry.metadata,
+            }),
+        })
     }
 
     #[expect(
@@ -1419,7 +1394,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         if let Some(target_handle) = target_handle
             && target_handle.write_at_offset(0, duplicate).is_none()
         {
-            let _ = self.remove_handle(duplicate, false);
+            let _ = self.remove_handle(duplicate, |_| Ok(()));
             return NtStatus::ACCESS_VIOLATION;
         }
         NtStatus::SUCCESS
@@ -1457,30 +1432,53 @@ impl<Platform: ShimPlatform> Task<Platform> {
             );
         }
 
-        self.with_typed_handle(
-            source_handle,
-            DuplicateHandle {
-                desired_access,
-                handle_attributes,
-                options,
+        let source = self.lookup_handle(source_handle)?;
+        let granted_access = if options.contains(DuplicateOptions::SAME_ACCESS) {
+            source.metadata.granted_access
+        } else {
+            source.object.duplicate_access(desired_access)?
+        };
+        let attributes = if options.contains(DuplicateOptions::SAME_ATTRIBUTES) {
+            source.metadata.attributes
+        } else {
+            HandleAttributes::from_duplicate_attributes(handle_attributes)
+                .ok_or(NtStatus::INVALID_PARAMETER)?
+        };
+        let fd = source
+            .fd()
+            .map(|fd| fd.duplicate(true).map(Arc::new))
+            .transpose()
+            .map_err(|error| match error {
+                ErrorCode::ResourceExhausted | ErrorCode::TooManyOpenFiles => {
+                    NtStatus::QUOTA_EXCEEDED
+                }
+                ErrorCode::OutOfMemory => NtStatus::NO_MEMORY,
+                ErrorCode::UnknownObject => NtStatus::INVALID_HANDLE,
+                _ => NtStatus::UNSUCCESSFUL,
+            })?;
+        self.publish_handle(WindowsHandle {
+            fd,
+            object: source.object.clone(),
+            metadata: WindowsHandleMetadata {
+                granted_access,
+                attributes,
             },
-        )
+        })
     }
 
     fn remove_handle(
         &self,
         handle: syscalls::Handle,
-        enforce_protect_from_close: bool,
-    ) -> NtStatus {
-        match self.with_typed_handle(
-            handle,
-            RemoveHandle {
-                enforce_protect_from_close,
-            },
-        ) {
-            Ok(()) => NtStatus::SUCCESS,
-            Err(status) => status,
-        }
+        check: impl FnOnce(&WindowsHandle<Platform>) -> Result<(), NtStatus>,
+    ) -> Result<(), NtStatus> {
+        let slot = handle.slot().ok_or(NtStatus::INVALID_HANDLE)?;
+        let entry = {
+            let mut handles = self.process.handles.write();
+            check(handles.get(&slot).ok_or(NtStatus::INVALID_HANDLE)?)?;
+            handles.remove(&slot).unwrap()
+        };
+        entry.release(self);
+        Ok(())
     }
 
     fn handle_interrupt_request(&self, _ctx: &mut litebox_common_linux::PtRegs) {
@@ -1589,138 +1587,6 @@ fn is_api_set_contract(dll_name: &str) -> bool {
             .get(..prefix.len())
             .is_some_and(|value| value.eq_ignore_ascii_case(prefix))
     })
-}
-
-/// An operation applied by [`Task::with_typed_handle`] once a handle's subsystem is known.
-trait TypedHandleOperation<Platform: ShimPlatform> {
-    type Output;
-
-    fn apply<Subsystem: WindowsHandleSubsystem<Platform>>(
-        self,
-        task: &Task<Platform>,
-        handle: syscalls::Handle,
-        typed: &litebox::fd::TypedFd<Subsystem>,
-    ) -> Result<Self::Output, NtStatus>;
-}
-
-struct QueryHandleMetadata;
-
-impl<Platform: ShimPlatform> TypedHandleOperation<Platform> for QueryHandleMetadata {
-    type Output = WindowsHandleMetadata;
-
-    fn apply<Subsystem: WindowsHandleSubsystem<Platform>>(
-        self,
-        task: &Task<Platform>,
-        _handle: syscalls::Handle,
-        typed: &litebox::fd::TypedFd<Subsystem>,
-    ) -> Result<WindowsHandleMetadata, NtStatus> {
-        task.typed_handle_metadata(typed)
-    }
-}
-
-struct SetHandleAttributes {
-    mask: HandleAttributes,
-    attributes: HandleAttributes,
-}
-
-impl<Platform: ShimPlatform> TypedHandleOperation<Platform> for SetHandleAttributes {
-    type Output = ();
-
-    fn apply<Subsystem: WindowsHandleSubsystem<Platform>>(
-        self,
-        task: &Task<Platform>,
-        _handle: syscalls::Handle,
-        typed: &litebox::fd::TypedFd<Subsystem>,
-    ) -> Result<(), NtStatus> {
-        task.global
-            .litebox
-            .descriptor_table_mut()
-            .with_metadata_mut::<Subsystem, WindowsHandleMetadata, _>(typed, |metadata| {
-                metadata.attributes.remove(self.mask);
-                metadata.attributes.insert(self.attributes & self.mask);
-            })
-            .map_err(|_| NtStatus::INVALID_HANDLE)
-    }
-}
-
-struct DuplicateHandle {
-    desired_access: u32,
-    handle_attributes: u32,
-    options: DuplicateOptions,
-}
-
-impl<Platform: ShimPlatform> TypedHandleOperation<Platform> for DuplicateHandle {
-    type Output = syscalls::Handle;
-
-    fn apply<Subsystem: WindowsHandleSubsystem<Platform>>(
-        self,
-        task: &Task<Platform>,
-        _handle: syscalls::Handle,
-        typed: &litebox::fd::TypedFd<Subsystem>,
-    ) -> Result<syscalls::Handle, NtStatus> {
-        let source_metadata = task.typed_handle_metadata(typed)?;
-        let duplicate_access = if self.options.contains(DuplicateOptions::SAME_ACCESS) {
-            source_metadata.granted_access
-        } else {
-            task.global
-                .litebox
-                .descriptor_table()
-                .with_entry(typed, |entry| {
-                    Subsystem::resolve_duplicate_access(entry, self.desired_access)
-                })
-                .ok_or(NtStatus::INVALID_HANDLE)??
-        };
-        let duplicate_attributes = if self.options.contains(DuplicateOptions::SAME_ATTRIBUTES) {
-            source_metadata.attributes
-        } else {
-            HandleAttributes::from_duplicate_attributes(self.handle_attributes)
-                .ok_or(NtStatus::INVALID_PARAMETER)?
-        };
-
-        let duplicate = {
-            let mut descriptors = task.global.litebox.descriptor_table_mut();
-            let duplicate = descriptors
-                .duplicate(typed)
-                .ok_or(NtStatus::INVALID_HANDLE)?;
-            let old = descriptors.set_fd_metadata(
-                &duplicate,
-                WindowsHandleMetadata {
-                    granted_access: duplicate_access,
-                    attributes: duplicate_attributes,
-                },
-            );
-            debug_assert!(old.is_none());
-            duplicate
-        };
-        task.publish_typed_handle(duplicate)
-    }
-}
-
-struct RemoveHandle {
-    enforce_protect_from_close: bool,
-}
-
-impl<Platform: ShimPlatform> TypedHandleOperation<Platform> for RemoveHandle {
-    type Output = ();
-
-    fn apply<Subsystem: WindowsHandleSubsystem<Platform>>(
-        self,
-        task: &Task<Platform>,
-        handle: syscalls::Handle,
-        typed: &litebox::fd::TypedFd<Subsystem>,
-    ) -> Result<(), NtStatus> {
-        let metadata = task.typed_handle_metadata(typed)?;
-        if self.enforce_protect_from_close
-            && metadata
-                .attributes
-                .contains(HandleAttributes::PROTECT_FROM_CLOSE)
-        {
-            return Err(NtStatus::HANDLE_NOT_CLOSABLE);
-        }
-
-        task.close_typed_handle::<Subsystem>(handle);
-        Ok(())
-    }
 }
 
 /// The shim entrypoint object passed to the platform.

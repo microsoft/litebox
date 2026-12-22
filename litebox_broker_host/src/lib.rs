@@ -33,10 +33,10 @@ use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fs::{
     ChmodFileRequest, ChownFileRequest, FileError, FilePathResponse, HandleFilePathRequest,
     HandleFileStatusRequest, MAX_FILE_TRANSFER_SIZE, MountFileRequest, MountOperation,
-    OpenFileRequest, OpenFileResponse, PathFileStatusRequest, ReadDirectoryRequest,
-    ReadFileRequest, ReadFileResponse, ReadLinkFileRequest, RenameFileRequest, RmdirFileRequest,
-    SeekFileRequest, SeekFileResponse, SetTimesFileRequest, SymlinkFileRequest, UnlinkFileRequest,
-    WriteFileRequest, WriteFileResponse,
+    OpenFileRequest, OpenFileResponse, PathFileStatusRequest, ReadFileRequest, ReadFileResponse,
+    ReadLinkFileRequest, RenameFileRequest, RmdirFileRequest, SeekFileRequest, SeekFileResponse,
+    SetTimesFileRequest, SymlinkFileRequest, UnlinkFileRequest, WriteFileRequest,
+    WriteFileResponse,
 };
 use litebox_broker_protocol::message::{
     BrokerHandshakeResponse, BrokerOperation, BrokerRequest, BrokerResponse, BrokerResult,
@@ -887,19 +887,6 @@ fn handle_file_request<Memory: SharedMemory>(
             Ok(offset) => Ok(FileResponse::Seek(SeekFileResponse { offset })),
             Err(error) => Ok(FileResponse::Failed(error)),
         },
-        FileRequest::ReadDirectory(ReadDirectoryRequest {
-            handle,
-            buffer,
-            start,
-        }) => {
-            let mut output = shared_buffer(shared_buffers, buffer, MAX_FILE_TRANSFER_SIZE)?;
-            match litebox_broker_core::fs::read_directory(process, handle, &mut output, start)
-                .map_err(RequestFailure::from)?
-            {
-                Ok(response) => Ok(FileResponse::ReadDirectory(response)),
-                Err(error) => Ok(FileResponse::Failed(error)),
-            }
-        }
         FileRequest::PathStatus(PathFileStatusRequest {
             dir,
             path,

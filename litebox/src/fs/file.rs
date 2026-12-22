@@ -10,12 +10,13 @@ use alloc::vec::Vec;
 use litebox_broker_protocol::ObjectHandle;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
-    FdFileOperation, FdOperation, FdRequest, FdResponse, GuestFd, IoTarget,
+    DirectoryReadMode, FdFileOperation, FdOperation, FdRequest, FdResponse, GuestFd, IoTarget,
 };
 use litebox_broker_protocol::fs::{
     DirectoryRecordBudget, FileAccessMode, FileDirectoryEntry, FileError, FileMode as Mode,
     FileOpenFlags, FileSeekWhence as SeekWhence, FileStatus, FileStatusFlags, FileType,
-    FileUser as UserInfo, MAX_FILE_TRANSFER_SIZE, MountOperation, PathAnchor, SetFileTimes,
+    FileUser as UserInfo, MAX_FILE_TRANSFER_SIZE, MountOperation, PathAnchor,
+    ReadDirectoryResponse, SetFileTimes,
 };
 
 use litebox_platform::time::TimeProvider;
@@ -233,15 +234,27 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
         fd: GuestFd,
         budget: DirectoryRecordBudget,
     ) -> Result<(u64, Vec<FileDirectoryEntry>), ReadDirError> {
-        let broker = self.broker_control().ok_or(ReadDirError::Io)?;
         let (response, entries) =
-            broker
-                .fd_directory(io, fd, budget)?
-                .map_err(|error| match error {
-                    FileError::InvalidArgument => ReadDirError::BufferTooSmall,
-                    error => error.into(),
-                })?;
+            self.fd_directory_page(io, fd, DirectoryReadMode::Cursor(budget))?;
         Ok((response.first_index, entries))
+    }
+
+    /// Reads one directory page, either from the shared cursor or from an explicit index.
+    pub fn fd_directory_page(
+        &self,
+        io: IoTarget,
+        fd: GuestFd,
+        mode: DirectoryReadMode,
+    ) -> Result<(ReadDirectoryResponse, Vec<FileDirectoryEntry>), ReadDirError> {
+        let broker = self.broker_control().ok_or(ReadDirError::Io)?;
+        broker
+            .fd_directory(io, fd, mode)?
+            .map_err(|error| match error {
+                FileError::InvalidArgument if matches!(mode, DirectoryReadMode::Cursor(_)) => {
+                    ReadDirError::BufferTooSmall
+                }
+                error => error.into(),
+            })
     }
 
     /// Delivers the host object for a descriptor's shared mapping.
@@ -537,7 +550,7 @@ impl Default for Context {
     }
 }
 
-// XXX: Handle-based operations remain for the ELF loaders and the Windows and macOS shims.
+// XXX: Handle-based operations remain for the ELF loaders and the macOS shim.
 /// A reference to a broker-owned open file, which closes its handle when dropped.
 ///
 /// The broker owns the open file description, such as its offset and status
@@ -658,23 +671,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> File<Platform> {
         let offset = i64::try_from(offset).map_err(|_| SeekError::InvalidOffset)?;
         let offset = self.broker.seek_file(self.handle, offset, whence)??;
         usize::try_from(offset).map_err(|_| SeekError::InvalidOffset)
-    }
-
-    /// Lists the entries of the directory this file opens without changing its position.
-    pub fn list_directory(&self) -> Result<Vec<FileDirectoryEntry>, ReadDirError> {
-        let mut entries = Vec::new();
-        let mut index = 0;
-        loop {
-            let (response, mut page) = self.broker.read_directory(self.handle, index)??;
-            entries
-                .try_reserve(page.len())
-                .map_err(|_| ReadDirError::Io)?;
-            entries.append(&mut page);
-            let Some(next_index) = response.next_index else {
-                return Ok(entries);
-            };
-            index = next_index;
-        }
     }
 
     /// Equivalent to [`LiteBox::path_file_status`], but on this open file.
