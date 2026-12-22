@@ -886,7 +886,6 @@ pub struct FileObject {
 }
 
 impl FileObject {
-    /// Create a regular file with the given contents, permissions and owner.
     pub fn new(data: Vec<u8>, mode: u32, owner: Owner) -> Self {
         Self {
             data,
@@ -899,17 +898,42 @@ impl FileObject {
     pub fn owner(&self) -> Owner {
         *self.owner.lock().unwrap_or_else(PoisonError::into_inner)
     }
-
-    fn set_owner(&self, owner: Owner) {
-        *self.owner.lock().unwrap_or_else(PoisonError::into_inner) = owner;
-    }
 }
 
 /// A node of a packaged filesystem.
+#[derive(Clone)]
 pub enum RootfsNode {
-    Dir { mode: u32, owner: Owner },
+    Dir {
+        mode: u32,
+        owner: Owner,
+    },
     File(Arc<FileObject>),
-    Symlink { target: String, owner: Owner },
+    Symlink {
+        target: String,
+        owner: Arc<Mutex<Owner>>,
+    },
+}
+
+impl RootfsNode {
+    /// Create a symlink with ownership independent of its target.
+    pub fn symlink(target: impl Into<String>, owner: Owner) -> Self {
+        Self::Symlink {
+            target: target.into(),
+            owner: Arc::new(Mutex::new(owner)),
+        }
+    }
+
+    fn hard_link(&self, owner: Option<Owner>) -> Option<Self> {
+        let shared = match self {
+            Self::Dir { .. } => return None,
+            Self::File(file) => &file.owner,
+            Self::Symlink { owner, .. } => owner.as_ref(),
+        };
+        if let Some(owner) = owner {
+            *shared.lock().unwrap_or_else(PoisonError::into_inner) = owner;
+        }
+        Some(self.clone())
+    }
 }
 
 /// Write `nodes` as a tar for the LiteBox read-only tar filesystem.
@@ -924,7 +948,10 @@ fn build_tar(nodes: &BTreeMap<String, RootfsNode>, output: impl Write) -> anyhow
     for (path, node) in nodes {
         let mut header = Header::new_ustar();
         let owner = match node {
-            RootfsNode::Dir { owner, .. } | RootfsNode::Symlink { owner, .. } => *owner,
+            RootfsNode::Dir { owner, .. } => *owner,
+            RootfsNode::Symlink { owner, .. } => {
+                *owner.lock().unwrap_or_else(PoisonError::into_inner)
+            }
             RootfsNode::File(file) => file.owner(),
         };
         header.set_uid(owner.uid.into());
@@ -1076,7 +1103,10 @@ mod tests {
             .unwrap()
             .map(|entry| {
                 let entry = entry.unwrap();
-                let path = String::from_utf8(entry.path_bytes().into_owned()).unwrap();
+                let mut path = String::from_utf8(entry.path_bytes().into_owned()).unwrap();
+                if matches!(path.as_str(), "./" | "/") {
+                    path = ".".into();
+                }
                 let header = entry.header();
                 (path, (header.uid().unwrap(), header.gid().unwrap()))
             })
@@ -1153,20 +1183,8 @@ mod tests {
                 ("bin/c", RootfsNode::File(kept)),
                 ("bin/e", RootfsNode::File(kept_by_alias.clone())),
                 ("bin/f", RootfsNode::File(kept_by_alias)),
-                (
-                    "bin/link",
-                    RootfsNode::Symlink {
-                        target: "f".into(),
-                        owner: Owner::GUEST,
-                    },
-                ),
-                (
-                    "sbin",
-                    RootfsNode::Symlink {
-                        target: "/bin".into(),
-                        owner: Owner::GUEST,
-                    },
-                ),
+                ("bin/link", RootfsNode::symlink("f", Owner::GUEST)),
+                ("sbin", RootfsNode::symlink("/bin", Owner::GUEST)),
             ]
             .into_iter()
             .chain(
@@ -1274,23 +1292,14 @@ mod tests {
         let nodes: BTreeMap<String, RootfsNode> = [
             ("a\\b".into(), RootfsNode::File(backslash_file.clone())),
             ("a\\c".into(), RootfsNode::File(backslash_file.clone())),
-            (
-                "a\\s".into(),
-                RootfsNode::Symlink {
-                    target: "a\\b".into(),
-                    owner: Owner::GUEST,
-                },
-            ),
+            ("a\\s".into(), RootfsNode::symlink("a\\b", Owner::GUEST)),
             (
                 backslash_split.clone(),
                 RootfsNode::File(backslash_file.clone()),
             ),
             (
                 backslash_long.clone(),
-                RootfsNode::Symlink {
-                    target: "../a\\b".into(),
-                    owner: Owner::GUEST,
-                },
+                RootfsNode::symlink("../a\\b", Owner::GUEST),
             ),
             ("usr/bin/b".into(), RootfsNode::File(shared.clone())),
             ("usr/bin/a".into(), RootfsNode::File(shared)),
@@ -1319,10 +1328,7 @@ mod tests {
             (long_hard_link.clone(), RootfsNode::File(long_file.clone())),
             (
                 long_symlink.clone(),
-                RootfsNode::Symlink {
-                    target: long_target.clone(),
-                    owner: Owner::GUEST,
-                },
+                RootfsNode::symlink(&long_target, Owner::GUEST),
             ),
             (
                 split_path.clone(),
@@ -1334,20 +1340,14 @@ mod tests {
             ("z".into(), RootfsNode::File(long_file)),
             (
                 "link".into(),
-                RootfsNode::Symlink {
-                    target: long_target.clone(),
-                    owner: Owner::GUEST,
-                },
+                RootfsNode::symlink(&long_target, Owner::GUEST),
             ),
         ]
         .into_iter()
         .chain(literal_targets.iter().enumerate().map(|(index, target)| {
             (
                 format!("literal{index}"),
-                RootfsNode::Symlink {
-                    target: target.clone(),
-                    owner: Owner::GUEST,
-                },
+                RootfsNode::symlink(target, Owner::GUEST),
             )
         }))
         .collect();

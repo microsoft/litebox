@@ -92,8 +92,7 @@ struct Args {
     /// that path and ARGS as its arguments, `PATH=/bin` as its environment,
     /// and `/` as its working directory. Without it, the root file system
     /// must hold the image configuration that litebox_packager stores,
-    /// `litebox/config.json`, and the program runs as Docker runs the image,
-    /// with ARGS, if any, replacing the image's command.
+    /// `litebox/config.json`. ARGS, if any, replace the image's command.
     #[arg(long)]
     program: Option<String>,
     /// Where to write the image.

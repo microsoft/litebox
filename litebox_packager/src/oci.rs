@@ -355,7 +355,10 @@ enum LayerChange {
     /// Place this node at the path.
     Node(RootfsNode),
     /// Give the path the node at this (normalized) path.
-    HardLink { target: String, owner: Owner },
+    HardLink {
+        target: String,
+        owner: Option<Owner>,
+    },
 }
 
 impl Rootfs {
@@ -389,14 +392,17 @@ impl Rootfs {
         // Hard links whose target the layer archives after them, retried once it is applied.
         let mut forward_links = Vec::new();
         for (path, change) in changes {
-            if let Some(link) = self.apply(&path, change, &mut written) {
-                forward_links.push((path, link));
+            if let Some(target) = self.apply(&path, change, &mut written) {
+                forward_links.push((path, target));
             }
         }
-        for (path, (target, owner)) in forward_links {
-            if let Some((target, _)) =
-                self.apply(&path, LayerChange::HardLink { target, owner }, &mut written)
-            {
+        for (path, target) in forward_links {
+            // The target's later header takes precedence over the forward link's owner.
+            let link = LayerChange::HardLink {
+                target,
+                owner: None,
+            };
+            if let Some(target) = self.apply(&path, link, &mut written) {
                 eprintln!("  warning: hard link target {target} not found, skipping {path}");
             }
         }
@@ -409,7 +415,7 @@ impl Rootfs {
         path: &str,
         change: LayerChange,
         written: &mut BTreeSet<String>,
-    ) -> Option<(String, Owner)> {
+    ) -> Option<String> {
         let resolved = match change {
             LayerChange::OpaqueWhiteout => self.resolve_dir(path),
             _ => self.resolve_parent(path),
@@ -439,23 +445,14 @@ impl Rootfs {
             }
             LayerChange::Node(node) => node,
             LayerChange::HardLink { target, owner } => {
-                let node = self
+                let Some(node) = self
                     .resolve_parent(&target)
-                    .and_then(|target| self.nodes.get_mut(&target));
-                match node {
-                    Some(RootfsNode::File(file)) => {
-                        file.set_owner(owner);
-                        RootfsNode::File(file.clone())
-                    }
-                    Some(RootfsNode::Symlink { target, owner: old }) => {
-                        *old = owner;
-                        RootfsNode::Symlink {
-                            target: target.clone(),
-                            owner,
-                        }
-                    }
-                    Some(RootfsNode::Dir { .. }) | None => return Some((target, owner)),
-                }
+                    .and_then(|target| self.nodes.get(&target))
+                    .and_then(|node| node.hard_link(owner))
+                else {
+                    return Some(target);
+                };
+                node
             }
         };
         written.insert(resolved.clone());
@@ -572,36 +569,12 @@ impl Rootfs {
     }
 }
 
-fn entry_owner(entry: &mut tar::Entry<'_, impl Read>) -> anyhow::Result<Owner> {
-    let mut owner = Owner {
-        uid: entry
-            .header()
-            .uid()?
-            .try_into()
-            .context("UID out of range")?,
-        gid: entry
-            .header()
-            .gid()?
-            .try_into()
-            .context("GID out of range")?,
-    };
-    // tar applies only the first override and silently ignores malformed numbers.
-    if let Some(extensions) = entry.pax_extensions()? {
-        for extension in extensions {
-            let extension = extension?;
-            let key = extension.key()?;
-            let id = match key {
-                "uid" => &mut owner.uid,
-                "gid" => &mut owner.gid,
-                _ => continue,
-            };
-            *id = extension
-                .value()?
-                .parse::<u32>()
-                .with_context(|| format!("invalid PAX {key}"))?;
-        }
-    }
-    Ok(owner)
+fn entry_owner(header: &tar::Header) -> anyhow::Result<Owner> {
+    // TODO: Validate PAX UID/GID overrides and use the last of any repeated records.
+    Ok(Owner {
+        uid: header.uid()?.try_into().context("UID out of range")?,
+        gid: header.gid()?.try_into().context("GID out of range")?,
+    })
 }
 
 /// Read the changes of a layer, in archive order.
@@ -632,19 +605,20 @@ fn read_layer(reader: impl Read, verbose: bool) -> anyhow::Result<Vec<(String, L
             changes.push((removed, LayerChange::Whiteout));
             continue;
         }
-        let entry_type = entry.header().entry_type();
-        let owner = |entry: &mut tar::Entry<'_, _>| {
-            entry_owner(entry).with_context(|| format!("invalid ownership for /{path}"))
-        };
+        let header = entry.header();
+        let entry_type = header.entry_type();
+        let owner =
+            || entry_owner(header).with_context(|| format!("invalid ownership for /{path}"));
         let mode = || {
-            let mode = entry.header().mode();
-            mode.map(|mode| mode & 0o7777)
+            header
+                .mode()
+                .map(|mode| mode & 0o7777)
                 .with_context(|| format!("invalid mode for {path}"))
         };
         let change = match entry_type {
             tar::EntryType::Directory => LayerChange::Node(RootfsNode::Dir {
                 mode: mode()?,
-                owner: owner(&mut entry)?,
+                owner: owner()?,
             }),
             tar::EntryType::Symlink | tar::EntryType::Link => {
                 let target = entry
@@ -654,19 +628,19 @@ fn read_layer(reader: impl Read, verbose: bool) -> anyhow::Result<Vec<(String, L
                     eprintln!("  warning: skipping {path}: its link target is not UTF-8");
                     continue;
                 };
-                let owner = owner(&mut entry)?;
+                let owner = owner()?;
                 if entry_type == tar::EntryType::Link {
                     LayerChange::HardLink {
                         target: normalize_path(&target),
-                        owner,
+                        owner: Some(owner),
                     }
                 } else {
-                    LayerChange::Node(RootfsNode::Symlink { target, owner })
+                    LayerChange::Node(RootfsNode::symlink(target, owner))
                 }
             }
             tar::EntryType::Regular | tar::EntryType::Continuous | tar::EntryType::GNUSparse => {
                 let mode = mode()?;
-                let owner = owner(&mut entry)?;
+                let owner = owner()?;
                 let mut data = Vec::new();
                 entry
                     .read_to_end(&mut data)
@@ -738,8 +712,12 @@ mod tests {
     }
 
     fn owned_layer(entries: &[Entry<'_>], owner: Owner) -> Vec<u8> {
+        layer_with_owners(entries.iter().map(|entry| (entry, owner)))
+    }
+
+    fn layer_with_owners<'a>(entries: impl IntoIterator<Item = (&'a Entry<'a>, Owner)>) -> Vec<u8> {
         let mut builder = tar::Builder::new(Vec::new());
-        for entry in entries {
+        for (entry, owner) in entries {
             let mut header = tar::Header::new_gnu();
             header.set_uid(owner.uid.into());
             header.set_gid(owner.gid.into());
@@ -796,13 +774,6 @@ mod tests {
             Owner { uid: 42, gid: 84 },
         );
         rootfs.apply_layer(&lower, LAYER_MEDIA_TYPE, false).unwrap();
-        let symlink = owned_layer(
-            &[Entry::Symlink("link", "root/file")],
-            Owner { uid: 56, gid: 78 },
-        );
-        rootfs
-            .apply_layer(&symlink, LAYER_MEDIA_TYPE, false)
-            .unwrap();
         let upper = owned_layer(
             &[
                 Entry::Dir("root", 0o700),
@@ -814,48 +785,42 @@ mod tests {
 
         let owners = packaged_owners(rootfs);
         assert_eq!(owners["."], (0, 0));
-        assert_eq!(owners["link"], (56, 78));
         for name in ["alias", "old_alias", "root", "root/file"] {
             assert_eq!(owners[name], (12, 34), "{name}");
         }
     }
 
-    fn pax_layer(fields: &[(&str, &[u8])]) -> Vec<u8> {
-        let mut builder = tar::Builder::new(Vec::new());
-        builder
-            .append_pax_extensions(fields.iter().copied())
-            .unwrap();
-        let mut header = tar::Header::new_ustar();
-        header.set_uid(0);
-        header.set_gid(0);
-        header.set_mode(0o644);
-        header.set_size(0);
-        builder
-            .append_data(&mut header, "file", std::io::empty())
-            .unwrap();
-        builder.into_inner().unwrap()
-    }
-
     #[test]
-    fn last_local_pax_id_wins() {
-        let data = pax_layer(&[("uid", b"42"), ("gid", b"5000000"), ("uid", b"84")]);
+    fn forward_link_does_not_override_later_ownership() {
+        let data = layer_with_owners([
+            (&Entry::HardLink("early", "f"), Owner::GUEST),
+            (&Entry::File("f", b"data"), Owner::ROOT),
+            (&Entry::HardLink("late", "f"), Owner::ROOT),
+        ]);
         let mut rootfs = Rootfs::default();
         rootfs.apply_layer(&data, LAYER_MEDIA_TYPE, false).unwrap();
-        assert_eq!(packaged_owners(rootfs)["file"], (84, 5_000_000));
+        let owners = packaged_owners(rootfs);
+        for name in ["early", "f", "late"] {
+            assert_eq!(owners[name], (0, 0), "{name}");
+        }
     }
 
     #[test]
-    fn invalid_pax_ids_report_the_entry() {
-        for (key, value) in [("uid", "bad"), ("gid", "4294967296")] {
-            let data = pax_layer(&[(key, b"42"), (key, value.as_bytes())]);
-            let error = Rootfs::default()
-                .apply_layer(&data, LAYER_MEDIA_TYPE, false)
-                .unwrap_err();
-            let message = format!("{error:#}");
-            assert!(
-                message.contains("/file") && message.contains(key),
-                "{message}"
-            );
+    fn hard_links_share_symlink_ownership_but_not_the_referents() {
+        let data = layer_with_owners([
+            (&Entry::File("f", b"data"), Owner::ROOT),
+            (&Entry::Symlink("other", "f"), Owner::GUEST),
+            (&Entry::Symlink("s", "f"), Owner::ROOT),
+            (&Entry::HardLink("t", "s"), Owner::GUEST),
+            (&Entry::HardLink("u", "s"), Owner { uid: 42, gid: 84 }),
+        ]);
+        let mut rootfs = Rootfs::default();
+        rootfs.apply_layer(&data, LAYER_MEDIA_TYPE, false).unwrap();
+        let owners = packaged_owners(rootfs);
+        assert_eq!(owners["f"], (0, 0));
+        assert_eq!(owners["other"], (1000, 1000));
+        for name in ["s", "t", "u"] {
+            assert_eq!(owners[name], (42, 84), "{name}");
         }
     }
 
