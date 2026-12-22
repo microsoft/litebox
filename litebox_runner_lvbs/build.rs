@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 use std::{env, fs, path::PathBuf};
+use x509_cert::{Certificate, der::Decode};
 
 const CERT_ENV: &str = "LITEBOX_TA_VERIFY_CERT";
 const CERT_OUTPUT_NAME: &str = "ta-signing-cert.der";
@@ -35,7 +36,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let certificate = fs::read(&source)
         .unwrap_or_else(|error| panic!("failed to read {}: {error}", source.display()));
     assert!(!certificate.is_empty(), "TA signing certificate is empty");
-    use x509_cert::{Certificate, der::Decode};
     Certificate::from_der(&certificate).unwrap_or_else(|error| {
         panic!(
             "{} is not a valid DER-encoded X.509 certificate: {error}",
