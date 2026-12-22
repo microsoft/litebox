@@ -63,7 +63,8 @@ fn check_sticky_directory<B: super::backend::Backend>(fs: Resolver<TestPlatform,
     let public = Mode::RWXU | Mode::RWXG | Mode::RWXO;
     fs.mkdir(ROOT, None, "/shared", public | Mode::SVTX)
         .unwrap();
-    fs.mkdir(USER, None, "/shared/dir", Mode::RWXU).unwrap();
+    fs.mkdir(USER, None, "/shared/dir", public | Mode::SVTX)
+        .unwrap();
     fs.symlink(USER, "/missing", None, "/shared/link").unwrap();
     fs.open(
         other,
@@ -80,6 +81,14 @@ fn check_sticky_directory<B: super::backend::Backend>(fs: Resolver<TestPlatform,
     ));
     assert!(matches!(
         fs.rmdir(other, None, "/shared/dir"),
+        Err(RmdirError::NotTheOwner)
+    ));
+    assert!(matches!(
+        fs.unlink(other, None, "/shared/dir"),
+        Err(UnlinkError::NotTheOwner)
+    ));
+    assert!(matches!(
+        fs.rmdir(USER, None, "/shared/file"),
         Err(RmdirError::NotTheOwner)
     ));
     assert!(matches!(
@@ -104,7 +113,23 @@ fn check_sticky_directory<B: super::backend::Backend>(fs: Resolver<TestPlatform,
     fs.rename(USER, None, "/shared/link", None, "/shared/new")
         .unwrap();
     fs.unlink(USER, None, "/shared/new").unwrap();
-    fs.rmdir(ROOT, None, "/shared/dir").unwrap();
+    fs.mkdir(USER, None, "/shared/dir/child", public).unwrap();
+    assert!(matches!(
+        fs.rename(
+            other,
+            None,
+            "/shared/dir/child",
+            None,
+            "/shared/dir/child/x"
+        ),
+        Err(RenameError::InvalidArgument)
+    ));
+    assert!(matches!(
+        fs.rename(other, None, "/shared/dir/child", None, "/shared/dir"),
+        Err(RenameError::NotEmpty)
+    ));
+    fs.rmdir(ROOT, None, "/shared/dir/child").unwrap();
+    fs.rmdir(USER, None, "/shared/dir").unwrap();
     fs.mkdir(USER, None, "/shared/owned", public | Mode::SVTX)
         .unwrap();
     fs.rename(other, None, "/shared/file", None, "/shared/owned/file")
@@ -133,6 +158,8 @@ fn sticky_overlay_protects_lower_entries_before_copy_up_or_whiteout() {
         user: 1001,
         group: USER.group,
     };
+    fs.chown(ROOT, None, "/bar", true, Some(ROOT.user), None)
+        .unwrap();
     fs.chmod(
         ROOT,
         None,

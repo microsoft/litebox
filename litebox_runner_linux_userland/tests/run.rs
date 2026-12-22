@@ -254,6 +254,37 @@ fn test_held_lower_directory_removal() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn test_sticky_directory() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let target = common::compile(
+        "./tests/sticky_directory.c",
+        "sticky_directory",
+        true,
+        false,
+    );
+    let mut runner = Runner::new(&target, "sticky_directory");
+    let tmp = runner.tar_dir().join("tmp");
+    std::fs::create_dir_all(tmp.join("foreign-dir")).unwrap();
+    let file = tmp.join("foreign-file");
+    std::fs::write(&file, b"original").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o660)).unwrap();
+    std::fs::set_permissions(
+        tmp.join("foreign-dir"),
+        std::fs::Permissions::from_mode(0o770),
+    )
+    .unwrap();
+    let owner = std::fs::metadata(&file).unwrap();
+    let output = runner
+        .guest_uid(if owner.uid() == 1000 { 1001 } else { 1000 })
+        .guest_gid(owner.gid())
+        .arg("/tmp")
+        .output();
+    assert!(String::from_utf8_lossy(&output).contains("sticky directory ok"));
+}
+
+#[test]
 fn test_mount_tmpfs() {
     let target = common::compile("./tests/mount.c", "mount_tmpfs", true, false);
     let output = Runner::new(&target, "mount_tmpfs").output();

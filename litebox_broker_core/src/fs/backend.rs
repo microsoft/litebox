@@ -383,7 +383,8 @@ pub trait Backend: Send + Sync + Any {
 
     /// Remove the non-directory `name` from `parent` after the resolver authorizes search and
     /// write access to `parent`. If `name` is a directory, fail without removing it.
-    /// Check sticky-directory ownership for `caller_uid` under the same lock as removal.
+    /// For [`PermissionCheck::ByResolver`], check sticky ownership for `caller_uid` under
+    /// the same lock as removal.
     fn unlink_at(
         &self,
         caller_uid: u32,
@@ -401,7 +402,8 @@ pub trait Backend: Send + Sync + Any {
     ) -> Result<(), RmdirError>;
 
     /// Atomically move an entry, replacing a compatible destination without following final
-    /// symbolic links. Check sticky ownership for both the source and any replaced entry.
+    /// symbolic links. For [`PermissionCheck::ByResolver`], check sticky ownership for both
+    /// the source and any replaced entry.
     /// Backends must reject directory cycles and preserve open file contents.
     /// Directory handles keep referring to the same directories across the rename (see
     /// [`Self::walking_dir_at`]).

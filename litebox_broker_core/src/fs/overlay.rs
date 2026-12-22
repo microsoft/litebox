@@ -2036,14 +2036,14 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
             .entry(&resolved, name)
             .map_err(open_to_unlink_error)?
             .ok_or(PathError::NoSuchFileOrDirectory)?;
-        if entry.entry.file_type == FileType::Directory {
-            return Err(UnlinkError::IsADirectory);
-        }
         if !self
             .may_remove(caller_uid, &resolved, &entry)
             .map_err(open_to_unlink_error)?
         {
             return Err(UnlinkError::NotTheOwner);
+        }
+        if entry.entry.file_type == FileType::Directory {
+            return Err(UnlinkError::IsADirectory);
         }
         let hidden = self
             .lower_link_to_hide(&resolved, &entry)
@@ -2097,14 +2097,14 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
             .entry(&resolved, name)
             .map_err(open_to_rmdir_error)?
             .ok_or(PathError::NoSuchFileOrDirectory)?;
-        if entry.entry.file_type != FileType::Directory {
-            return Err(RmdirError::NotADirectory);
-        }
         if !self
             .may_remove(caller_uid, &resolved, &entry)
             .map_err(open_to_rmdir_error)?
         {
             return Err(RmdirError::NotTheOwner);
+        }
+        if entry.entry.file_type != FileType::Directory {
+            return Err(RmdirError::NotADirectory);
         }
         let child = self
             .resolve_child_dir(&resolved, name, &entry)
@@ -2218,12 +2218,6 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         if old_path == new_path && old_name == new_name {
             return Ok(());
         }
-        if !self
-            .may_remove(caller_uid, &old_dir, &source)
-            .map_err(open_to_rename_error)?
-        {
-            return Err(RenameError::NotTheOwner);
-        }
         let mut source_path = old_path.clone();
         source_path.push(String::from(old_name));
         if directory && new_path.starts_with(&source_path) {
@@ -2233,6 +2227,12 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         destination_path.push(String::from(new_name));
         if old_path.starts_with(&destination_path) {
             return Err(RenameError::NotEmpty);
+        }
+        if !self
+            .may_remove(caller_uid, &old_dir, &source)
+            .map_err(open_to_rename_error)?
+        {
+            return Err(RenameError::NotTheOwner);
         }
         let new_dir = {
             let mut directory = new_parent.directory.lock();

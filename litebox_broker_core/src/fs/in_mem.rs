@@ -882,7 +882,12 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
         let mut parent = parent.dir.write();
         match parent.children.get(name) {
             None => Err(PathError::NoSuchFileOrDirectory.into()),
-            Some(Node::Dir(_)) => Err(UnlinkError::IsADirectory),
+            Some(entry @ Node::Dir(_)) => {
+                if !parent.may_remove(caller_uid, entry) {
+                    return Err(UnlinkError::NotTheOwner);
+                }
+                Err(UnlinkError::IsADirectory)
+            }
             Some(Node::File(file)) => {
                 let mut file = file.write();
                 if parent.perms.requires_entry_owner(caller_uid)
@@ -909,7 +914,12 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
         let mut parent = parent.dir.write();
         match parent.children.get(name) {
             None => Err(PathError::NoSuchFileOrDirectory.into()),
-            Some(Node::File(_)) => Err(RmdirError::NotADirectory),
+            Some(entry @ Node::File(_)) => {
+                if !parent.may_remove(caller_uid, entry) {
+                    return Err(RmdirError::NotTheOwner);
+                }
+                Err(RmdirError::NotADirectory)
+            }
             Some(Node::Dir(child)) => {
                 let mut child = child.write();
                 if parent.perms.requires_entry_owner(caller_uid)
@@ -998,13 +1008,9 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
                 return Err(RenameError::NotEmpty);
             }
             // Check after ruling out aliases with the locked parents.
-            if (old.perms.requires_entry_owner(caller_uid) && !current.owned_by(caller_uid))
-                || (new
-                    .as_deref()
-                    .unwrap_or(old)
-                    .perms
-                    .requires_entry_owner(caller_uid)
-                    && target.is_some_and(|entry| !entry.owned_by(caller_uid)))
+            let destination_parent = new.as_deref().unwrap_or(old);
+            if !old.may_remove(caller_uid, current)
+                || target.is_some_and(|entry| !destination_parent.may_remove(caller_uid, entry))
             {
                 return Err(RenameError::NotTheOwner);
             }
@@ -1280,6 +1286,10 @@ struct DirData<Platform: sync::RawSyncPrimitivesProvider> {
 }
 
 impl<Platform: sync::RawSyncPrimitivesProvider> DirData<Platform> {
+    fn may_remove(&self, caller_uid: u32, entry: &Node<Platform>) -> bool {
+        !self.perms.requires_entry_owner(caller_uid) || entry.owned_by(caller_uid)
+    }
+
     /// Marks this directory as removed from `parent` unless it has entries; returns whether it
     /// was empty. The caller unlinks it while still holding `parent`'s lock.
     fn detach_if_empty(&mut self, parent: DirNode<Platform>) -> bool {
