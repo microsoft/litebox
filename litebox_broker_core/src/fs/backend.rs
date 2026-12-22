@@ -61,6 +61,8 @@ pub enum SeekBehavior {
     ZeroPosition,
     /// Seek should be resolved against normal resolver-owned file position state.
     PositionBased,
+    /// The file has a position but no fixed length for seeks relative to its end.
+    PositionBasedNoEnd,
     /// Seek should fail, but reads and writes use resolver-owned file position state.
     PositionBasedNonSeekable,
 }
@@ -195,6 +197,16 @@ pub trait Backend: Send + Sync + Any {
         dir: &DirHandle,
     ) -> Result<Option<Vec<String>>, WalkError>;
 
+    /// Name a file relative to this backend's root when its name depends on the caller.
+    /// Otherwise use the recorded name under the current directory anchor.
+    fn file_path(
+        &self,
+        _caller: Caller<'_>,
+        _file: &FileHandle,
+    ) -> Result<Option<Vec<String>>, WalkError> {
+        Ok(None)
+    }
+
     /// Walk up from an owned directory, returning `None` at this backend's root.
     /// Implementations must not follow `..` beyond their exported subtree.
     fn parent_dir(
@@ -238,9 +250,10 @@ pub trait Backend: Send + Sync + Any {
     /// Read at `offset` into the start of `buf` (see [`crate::transfer`]), returning the number of
     /// bytes read.
     ///
-    /// Backends do not have an internal notion of offsets; instead the resolver maintains offsets
-    /// as needed. For files with non-position-based [`SeekBehavior`], such as `stdin`, the resolver
-    /// passes zero and the backend should ignore the offset.
+    /// The resolver maintains the file position. A [`SeekBehavior::PositionBasedNoEnd`] backend
+    /// may also keep an iterator that follows `offset` here and in [`Self::reposition`].
+    /// For files without a position, such as `stdin`, the resolver passes zero and the backend
+    /// should ignore the offset.
     fn read(
         &self,
         h: &FileHandle,
@@ -305,6 +318,10 @@ pub trait Backend: Send + Sync + Any {
 
     /// Describe seek behavior for an open file handle.
     fn seek_behavior(&self, h: &FileHandle) -> SeekBehavior;
+
+    /// Reposition a `PositionBasedNoEnd` file's iterator on an explicit seek, even if
+    /// no read follows before the next seek.
+    fn reposition(&self, _h: &FileHandle, _offset: usize) {}
 
     /// Status of an open file or directory handle.
     fn status(&self, caller: Caller<'_>, h: HandleRef<'_>) -> Result<FileStatus, FileStatusError>;

@@ -39,6 +39,7 @@ pidfd_parent.c
 pipe_broker.c
 prctl_flags.c
 preadv.c
+proc_children.c
 proc_self_exe.c
 process_cwd.c
 pty.c

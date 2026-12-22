@@ -3284,6 +3284,50 @@ mod tests {
     }
 
     #[test]
+    fn procfs_worker_directories_keep_their_identity_after_exit() {
+        use crate::fs::procfs::ProcFs;
+
+        let fs = ProcFs::new(InodeAllocators::new().next());
+        let (_broker, owner, sink) = broker_with_rights(
+            Arc::new(Resolver::<TestPlatform, _>::new(fs)),
+            ObjectRights::all(),
+        );
+        owner.complete_start().unwrap();
+        let first = owner.create_thread().unwrap();
+        let second = owner.create_thread().unwrap();
+        let node = |path: &str| {
+            path_status(&owner, None, path, FileUser::ROOT, true)
+                .unwrap()
+                .unwrap()
+                .node_info
+        };
+        // Consecutive workers must not share the last inode of one with the first of the next.
+        let dir = alloc::format!("/self/task/{}", first.0);
+        let children = node(&alloc::format!("{dir}/children"));
+        assert_ne!(children, node(&dir));
+        assert_ne!(children, node(&alloc::format!("/self/task/{}", second.0)));
+
+        let held = open(
+            &owner,
+            None,
+            &dir,
+            FileUser::ROOT,
+            FileAccessMode::ReadOnly,
+            FileOpenFlags::DIRECTORY,
+            FileMode::empty(),
+            &sink,
+        )
+        .unwrap()
+        .unwrap();
+        let before = handle_status(&owner, held).unwrap().unwrap();
+        owner.exit_thread(first).unwrap();
+        let relative = |name| path_status(&owner, Some(held), name, FileUser::ROOT, true).unwrap();
+        assert_eq!(relative("."), Ok(before));
+        assert_eq!(relative("..").unwrap().node_info, node("/self/task"));
+        assert_eq!(relative("children"), Err(FileError::NoSuchFileOrDirectory));
+    }
+
+    #[test]
     fn procfs_reopen_checks_the_file_mode_for_a_non_root_user() {
         use crate::fs::{composer::Composer, in_mem::InitialNode, procfs::ProcFs};
         use litebox_broker_protocol::fd::FdKind;

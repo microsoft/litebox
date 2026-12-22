@@ -194,6 +194,28 @@ struct IoState {
 struct ProcessThread {
     ids: PerNamespaceIds,
     io: IoState,
+    // The leader uses its process's inodes, not its internal thread ID.
+    worker: Option<WorkerKey>,
+}
+
+/// A nonleader thread's identity. A held task directory must not follow TID reuse.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WorkerKey {
+    tid: ThreadId,
+    procfs_id: u64,
+}
+
+impl WorkerKey {
+    /// One identity each for the task directory and its `children` file.
+    const PROCFS_IDS: u64 = 2;
+
+    pub(crate) const fn dir_id(self) -> u64 {
+        self.procfs_id
+    }
+
+    pub(crate) const fn children_id(self) -> u64 {
+        self.procfs_id + 1
+    }
 }
 
 /// The process and I/O state selected for one request. The state stays alive without holding
@@ -2275,6 +2297,71 @@ impl BrokerProcess {
         self.ids.id_in_namespace(pid_namespace).map(ProcessId)
     }
 
+    /// Live nonleader threads, excluding the broker's initial thread if still present.
+    pub(crate) fn worker_count(&self) -> usize {
+        self.threads
+            .lock()
+            .values()
+            .filter(|t| t.worker.is_some())
+            .count()
+    }
+
+    /// Live nonleader threads, numbered in the caller's namespace.
+    pub(crate) fn workers(&self, namespace: &PidNamespace) -> Vec<(ThreadId, WorkerKey)> {
+        self.threads
+            .lock()
+            .values()
+            .filter_map(|t| Some((ThreadId(t.ids.id_in_namespace(namespace)?), t.worker?)))
+            .collect()
+    }
+
+    /// Look up a nonleader by its ID in the caller's namespace.
+    pub(crate) fn worker_key(&self, namespace: &PidNamespace, tid: ThreadId) -> Option<WorkerKey> {
+        let threads = self.threads.lock();
+        let registry = namespace.threads.read();
+        let info = registry.get(&tid)?;
+        if info.owner != self.key {
+            return None;
+        }
+        threads.get(&info.own_id)?.worker
+    }
+
+    /// Translate a held task, rejecting a replacement with the same numeric ID.
+    pub(crate) fn worker_id(
+        &self,
+        worker: WorkerKey,
+        namespace: &PidNamespace,
+    ) -> Option<ThreadId> {
+        let threads = self.threads.lock();
+        let thread = threads
+            .get(&worker.tid)
+            .filter(|t| t.worker == Some(worker))?;
+        thread.ids.id_in_namespace(namespace).map(ThreadId)
+    }
+
+    /// Direct children, including unreaped exits, numbered in the reader's namespace.
+    pub(crate) fn child_ids(
+        &self,
+        namespace: &PidNamespace,
+        start: usize,
+        limit: usize,
+    ) -> Vec<ProcessId> {
+        // A wait temporarily takes the children out of the node under this lock.
+        let _tree = self.core.process_tree_lock.lock();
+        self.tree_node
+            .lock()
+            .children
+            .iter()
+            .skip(start)
+            .take(limit)
+            .map(|child| {
+                child
+                    .process_id_in_namespace(namespace)
+                    .expect("a child is visible in every namespace that sees its parent")
+            })
+            .collect()
+    }
+
     /// Returns this process's initial thread's ID in `pid_namespace`, or
     /// `None` if it has none or that namespace doesn't see it.
     pub(crate) fn initial_thread_id_in_namespace(
@@ -3171,9 +3258,16 @@ impl BrokerProcess {
                 "the ID allocator returned a registered thread ID"
             );
         }
+        let worker = (!initial).then(|| WorkerKey {
+            tid: thread_id,
+            procfs_id: self
+                .core
+                .next_procfs_id
+                .fetch_add(WorkerKey::PROCFS_IDS, Ordering::Relaxed),
+        });
         assert!(
             threads
-                .insert(thread_id, ProcessThread { ids, io })
+                .insert(thread_id, ProcessThread { ids, io, worker })
                 .is_none(),
             "the ID allocator returned an occupied thread ID"
         );
@@ -6509,10 +6603,15 @@ mod tests {
             .create_process(CallerCredential::Unauthenticated)
             .unwrap();
         let first = process.create_thread().unwrap();
+        let namespace = process.pid_namespace();
+        let held = process.worker_key(namespace, first).unwrap();
+        assert_eq!(process.worker_id(held, namespace), Some(first));
 
         process.exit_thread(first).unwrap();
+        assert!(process.workers(namespace).is_empty());
 
         assert_eq!(process.create_thread().unwrap(), first);
+        assert_eq!(process.worker_id(held, namespace), None);
     }
 
     #[test]

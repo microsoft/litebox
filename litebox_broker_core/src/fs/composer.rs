@@ -760,6 +760,14 @@ impl<Platform: RawSyncPrimitivesProvider> Composer<Platform> {
             .any(|other| route.starts_with(&other.path) && (at || other.path.len() < route.len()))
     }
 
+    /// A later mount can hide a handle's path. Fall back to its recorded name in that case.
+    fn mounted_path(&self, mount: &Mount, suffix: Option<Vec<String>>) -> Option<Vec<String>> {
+        let suffix = suffix?;
+        let mut path = mount.path.clone();
+        path.extend(suffix);
+        (!self.covered(mount, &path, true)).then_some(path)
+    }
+
     fn has_nested_mount(&self, path: &[String]) -> bool {
         self.nested_mounts(path).next().is_some()
     }
@@ -1328,20 +1336,19 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
                 ..
             } => {
                 let mount = self.initialized_mount(*mount_index);
-                let Some(suffix) = mount.backend().dir_path(caller, handle)? else {
-                    return Ok(None);
-                };
-                let mut path = mount.path.clone();
-                path.extend(suffix);
-                // A later mount may cover this path, making it unreachable by name (e.g., a handle
-                // to /mnt/data/dir after /mnt/data becomes a mount point). Report no name, so callers
-                // fall back to the recorded name instead of treating the directory as removed.
-                if self.covered(mount, &path, true) {
-                    return Ok(None);
-                }
-                Ok(Some(path))
+                Ok(self.mounted_path(mount, mount.backend().dir_path(caller, handle)?))
             }
         }
+    }
+
+    fn file_path(
+        &self,
+        caller: Caller<'_>,
+        file: &FileHandle,
+    ) -> Result<Option<Vec<String>>, WalkError> {
+        let file = file.get_typed::<Self>();
+        let mount = self.initialized_mount(file.mount_index);
+        Ok(self.mounted_path(mount, mount.backend().file_path(caller, &file.handle)?))
     }
 
     fn parent_dir(
@@ -1609,6 +1616,11 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
     fn seek_behavior(&self, h: &FileHandle) -> SeekBehavior {
         let h = h.get_typed::<Self>();
         self.backend(h.mount_index).seek_behavior(&h.handle)
+    }
+
+    fn reposition(&self, h: &FileHandle, offset: usize) {
+        let h = h.get_typed::<Self>();
+        self.backend(h.mount_index).reposition(&h.handle, offset);
     }
 
     fn status(&self, caller: Caller<'_>, h: HandleRef<'_>) -> Result<FileStatus, FileStatusError> {
