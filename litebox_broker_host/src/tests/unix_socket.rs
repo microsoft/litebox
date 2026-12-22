@@ -4,7 +4,7 @@
 use litebox_broker_core::CallerCredential;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
-    DupTarget, FdCreate, FdOperation, FdRequest, FdResponse, FdSocketAddress,
+    DupTarget, FdCreate, FdKind, FdOperation, FdRequest, FdResponse, FdSocketAddress,
     FdSocketOperation as Op, ReceivedFd, SocketBuffer, SocketReceive, SocketSend, SocketTarget,
 };
 use litebox_broker_protocol::fs::FileOpenFlags;
@@ -111,16 +111,24 @@ fn association_shared_buffer_sequences_stage_unix_socket_data_and_fds() {
         )))
     );
 
-    let BrokerResult::Fd(FdResponse::Installed {
-        first: read,
-        second: Some(write),
-        ..
-    }) = handle_test_request_with_buffers(&process, create_pipe_operation(), &buffers)
+    let BrokerResult::Fd(FdResponse::Installed { first: read, .. }) =
+        handle_test_request_with_buffers(&process, create_pipe_operation(), &buffers)
     else {
         panic!("expected pipe");
     };
-    let handle = process.fd_handle(write).unwrap();
-    let mut staged = write.0.to_le_bytes().to_vec();
+    let Ok(BrokerResult::Fd(FdResponse::Installed { first: carried, .. })) =
+        request(FdOperation::Create {
+            object: FdCreate::UnixPair(CreateUnixSocketRequest {
+                socket_type: SocketType::Stream,
+                flags: FileOpenFlags::NONE,
+            }),
+            cloexec: false,
+        })
+    else {
+        panic!("expected Unix socket pair");
+    };
+    let handle = process.fd_handle(carried).unwrap();
+    let mut staged = carried.0.to_le_bytes().to_vec();
     staged.push(6);
     assert_eq!(
         send(
@@ -153,7 +161,7 @@ fn association_shared_buffer_sequences_stage_unix_socket_data_and_fds() {
         send(first.into(), &staged, 1),
         Ok(BrokerResult::Fd(FdResponse::Io(1)))
     );
-    request(FdOperation::Close(write)).unwrap();
+    request(FdOperation::Close(carried)).unwrap();
     assert_eq!(
         receive(second.into(), 1, length),
         Ok(BrokerResult::Fd(FdResponse::SocketFailed(
@@ -179,8 +187,12 @@ fn association_shared_buffer_sequences_stage_unix_socket_data_and_fds() {
     );
     let received =
         ReceivedFd::decode(bytes[8 + UNIX_SOCKET_NAME_SLOT..].try_into().unwrap()).unwrap();
-    assert_eq!(received.fd, write);
+    assert_eq!(received.fd, carried);
     assert_ne!(process.fd_handle(received.fd).unwrap(), handle);
+    assert_eq!(
+        process.fd_kind(received.fd),
+        Ok(FdKind::Unix(SocketType::Stream))
+    );
     assert_eq!(
         request(FdOperation::GetCloexec(received.fd)),
         Ok(BrokerResult::Fd(FdResponse::Cloexec(true)))

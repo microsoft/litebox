@@ -25,7 +25,7 @@ use crate::signal::SignalsObject;
 use crate::signal_file::SignalFileObject;
 use crate::socket::SocketObject;
 use crate::timer::TimerObject;
-use crate::unix_socket::UnixSocketObject;
+use crate::unix_socket::{SocketHold, UnixSocketObject};
 use crate::vsock_socket::VsockSocketObject;
 use crate::{BrokerError, ProcessKey, Result};
 
@@ -43,6 +43,9 @@ bitflags::bitflags! {
 /// One process's reference to a broker-owned object.
 pub(crate) struct ObjectReference {
     pub(crate) object: Arc<RwLock<ObjectEntry>>,
+    /// The hold on the object if it is a Unix socket, released after the
+    /// object so the socket's close precedes its release check.
+    pub(crate) unix_hold: Option<SocketHold>,
     pub(crate) owner: ProcessKey,
     pub(crate) rights: ObjectRights,
     /// Whether this reference is released by descriptor-table operations, not CloseObject.

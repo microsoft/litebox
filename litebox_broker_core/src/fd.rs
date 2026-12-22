@@ -30,6 +30,7 @@ use spin::{Mutex, RwLock};
 
 use crate::object::{self, ObjectEntry, ObjectRights};
 use crate::readiness::{ReadinessRegistration, ReadinessSink};
+use crate::unix_socket::SocketHold;
 use crate::{BrokerCore, BrokerError, BrokerProcess, Result, process::BrokerTask};
 
 /// A fresh `Slot::id`, unique across the broker so that any procfs mount can use it.
@@ -107,9 +108,15 @@ pub(crate) struct OpenFile {
     pub(crate) unix_send: Option<crate::unix_socket::Carrying>,
     // Keep readiness live even after the last descriptor has been closed.
     _readiness: Option<ReadinessRegistration>,
+    // Declared after `object`, so a socket's close precedes its release check.
+    _unix_hold: Option<SocketHold>,
 }
 
 impl OpenFile {
+    pub(crate) const fn rights(&self) -> ObjectRights {
+        self.rights
+    }
+
     pub(crate) fn require(&self, rights: ObjectRights) -> Result<()> {
         if self.rights.intersects(rights) {
             Ok(())
@@ -653,6 +660,7 @@ impl BrokerTask<'_> {
             pipe_write_remaining: None,
             unix_send: None,
             _readiness: readiness.or_else(|| reference.readiness.clone()),
+            _unix_hold: reference.unix_hold.as_ref().map(SocketHold::duplicate),
         })
     }
 
@@ -1044,8 +1052,13 @@ impl BrokerTask<'_> {
         &self,
         fd: GuestFd,
     ) -> Result<(Arc<RwLock<ObjectEntry>>, ObjectRights)> {
-        let file = self.open_fd_locked(&self.files.0.lock(), fd)?;
+        let file = self.fd_open_file(fd)?;
         Ok((file.object, file.rights))
+    }
+
+    /// Opens the file in a descriptor slot, which holds its object as the slot does.
+    pub(crate) fn fd_open_file(&self, fd: GuestFd) -> Result<OpenFile> {
+        self.open_fd_locked(&self.files.0.lock(), fd)
     }
 
     /// Attempts terminal control or resumes it on the retained file.
