@@ -7,12 +7,12 @@ use alloc::vec::Vec;
 use core::mem::{align_of, offset_of, size_of};
 
 use int_enum::IntEnum;
-use litebox::fd::{FdEnabledSubsystem, FdEnabledSubsystemEntry};
 use litebox::fs::errors::{
     FileStatusError, MkdirError, OpenError, PathError, ReadDirError, ReadError, SeekError,
     TruncateError, WriteError,
 };
 use litebox::platform::{RawConstPointer as _, RawMutPointer as _, RawPointerProvider};
+use litebox::sync::Mutex;
 use litebox::utils::TruncateExt as _;
 use litebox_broker_protocol::fs::{
     FileAccessMode, FileMode as Mode, FileOpenFlags, FileSeekWhence as SeekWhence, FileStatus,
@@ -22,6 +22,7 @@ use litebox_common_windows::nt_status::NtStatus;
 use zerocopy::byteorder::native_endian::U32;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
+use crate::fd_file::FdFile;
 use crate::nt_types::{
     AccessMask, IoStatusBlock, ObjectAttributes, UnicodeString, read_object_attributes,
     read_unicode_string_at,
@@ -32,8 +33,8 @@ use crate::syscalls::event::{EventAccess, EventSubsystem};
 use crate::syscalls::file_path::{FilePathResolver, FilePathRoot, FileTarget};
 use crate::syscalls::ksecdd;
 use crate::{
-    ConstPtr, MutPtr, ShimPlatform, Task, probe_guest_output_buffer,
-    probe_guest_output_preserving_value, raw_handle_entry, write_slice,
+    ConstPtr, HandleAttributes, HandleEntry, MutPtr, ShimPlatform, Task, TypedHandleObject,
+    probe_guest_output_buffer, probe_guest_output_preserving_value, write_slice,
 };
 
 bitflags::bitflags! {
@@ -566,19 +567,25 @@ impl From<&FileStatusMetadata> for FileStandardInformation {
     }
 }
 
-impl<Platform: ShimPlatform> FdEnabledSubsystem for FileObject<Platform> {
-    type Entry = Self;
-}
-
-impl<Platform: ShimPlatform> FdEnabledSubsystemEntry for FileObject<Platform> {}
-
 impl<Platform: ShimPlatform> crate::WindowsHandleSubsystem<Platform> for FileObject<Platform> {
+    type Entry = Self;
+
     fn normalize_desired_access(desired_access: u32) -> u32 {
         FileAccess::from_desired_access(desired_access).bits()
     }
 
     fn close_entry(task: &Task<Platform>, file: Self::Entry) {
-        task.close_file(file);
+        if matches!(file.backing, FileObjectBacking::Filesystem { .. })
+            && file
+                .create_options
+                .contains(FileCreateOptions::DELETE_ON_CLOSE)
+        {
+            if file.is_directory() {
+                let _ = task.fs.rmdir_file(&task.fs_context, &file.path);
+            } else {
+                let _ = task.fs.unlink_file(&task.fs_context, &file.path);
+            }
+        }
     }
 
     fn resolve_duplicate_access(entry: &Self::Entry, desired_access: u32) -> Result<u32, NtStatus> {
@@ -600,11 +607,11 @@ impl<Platform: ShimPlatform> crate::WindowsHandleSubsystem<Platform> for FileObj
 
 pub(crate) struct FileObject<Platform: ShimPlatform> {
     path: String,
-    backing: FileObjectBacking<Platform>,
+    backing: FileObjectBacking,
     create_time_access: FileAccess,
     share_access: FileShareAccess,
     create_options: FileCreateOptions,
-    directory_query: DirectoryQueryState,
+    directory_query: Mutex<Platform, DirectoryQueryState>,
 }
 
 #[derive(Default)]
@@ -615,15 +622,13 @@ struct DirectoryQueryState {
     entries: Vec<DirectoryEntry>,
 }
 
-enum FileObjectBacking<Platform: ShimPlatform> {
+enum FileObjectBacking {
     Filesystem {
-        fd: litebox::fs::File<Platform>,
         is_directory: bool,
     },
     CondrvStream {
         object: CondrvObject,
         stream_object: Arc<CondrvStreamObject>,
-        fd: litebox::fs::File<Platform>,
     },
     CondrvControl(CondrvObject),
     /// A handle to `\Device\KsecDD`.
@@ -646,8 +651,8 @@ enum FileIoOperation {
 /// Result of [`Task::prepare_file_io`]: the resolved file entry handle together
 /// with the resolved absolute byte offset (`None` when the current file-pointer
 /// position should be used).
-type PreparedFileIo<Platform> = (
-    litebox::fd::EntryHandle<Platform, FileObject<Platform>>,
+type PreparedFileIo<'a, Platform> = (
+    HandleEntry<'a, Platform, FileObject<Platform>>,
     Option<usize>,
 );
 
@@ -945,26 +950,16 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
     fn file_entry(
         &self,
         handle: Handle,
-    ) -> Result<litebox::fd::EntryHandle<Platform, FileObject<Platform>>, NtStatus> {
-        raw_handle_entry::<Platform, FileObject<Platform>>(
-            &self.global.litebox,
-            &self.process.handles,
-            handle,
-        )
-        .ok_or(NtStatus::INVALID_HANDLE)
+    ) -> Result<HandleEntry<'_, Platform, FileObject<Platform>>, NtStatus> {
+        self.typed_handle_entry(handle)
+            .map_err(|_| NtStatus::INVALID_HANDLE)
     }
 
     fn file_io_entry(
         &self,
         handle: Handle,
         operation: FileIoOperation,
-    ) -> Result<
-        (
-            litebox::fd::EntryHandle<Platform, FileObject<Platform>>,
-            bool,
-        ),
-        NtStatus,
-    > {
+    ) -> Result<(HandleEntry<'_, Platform, FileObject<Platform>>, bool), NtStatus> {
         let mut append_only = false;
         let file = self.typed_handle_entry_with_access_check::<FileObject<Platform>>(
             handle,
@@ -999,34 +994,24 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
         })
     }
 
-    fn insert_file_handle(&self, file: FileObject<Platform>) -> Result<Handle, NtStatus> {
+    fn insert_file_handle(
+        &self,
+        file: FileObject<Platform>,
+        fd: Option<FdFile<Platform>>,
+        information: FileCreateInformation,
+    ) -> Result<(Handle, FileCreateInformation), NtStatus> {
         let granted_access = file.create_time_access.bits();
-        self.insert_typed_handle::<FileObject<Platform>>(file, granted_access)
+        let handle = self.insert_handle::<FileObject<Platform>>(
+            file,
+            fd,
+            granted_access,
+            HandleAttributes::empty(),
+        )?;
+        Ok((handle, information))
     }
 
     pub(crate) fn close_file_handle(&self, handle: Handle) {
         self.close_typed_handle::<FileObject<Platform>>(handle);
-    }
-
-    pub(crate) fn close_file(&self, file: FileObject<Platform>) {
-        match file.backing {
-            FileObjectBacking::Filesystem { fd, is_directory } => {
-                drop(fd);
-                if file
-                    .create_options
-                    .contains(FileCreateOptions::DELETE_ON_CLOSE)
-                {
-                    if is_directory {
-                        let _ = self.fs.rmdir_file(&self.fs_context, &file.path);
-                    } else {
-                        let _ = self.fs.unlink_file(&self.fs_context, &file.path);
-                    }
-                }
-            }
-            FileObjectBacking::CondrvStream { .. }
-            | FileObjectBacking::CondrvControl(_)
-            | FileObjectBacking::KsecDevice => {}
-        }
     }
 
     pub(crate) fn sys_nt_open_file(
@@ -1283,15 +1268,11 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
             Ok(file) => file,
             Err(status) => return status,
         };
-        let status = match file.with_entry(|file| match &file.backing {
-            FileObjectBacking::Filesystem { fd, .. }
-            | FileObjectBacking::CondrvStream { fd, .. } => {
-                fd.status().map_err(map_file_status_error)
-            }
-            FileObjectBacking::CondrvControl(_) | FileObjectBacking::KsecDevice => {
-                Err(NtStatus::INVALID_DEVICE_REQUEST)
-            }
-        }) {
+        let status = match file
+            .fd()
+            .ok_or(NtStatus::INVALID_DEVICE_REQUEST)
+            .and_then(|fd| fd.status().map_err(map_file_status_error))
+        {
             Ok(status) => status,
             Err(status) => return status,
         };
@@ -1335,27 +1316,18 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
             Ok(file) => file,
             Err(status) => return status,
         };
-        let result = file.with_entry(|file| {
-            if !file
+        let result = file.with_entry(|object| {
+            if !object
                 .create_options
                 .intersects(FileCreateOptions::SYNCHRONOUS_IO)
             {
                 return Err(NtStatus::INVALID_PARAMETER);
             }
-            let seek = match &file.backing {
-                FileObjectBacking::Filesystem { fd, is_directory } => {
-                    if *is_directory {
-                        return Err(NtStatus::INVALID_DEVICE_REQUEST);
-                    }
-                    fd.seek(0, SeekWhence::RelativeToCurrentOffset)
-                }
-                FileObjectBacking::CondrvStream { fd, .. } => {
-                    fd.seek(0, SeekWhence::RelativeToCurrentOffset)
-                }
-                FileObjectBacking::CondrvControl(_) | FileObjectBacking::KsecDevice => {
-                    return Err(NtStatus::INVALID_DEVICE_REQUEST);
-                }
-            };
+            let fd = file
+                .fd()
+                .filter(|_| !object.is_directory())
+                .ok_or(NtStatus::INVALID_DEVICE_REQUEST)?;
+            let seek = fd.seek(0, SeekWhence::RelativeToCurrentOffset);
             match seek {
                 Ok(position) => Ok(position),
                 Err(SeekError::ClosedFd) => Err(NtStatus::INVALID_HANDLE),
@@ -1426,27 +1398,18 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
             Ok(file) => file,
             Err(status) => return status,
         };
-        let result = file.with_entry(|file| {
-            if !file
+        let result = file.with_entry(|object| {
+            if !object
                 .create_options
                 .intersects(FileCreateOptions::SYNCHRONOUS_IO)
             {
                 return Err(NtStatus::INVALID_PARAMETER);
             }
-            let seek = match &file.backing {
-                FileObjectBacking::Filesystem { fd, is_directory } => {
-                    if *is_directory {
-                        return Err(NtStatus::INVALID_DEVICE_REQUEST);
-                    }
-                    fd.seek(position, SeekWhence::RelativeToBeginning)
-                }
-                FileObjectBacking::CondrvStream { fd, .. } => {
-                    fd.seek(position, SeekWhence::RelativeToBeginning)
-                }
-                FileObjectBacking::CondrvControl(_) | FileObjectBacking::KsecDevice => {
-                    return Err(NtStatus::INVALID_DEVICE_REQUEST);
-                }
-            };
+            let fd = file
+                .fd()
+                .filter(|_| !object.is_directory())
+                .ok_or(NtStatus::INVALID_DEVICE_REQUEST)?;
+            let seek = fd.seek(position, SeekWhence::RelativeToBeginning);
             match seek {
                 Ok(_) => Ok(()),
                 Err(SeekError::ClosedFd) => Err(NtStatus::INVALID_HANDLE),
@@ -1564,20 +1527,11 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
             };
             let chunk_offset = offset.map(|offset| offset + total_written);
             let write = self.wait_for_io(|cx| {
-                file.with_entry(|file| match &file.backing {
-                    FileObjectBacking::Filesystem { fd, is_directory } => {
-                        if *is_directory {
-                            return Err(WriteError::NotAFile);
-                        }
-                        fd.write(&bytes, chunk_offset, Some(cx))
-                    }
-                    FileObjectBacking::CondrvStream { fd, .. } => {
-                        fd.write(&bytes, chunk_offset, Some(cx))
-                    }
-                    FileObjectBacking::CondrvControl(_) | FileObjectBacking::KsecDevice => {
-                        Err(WriteError::NotAFile)
-                    }
-                })
+                let fd = file
+                    .fd()
+                    .filter(|_| !file.with_entry(FileObject::is_directory))
+                    .ok_or(WriteError::NotAFile)?;
+                fd.write(&bytes, chunk_offset, Some(cx))
             });
             let written = match write {
                 Ok(0) => break Ok(total_written),
@@ -1593,9 +1547,10 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
         if result.is_ok()
             && let Some(offset) = offset
         {
-            file.with_entry(|file| {
-                if let FileObjectBacking::Filesystem { fd, .. } = &file.backing
-                    && file
+            file.with_entry(|object| {
+                if matches!(object.backing, FileObjectBacking::Filesystem { .. })
+                    && let Some(fd) = file.fd()
+                    && object
                         .create_options
                         .intersects(FileCreateOptions::SYNCHRONOUS_IO)
                     && input_length != 0
@@ -1662,33 +1617,22 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
         let mut total_read = 0;
         let mut guest_write_failed = false;
         let result = self.wait_for_io(|cx| {
-            file.with_entry(|file| {
+            file.with_entry(|object| {
                 loop {
                     if total_read == output_length {
                         break;
                     }
                     let chunk_length = (output_length - total_read).min(bytes.len());
                     let chunk_offset = offset.map(|offset| offset + total_read);
-                    let (read, continue_after_full_chunk) = match &file.backing {
-                        FileObjectBacking::Filesystem { fd, is_directory } => {
-                            if *is_directory {
-                                return Err(ReadError::NotAFile);
-                            }
-                            (
-                                fd.read(&mut bytes[..chunk_length], chunk_offset, Some(cx)),
-                                true,
-                            )
-                        }
-                        // TODO(condrv-large-read): Continue with per-operation nonblocking reads
-                        // after the first chunk once FileSystem can report WouldBlock.
-                        FileObjectBacking::CondrvStream { fd, .. } => (
-                            fd.read(&mut bytes[..chunk_length], chunk_offset, Some(cx)),
-                            false,
-                        ),
-                        FileObjectBacking::CondrvControl(_) | FileObjectBacking::KsecDevice => {
-                            return Err(ReadError::NotAFile);
-                        }
-                    };
+                    let fd = file
+                        .fd()
+                        .filter(|_| !object.is_directory())
+                        .ok_or(ReadError::NotAFile)?;
+                    // TODO(condrv-large-read): Continue with per-operation nonblocking reads
+                    // after the first chunk once FileSystem can report WouldBlock.
+                    let continue_after_full_chunk =
+                        matches!(object.backing, FileObjectBacking::Filesystem { .. });
+                    let read = fd.read(&mut bytes[..chunk_length], chunk_offset, Some(cx));
                     let read = match read {
                         Ok(0) => break,
                         Ok(read) => read,
@@ -1705,8 +1649,9 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
                     }
                 }
                 if let Some(offset) = offset
-                    && let FileObjectBacking::Filesystem { fd, .. } = &file.backing
-                    && file
+                    && matches!(object.backing, FileObjectBacking::Filesystem { .. })
+                    && let Some(fd) = file.fd()
+                    && object
                         .create_options
                         .intersects(FileCreateOptions::SYNCHRONOUS_IO)
                     && output_length != 0
@@ -1749,7 +1694,7 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
         key: Option<ConstPtr<Platform, u32>>,
         operation: FileIoOperation,
         length: usize,
-    ) -> Result<PreparedFileIo<Platform>, NtStatus> {
+    ) -> Result<PreparedFileIo<'_, Platform>, NtStatus> {
         if !event.is_null() {
             self.check_event_modify_access(event)?;
         }
@@ -1769,9 +1714,9 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
                         && operation == FileIoOperation::Write =>
             {
                 let status = file
-                    .with_entry(|file| match &file.backing {
-                        FileObjectBacking::Filesystem { fd, .. } => fd.status(),
-                        _ => self.fs.path_file_status(&self.fs_context, &file.path),
+                    .with_entry(|object| match object.backing {
+                        FileObjectBacking::Filesystem { .. } => file.fd().unwrap().status(),
+                        _ => self.fs.path_file_status(&self.fs_context, &object.path),
                     })
                     .map_err(map_file_status_error)?;
                 Some(usize::try_from(status.size).map_err(|_| NtStatus::INVALID_PARAMETER)?)
@@ -1940,9 +1885,10 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
         }
 
         let flags = DirectoryQueryFlags::from_bits_retain(query_flags);
-        let result = file.with_entry_mut(|file| {
+        let result = file.with_entry(|object| {
             self.query_directory(
-                file,
+                object,
+                file.fd(),
                 supplied_pattern,
                 file_information_class,
                 flags,
@@ -1973,49 +1919,50 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
 
     fn query_directory(
         &self,
-        file: &mut FileObject<Platform>,
+        file: &FileObject<Platform>,
+        fd: Option<&FdFile<Platform>>,
         supplied_pattern: Option<String>,
         information_class: FileInformationClass,
         flags: DirectoryQueryFlags,
         length: usize,
     ) -> Result<(NtStatus, Vec<u8>), NtStatus> {
-        let first_query = !file.directory_query.initialized;
         let restarts = flags.intersects(
             DirectoryQueryFlags::RESTART_SCAN | DirectoryQueryFlags::NO_CURSOR_UPDATE_QUERY,
         );
-        let mut fresh_entries = if first_query || restarts {
-            Some(self.read_directory_entries(file)?)
+        let refresh = restarts || !file.directory_query.lock().initialized;
+        let mut fresh_entries = if refresh {
+            let fd = fd
+                .filter(|_| file.is_directory())
+                .ok_or(NtStatus::INVALID_PARAMETER)?;
+            Some(self.read_directory_entries(&file.path, fd)?)
         } else {
             None
         };
+        // Another query may have initialized the scan while we fetched the listing.
+        let mut query = file.directory_query.lock();
+        let first_query = !query.initialized;
         if first_query {
-            file.directory_query.initialized = true;
-            file.directory_query.pattern = supplied_pattern;
+            query.initialized = true;
+            query.pattern = supplied_pattern;
         }
         if first_query
             || flags.contains(DirectoryQueryFlags::RESTART_SCAN)
-            || file.directory_query.entries.is_empty()
+            || query.entries.is_empty()
         {
-            file.directory_query.entries = fresh_entries.take().unwrap_or_default();
+            query.entries = fresh_entries.take().unwrap_or_default();
         }
         let entries = if flags.contains(DirectoryQueryFlags::NO_CURSOR_UPDATE_QUERY) && !first_query
         {
-            fresh_entries
-                .as_deref()
-                .unwrap_or(&file.directory_query.entries)
+            fresh_entries.as_deref().unwrap_or(&query.entries)
         } else {
-            &file.directory_query.entries
+            &query.entries
         };
-        let pattern = file.directory_query.pattern.as_deref();
+        let pattern = query.pattern.as_deref();
         let matching_entries: Vec<_> = entries
             .iter()
             .filter(|entry| directory_name_matches(pattern, &entry.name))
             .collect();
-        let start = if restarts {
-            0
-        } else {
-            file.directory_query.position
-        };
+        let start = if restarts { 0 } else { query.position };
         if start >= matching_entries.len() {
             let status = if first_query || restarts {
                 NtStatus::NO_SUCH_FILE
@@ -2057,24 +2004,18 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
             }
         }
         if !flags.contains(DirectoryQueryFlags::NO_CURSOR_UPDATE_QUERY) {
-            file.directory_query.position = next_position;
+            query.position = next_position;
         }
         Ok((NtStatus::SUCCESS, output))
     }
 
     fn read_directory_entries(
         &self,
-        file: &FileObject<Platform>,
+        path: &str,
+        fd: &FdFile<Platform>,
     ) -> Result<Vec<DirectoryEntry>, NtStatus> {
-        let FileObjectBacking::Filesystem { fd, is_directory } = &file.backing else {
-            return Err(NtStatus::INVALID_PARAMETER);
-        };
-        if !is_directory {
-            return Err(NtStatus::INVALID_PARAMETER);
-        }
-
         let current_status = fd.status().map_err(map_file_status_error)?;
-        let parent_path = parent_directory_path(&file.path);
+        let parent_path = parent_directory_path(path);
         let parent_status = self
             .fs
             .path_file_status(&self.fs_context, parent_path)
@@ -2085,13 +2026,13 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
         ];
         for entry in self
             .fs
-            .read_file_directory(&file.path, fd)
+            .read_file_directory(path, fd)
             .map_err(map_read_dir_error)?
         {
             if entry.name == "." || entry.name == ".." {
                 continue;
             }
-            let path = child_path(&file.path, &entry.name);
+            let path = child_path(path, &entry.name);
             let status = self
                 .fs
                 .path_file_status(&self.fs_context, &path)
@@ -2253,7 +2194,7 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
         validate_create_options(desired_access, create_disposition, create_options)?;
 
         let share_access = FileShareAccess::from_share_access(share_access)?;
-        let (file, information) = match self.object_attributes_to_file_target(object_attributes)? {
+        match self.object_attributes_to_file_target(object_attributes)? {
             FileTarget::Filesystem(path) => {
                 if ea_buffer.is_some() || ea_length != 0 {
                     return Err(NtStatus::EAS_NOT_SUPPORTED);
@@ -2277,11 +2218,9 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
                 ea_length,
             ),
             FileTarget::KsecDevice => {
-                Self::open_ksecdd_target(desired_access, share_access, create_options)
+                self.open_ksecdd_target(desired_access, share_access, create_options)
             }
-        }?;
-        let handle = self.insert_file_handle(file)?;
-        Ok((handle, information))
+        }
     }
 
     fn open_filesystem_target(
@@ -2292,7 +2231,7 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
         create_disposition: CreateDisposition,
         create_options: FileCreateOptions,
         file_attributes: u32,
-    ) -> Result<(FileObject<Platform>, FileCreateInformation), NtStatus> {
+    ) -> Result<(Handle, FileCreateInformation), NtStatus> {
         self.check_file_sharing(
             FileSharingIdentity::Path(&path),
             desired_access,
@@ -2316,17 +2255,18 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
             create_options,
             create_mode(file_attributes),
         )?;
-        Ok((
+        self.insert_file_handle(
             FileObject {
                 path,
-                backing: FileObjectBacking::Filesystem { fd, is_directory },
+                backing: FileObjectBacking::Filesystem { is_directory },
                 create_time_access: desired_access,
                 share_access,
                 create_options,
-                directory_query: DirectoryQueryState::default(),
+                directory_query: Mutex::new(DirectoryQueryState::default()),
             },
+            Some(fd),
             information,
-        ))
+        )
     }
 
     #[expect(
@@ -2342,7 +2282,7 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
         create_options: FileCreateOptions,
         ea_buffer: Option<ConstPtr<Platform, u8>>,
         ea_length: u32,
-    ) -> Result<(FileObject<Platform>, FileCreateInformation), NtStatus> {
+    ) -> Result<(Handle, FileCreateInformation), NtStatus> {
         if object == CondrvObject::Connect {
             condrv::validate_connect_server_ea::<Platform>(ea_buffer, ea_length)?;
         } else if ea_buffer.is_some() || ea_length != 0 {
@@ -2353,7 +2293,7 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
         }
 
         let path = String::from(object.handle_path());
-        let (backing, information) = if let Some(direction) = object.stream_direction() {
+        let (backing, fd, information) = if let Some(direction) = object.stream_direction() {
             let stream_object = self.process.condrv_console.open_stream(object)?;
             self.check_file_sharing(
                 FileSharingIdentity::CondrvObject(stream_object.id()),
@@ -2380,8 +2320,8 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
                 FileObjectBacking::CondrvStream {
                     object,
                     stream_object,
-                    fd,
                 },
+                Some(fd),
                 // TODO(condrv-create-information): Determine the meaning of native ConDrv's
                 // opaque IoStatusBlock.Information values and model them if guests require them.
                 FileCreateInformation::Raw(0),
@@ -2394,41 +2334,45 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
             )?;
             (
                 FileObjectBacking::CondrvControl(object),
+                None,
                 FileCreateInformation::Opened,
             )
         };
-        Ok((
+        self.insert_file_handle(
             FileObject {
                 path,
                 backing,
                 create_time_access: desired_access,
                 share_access,
                 create_options,
-                directory_query: DirectoryQueryState::default(),
+                directory_query: Mutex::new(DirectoryQueryState::default()),
             },
+            fd,
             information,
-        ))
+        )
     }
 
     fn open_ksecdd_target(
+        &self,
         desired_access: FileAccess,
         share_access: FileShareAccess,
         create_options: FileCreateOptions,
-    ) -> Result<(FileObject<Platform>, FileCreateInformation), NtStatus> {
+    ) -> Result<(Handle, FileCreateInformation), NtStatus> {
         if create_options.contains(FileCreateOptions::DIRECTORY_FILE) {
             return Err(NtStatus::NOT_A_DIRECTORY);
         }
-        Ok((
+        self.insert_file_handle(
             FileObject {
                 path: String::from(r"\Device\KsecDD"),
                 backing: FileObjectBacking::KsecDevice,
                 create_time_access: desired_access,
                 share_access,
                 create_options,
-                directory_query: DirectoryQueryState::default(),
+                directory_query: Mutex::new(DirectoryQueryState::default()),
             },
+            None,
             FileCreateInformation::Opened,
-        ))
+        )
     }
 
     fn open_backing_fd(
@@ -2438,7 +2382,7 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
         create_disposition: CreateDisposition,
         create_options: FileCreateOptions,
         mode: Mode,
-    ) -> Result<(litebox::fs::File<Platform>, bool, FileCreateInformation), NtStatus> {
+    ) -> Result<(FdFile<Platform>, bool, FileCreateInformation), NtStatus> {
         let existed_before_open = self.fs.path_file_status(&self.fs_context, path).is_ok();
         if create_disposition == CreateDisposition::Supersede
             && existed_before_open
@@ -2473,7 +2417,7 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
         create_disposition: CreateDisposition,
         create_options: FileCreateOptions,
         file_attributes: u32,
-    ) -> Result<(FileObject<Platform>, FileCreateInformation), NtStatus> {
+    ) -> Result<(Handle, FileCreateInformation), NtStatus> {
         if matches!(
             create_disposition,
             CreateDisposition::Supersede
@@ -2519,20 +2463,18 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
             .open_file(&self.fs_context, path, access, flags, Mode::empty())
             .map_err(|error| map_open_error(error, create_disposition))?;
         let information = create_disposition.success_information(existed_before_open);
-        Ok((
+        self.insert_file_handle(
             FileObject {
                 path: String::from(path),
-                backing: FileObjectBacking::Filesystem {
-                    fd,
-                    is_directory: true,
-                },
+                backing: FileObjectBacking::Filesystem { is_directory: true },
                 create_time_access: desired_access,
                 share_access,
                 create_options,
-                directory_query: DirectoryQueryState::default(),
+                directory_query: Mutex::new(DirectoryQueryState::default()),
             },
+            Some(fd),
             information,
-        ))
+        )
     }
 
     fn object_attributes_to_file_target(
@@ -2566,25 +2508,17 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
         desired_access: FileAccess,
         share_access: FileShareAccess,
     ) -> Result<(), NtStatus> {
-        let raw_handles: alloc::vec::Vec<usize> =
-            self.process.handles.read().iter_alive().collect();
-        for raw_handle in raw_handles {
-            let Some(handle) = Handle::from_raw_fd(raw_handle) else {
+        for entry in self.process.handles.read().values() {
+            let Some(file) = (&*entry.object as &dyn core::any::Any)
+                .downcast_ref::<TypedHandleObject<Platform, FileObject<Platform>>>()
+            else {
                 continue;
             };
-            let Some(entry) = raw_handle_entry::<Platform, FileObject<Platform>>(
-                &self.global.litebox,
-                &self.process.handles,
-                handle,
-            ) else {
-                continue;
-            };
-            let conflicts = entry.with_entry(|file| {
-                identity.matches(file)
-                    && (desired_access.conflicts_with_share(file.share_access)
-                        || file.create_time_access.conflicts_with_share(share_access))
-            });
-            if conflicts {
+            let file = &file.0;
+            if identity.matches(file)
+                && (desired_access.conflicts_with_share(file.share_access)
+                    || file.create_time_access.conflicts_with_share(share_access))
+            {
                 return Err(NtStatus::SHARING_VIOLATION);
             }
         }
@@ -2831,6 +2765,7 @@ fn map_open_error(error: OpenError, create_disposition: CreateDisposition) -> Nt
             NtStatus::ACCESS_DENIED
         }
         OpenError::AlreadyExists => NtStatus::OBJECT_NAME_COLLISION,
+        OpenError::TooManyOpenFiles => NtStatus::QUOTA_EXCEEDED,
         OpenError::TruncateError(TruncateError::Busy) => NtStatus::USER_MAPPED_FILE,
         OpenError::NoSpace | OpenError::TruncateError(TruncateError::NoSpace) => {
             NtStatus::DISK_FULL
@@ -3496,30 +3431,25 @@ mod tests {
     fn nt_query_attributes_file_reports_file_type_attributes() {
         let task = crate::tests::test_task_with_broker_files(&[]);
         create_existing_file(&task, "/tmp/query-attributes.txt", b"data");
-        let file = task
-            .fs
-            .open_file(
+        task.global
+            .litebox
+            .set_path_times(
                 &task.fs_context,
+                litebox::fs::DirectoryAnchor::None,
                 "/tmp/query-attributes.txt",
-                FileAccessMode::ReadWrite,
-                FileOpenFlags::NONE,
-                Mode::empty(),
+                SetFileTimes {
+                    access: FileTimeUpdate::Set(FileTimestamp {
+                        seconds: -1,
+                        nanoseconds: 500_000_000,
+                    }),
+                    modify: FileTimeUpdate::Set(FileTimestamp {
+                        seconds: 1,
+                        nanoseconds: 123_456_789,
+                    }),
+                },
+                true,
             )
             .unwrap();
-        file.set_times(
-            task.fs_context.acting_user(),
-            &SetFileTimes {
-                access: FileTimeUpdate::Set(FileTimestamp {
-                    seconds: -1,
-                    nanoseconds: 500_000_000,
-                }),
-                modify: FileTimeUpdate::Set(FileTimestamp {
-                    seconds: 1,
-                    nanoseconds: 123_456_789,
-                }),
-            },
-        )
-        .unwrap();
         task.fs
             .mkdir_file(
                 &task.fs_context,
@@ -3604,11 +3534,8 @@ mod tests {
             NtStatus::SUCCESS
         );
         assert_eq!(
-            task.typed_handle::<FileObject<TestPlatform>>(maximum_duplicate)
-                .and_then(|typed| {
-                    task.typed_handle_metadata(&typed)
-                        .map(|metadata| metadata.granted_access)
-                }),
+            task.handle_metadata(maximum_duplicate)
+                .map(|metadata| metadata.granted_access),
             Ok(FileAccess::from_desired_access(FILE_GENERIC_READ).bits())
         );
         assert_eq!(task.sys_nt_close(source), NtStatus::SUCCESS);
@@ -4264,7 +4191,7 @@ mod tests {
                 assert_eq!(
                     task.file_entry(handle)
                         .unwrap()
-                        .with_entry(|file| file.directory_query.position),
+                        .with_entry(|file| file.directory_query.lock().position),
                     expected_position
                 );
                 let names = directory_record_names(&output, class, io_status.information);
@@ -4966,7 +4893,7 @@ mod tests {
 
     #[test]
     fn probe_file_outputs_preserves_handle_output_when_iosb_probe_fails() {
-        let original_handle = Handle::from_raw_fd(0).unwrap();
+        let original_handle = Handle::from_slot(0).unwrap();
         let mut handle = original_handle;
 
         let status = run_with_test_platform_pointers(|| {

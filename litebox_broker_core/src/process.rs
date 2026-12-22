@@ -4163,7 +4163,8 @@ mod tests {
         BrokerCoreLimits, BrokerError, CallerCredential, ObjectRights, PolicyEngine, SocketPolicy,
     };
     use litebox_broker_protocol::fd::{
-        FdIoMode, FdIoTarget, FdKind, FdPollState, FdResponse, GuestFd, PidfdWaitTarget,
+        DirectoryReadMode, FdFileOperation, FdIoMode, FdIoTarget, FdKind, FdPollState, FdResponse,
+        GuestFd, PidfdWaitTarget,
     };
     use litebox_broker_protocol::fs::{
         FileAccessMode, FileError, FileMode, FileOpenFlags, FileSeekWhence, FileStatusFlags,
@@ -4178,6 +4179,7 @@ mod tests {
     use litebox_broker_protocol::readiness_queue::{
         ReadinessQueueEntryFlags, ReadinessQueueInterest, ReadyEvent,
     };
+    use litebox_broker_protocol::shared_buffer::{SharedBufferSequence, SharedBufferSlotIndex};
     use litebox_broker_protocol::signal::{MAX_SIGNAL, PendingSignal, SignalEvent};
     use litebox_broker_protocol::{ObjectHandle, ProcessId, ThreadId};
     use std::{boxed::Box, sync::Arc, vec, vec::Vec};
@@ -7121,44 +7123,49 @@ mod tests {
         assert_eq!(target.close_object_reference(duplicate), Ok(()));
         assert_eq!(crate::fs::unlink(&source, None, "/file", ROOT), Ok(Ok(())));
 
-        let directory = crate::fs::open(
-            &source,
-            None,
-            "/",
-            ROOT,
-            FileAccessMode::ReadOnly,
-            FileOpenFlags::DIRECTORY,
-            FileMode::default(),
-            &readiness,
-        )
-        .unwrap()
-        .unwrap();
-        let mut page = [0; 512];
-        let response = crate::fs::read_directory(&source, directory, &mut page, 0)
+        let list = |access, mut page: &mut [u8]| {
+            let directory = crate::fs::open(
+                &source,
+                None,
+                "/",
+                ROOT,
+                access,
+                FileOpenFlags::DIRECTORY,
+                FileMode::default(),
+                &readiness,
+            )
             .unwrap()
             .unwrap();
+            let task = source.initial_task().unwrap();
+            let ([fd], _) = task
+                .reserve_fds::<1>(false)
+                .unwrap()
+                .install(&source, &source, [(directory, FdKind::File)], &readiness)
+                .unwrap();
+            let operation = FdFileOperation::Directory {
+                buffer: SharedBufferSequence::new(
+                    &[SharedBufferSlotIndex(0)],
+                    page.len().try_into().unwrap(),
+                )
+                .unwrap(),
+                mode: DirectoryReadMode::List(0),
+            };
+            let result = crate::fs::fd_operation(&task, fd, operation, Some(&mut page));
+            assert_eq!(task.close_fd(fd), Ok(()));
+            result
+        };
+        let mut page = [0; 512];
+        let FdResponse::Directory(response) = list(FileAccessMode::ReadOnly, &mut page).unwrap()
+        else {
+            panic!("expected a directory listing");
+        };
         let entries = decode_directory_entries(&page[..response.length as usize]).unwrap();
         assert!(entries.iter().any(|entry| entry.name == "."));
         assert!(entries.iter().any(|entry| entry.name == "dev"));
-        assert_eq!(source.close_object_reference(directory), Ok(()));
-
-        let write_only_directory = crate::fs::open(
-            &source,
-            None,
-            "/",
-            ROOT,
-            FileAccessMode::WriteOnly,
-            FileOpenFlags::DIRECTORY,
-            FileMode::default(),
-            &readiness,
-        )
-        .unwrap()
-        .unwrap();
         assert_eq!(
-            crate::fs::read_directory(&source, write_only_directory, &mut page, 0),
-            Ok(Err(FileError::NotForReading))
+            list(FileAccessMode::WriteOnly, &mut page),
+            Ok(FdResponse::FileFailed(FileError::NotForReading))
         );
-        assert_eq!(source.close_object_reference(write_only_directory), Ok(()));
 
         let random = crate::fs::open(
             &source,

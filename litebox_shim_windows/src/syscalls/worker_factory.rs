@@ -8,7 +8,6 @@ use core::marker::PhantomData;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use litebox::fd::{FdEnabledSubsystem, FdEnabledSubsystemEntry};
 use litebox::platform::{RawConstPointer as _, RawMutPointer as _, RawPointerProvider};
 use litebox_common_windows::nt_status::NtStatus;
 
@@ -81,18 +80,11 @@ impl WorkerFactoryInformationClass {
 
 pub(crate) struct WorkerFactorySubsystem<Platform>(PhantomData<fn(Platform)>);
 
-impl<Platform: crate::ShimPlatform> FdEnabledSubsystem for WorkerFactorySubsystem<Platform> {
-    type Entry = WorkerFactoryHandleObject<Platform>;
-}
-
-impl<Platform: crate::ShimPlatform> FdEnabledSubsystemEntry
-    for WorkerFactoryHandleObject<Platform>
-{
-}
-
 impl<Platform: crate::ShimPlatform> crate::WindowsHandleSubsystem<Platform>
     for WorkerFactorySubsystem<Platform>
 {
+    type Entry = WorkerFactoryHandleObject<Platform>;
+
     fn normalize_desired_access(desired_access: u32) -> u32 {
         WorkerFactoryAccess::from_desired_access(desired_access).bits()
     }
@@ -171,14 +163,8 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
         if process_handle.is_current() {
             return Ok(());
         }
-        let Some(raw_fd) = process_handle.as_handle().raw_fd() else {
-            return Err(NtStatus::INVALID_HANDLE);
-        };
-        if self.process.handles.read().is_alive(raw_fd) {
-            Err(NtStatus::OBJECT_TYPE_MISMATCH)
-        } else {
-            Err(NtStatus::INVALID_HANDLE)
-        }
+        self.handle_metadata(process_handle.as_handle())?;
+        Err(NtStatus::OBJECT_TYPE_MISMATCH)
     }
 
     pub(crate) fn sys_nt_create_worker_factory(

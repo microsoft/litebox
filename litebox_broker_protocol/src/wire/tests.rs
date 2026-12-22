@@ -6,10 +6,10 @@ use core::time::Duration;
 
 use crate::error::ErrorCode;
 use crate::fd::{
-    DupTarget, EpollControl, FdCreate, FdFileOperation, FdIoMode, FdIoTarget, FdOperation,
-    FdRequest, FdResponse, FdSocketAddress, FdSocketOperation, FdSocketQuery, FdSocketSetting,
-    FileAttributeOperation, FileTarget, GuestFd, IoTarget, PidfdWaitTarget, SignalMaskOperation,
-    SocketBuffer, SocketDestination, SocketReceive, SocketSend, SocketTarget,
+    DirectoryReadMode, DupTarget, EpollControl, FdCreate, FdFileOperation, FdIoMode, FdIoTarget,
+    FdOperation, FdRequest, FdResponse, FdSocketAddress, FdSocketOperation, FdSocketQuery,
+    FdSocketSetting, FileAttributeOperation, FileTarget, GuestFd, IoTarget, PidfdWaitTarget,
+    SignalMaskOperation, SocketBuffer, SocketDestination, SocketReceive, SocketSend, SocketTarget,
 };
 use crate::fs::{
     ChmodFileRequest, ChownFileRequest, DirectoryRecordBudget, FileAccessMode, FileError,
@@ -17,10 +17,10 @@ use crate::fs::{
     FileStatus, FileStatusFlags, FileTimeUpdate, FileTimestamp, FileTimestamps, FileType, FileUser,
     HandleFilePathRequest, HandleFileStatusRequest, MapFileResponse, MountFileRequest,
     MountOperation, OpenFileRequest, OpenFileResponse, PathAnchor, PathFileStatusRequest,
-    ReadDirectoryRequest, ReadDirectoryResponse, ReadFileRequest, ReadFileResponse,
-    ReadLinkFileRequest, RenameFileRequest, RmdirFileRequest, SeekFileRequest, SeekFileResponse,
-    SetFileTimes, SetStatusFlagsRequest, SetTimesFileRequest, SymlinkFileRequest,
-    UnlinkFileRequest, WriteFileRequest, WriteFileResponse,
+    ReadDirectoryResponse, ReadFileRequest, ReadFileResponse, ReadLinkFileRequest,
+    RenameFileRequest, RmdirFileRequest, SeekFileRequest, SeekFileResponse, SetFileTimes,
+    SetStatusFlagsRequest, SetTimesFileRequest, SymlinkFileRequest, UnlinkFileRequest,
+    WriteFileRequest, WriteFileResponse,
 };
 use crate::key::{
     AddKeyRequest, ComputeKeyRequest, EndorsementFraming, JoinSessionKeyringRequest, KeyError,
@@ -455,20 +455,22 @@ fn request_codec_round_trips_all_variants() {
             fd: GuestFd(7),
             cloexec: true
         }),
-        BrokerOperation::File(FileRequest::ReadDirectory(ReadDirectoryRequest {
-            handle,
-            buffer: sequence(4, 256),
-            start: 19,
-        })),
         fd(FdOperation::File {
             fd: GuestFd(7),
             operation: FdFileOperation::Directory {
                 buffer: sequence(4, 256),
-                budget: DirectoryRecordBudget {
+                mode: DirectoryReadMode::List(19),
+            }
+        }),
+        fd(FdOperation::File {
+            fd: GuestFd(7),
+            operation: FdFileOperation::Directory {
+                buffer: sequence(4, 256),
+                mode: DirectoryReadMode::Cursor(DirectoryRecordBudget {
                     capacity: 96,
                     fixed: 20,
                     alignment: 8
-                },
+                }),
             }
         }),
         BrokerOperation::File(FileRequest::PathStatus(PathFileStatusRequest {
@@ -1467,7 +1469,7 @@ fn response_codec_round_trips_all_variants() {
         BrokerResult::File(FileResponse::Read(ReadFileResponse { read: 11 })),
         BrokerResult::File(FileResponse::Write(WriteFileResponse { written: 17 })),
         BrokerResult::File(FileResponse::Seek(SeekFileResponse { offset: 19 })),
-        BrokerResult::File(FileResponse::ReadDirectory(ReadDirectoryResponse {
+        BrokerResult::Fd(FdResponse::Directory(ReadDirectoryResponse {
             length: 23,
             first_index: 28,
             next_index: Some(29)
@@ -2402,7 +2404,7 @@ fn decode_rejects_malformed_fs_response_frames() {
     );
     let mut invalid_next_index = encode_response(&BrokerResponse {
         request_id: TEST_REQUEST_ID,
-        result: BrokerResult::File(FileResponse::ReadDirectory(ReadDirectoryResponse {
+        result: BrokerResult::Fd(FdResponse::Directory(ReadDirectoryResponse {
             length: 17,
             first_index: 4,
             next_index: None,

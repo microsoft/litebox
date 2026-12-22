@@ -9,7 +9,6 @@ use alloc::vec::Vec;
 use core::marker::PhantomData;
 use core::mem::size_of;
 
-use litebox::fd::{FdEnabledSubsystem, FdEnabledSubsystemEntry};
 use litebox::platform::{RawConstPointer as _, RawMutPointer as _, RawPointerProvider};
 use litebox::utils::TruncateExt as _;
 use litebox_common_windows::nt_status::NtStatus;
@@ -52,15 +51,11 @@ impl SymbolicLinkAccess {
 
 pub(crate) struct SymbolicLinkSubsystem<Platform>(PhantomData<fn(Platform)>);
 
-impl<Platform: crate::ShimPlatform> FdEnabledSubsystem for SymbolicLinkSubsystem<Platform> {
-    type Entry = SymbolicLinkHandleObject<Platform>;
-}
-
-impl<Platform: crate::ShimPlatform> FdEnabledSubsystemEntry for SymbolicLinkHandleObject<Platform> {}
-
 impl<Platform: crate::ShimPlatform> crate::WindowsHandleSubsystem<Platform>
     for SymbolicLinkSubsystem<Platform>
 {
+    type Entry = SymbolicLinkHandleObject<Platform>;
+
     fn normalize_desired_access(desired_access: u32) -> u32 {
         SymbolicLinkAccess::from_desired_access(desired_access).bits()
     }

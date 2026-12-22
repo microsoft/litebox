@@ -6,7 +6,6 @@
 use alloc::sync::Arc;
 use core::marker::PhantomData;
 
-use litebox::fd::{FdEnabledSubsystem, FdEnabledSubsystemEntry};
 use litebox::platform::RawPointerProvider;
 use litebox_common_windows::nt_status::NtStatus;
 
@@ -66,15 +65,11 @@ bitflags::bitflags! {
 
 pub(crate) struct TimerSubsystem<Platform>(PhantomData<fn(Platform)>);
 
-impl<Platform: crate::ShimPlatform> FdEnabledSubsystem for TimerSubsystem<Platform> {
-    type Entry = TimerHandleObject<Platform>;
-}
-
-impl<Platform: crate::ShimPlatform> FdEnabledSubsystemEntry for TimerHandleObject<Platform> {}
-
 impl<Platform: crate::ShimPlatform> crate::WindowsHandleSubsystem<Platform>
     for TimerSubsystem<Platform>
 {
+    type Entry = TimerHandleObject<Platform>;
+
     fn normalize_desired_access(desired_access: u32) -> u32 {
         TimerAccess::from_desired_access(desired_access).bits()
     }

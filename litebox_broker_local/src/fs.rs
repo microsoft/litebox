@@ -7,17 +7,16 @@ use alloc::vec::Vec;
 use litebox_broker_protocol::ObjectHandle;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
-    FdFileOperation, FdOperation, FdRequest, FdResponse, GuestFd, IoTarget,
+    DirectoryReadMode, FdFileOperation, FdOperation, FdRequest, FdResponse, GuestFd, IoTarget,
 };
 use litebox_broker_protocol::fs::{
-    ChmodFileRequest, ChownFileRequest, DirectoryPayloadError, DirectoryRecordBudget,
-    DirectoryTransferError, FileAccessMode, FileDirectoryEntry, FileError, FileMode, FileOpenFlags,
-    FilePathResponse, FileSeekWhence, FileStatus, FileType, FileUser, HandleFilePathRequest,
-    HandleFileStatusRequest, MAX_FILE_TRANSFER_SIZE, MountFileRequest, MountOperation,
-    OpenFileRequest, PathAnchor, PathFileStatusRequest, ReadDirectoryRequest,
-    ReadDirectoryResponse, ReadFileRequest, ReadLinkFileRequest, RenameFileRequest,
-    RmdirFileRequest, SeekFileRequest, SetFileTimes, SetTimesFileRequest, SymlinkFileRequest,
-    UnlinkFileRequest, WriteFileRequest, try_decode_directory_entries,
+    ChmodFileRequest, ChownFileRequest, DirectoryPayloadError, DirectoryTransferError,
+    FileAccessMode, FileDirectoryEntry, FileError, FileMode, FileOpenFlags, FilePathResponse,
+    FileSeekWhence, FileStatus, FileType, FileUser, HandleFilePathRequest, HandleFileStatusRequest,
+    MAX_FILE_TRANSFER_SIZE, MountFileRequest, MountOperation, OpenFileRequest, PathAnchor,
+    PathFileStatusRequest, ReadDirectoryResponse, ReadFileRequest, ReadLinkFileRequest,
+    RenameFileRequest, RmdirFileRequest, SeekFileRequest, SetFileTimes, SetTimesFileRequest,
+    SymlinkFileRequest, UnlinkFileRequest, WriteFileRequest, try_decode_directory_entries,
 };
 use litebox_broker_protocol::message::{BrokerOperation, BrokerResult, FileRequest, FileResponse};
 use litebox_broker_protocol::shared_buffer::{SHARED_BUFFER_SLOT_SIZE, SharedBufferSequence};
@@ -152,49 +151,27 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         }
     }
 
-    /// Reads one encoded page of directory entries.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the buffer sequence is inconsistent or the broker returns
-    /// an invalid response or directory payload.
-    pub fn read_directory(
-        &self,
-        handle: ObjectHandle,
-        buffer: SharedBufferSequence,
-        start: u64,
-    ) -> Result<DirectoryReadResult, Channel::Error> {
-        self.validate_file_buffer(buffer, buffer.length() as usize, MAX_FILE_TRANSFER_SIZE)?;
-        match self.request_file(FileRequest::ReadDirectory(ReadDirectoryRequest {
-            handle,
-            buffer,
-            start,
-        }))? {
-            FileResponse::ReadDirectory(response) => {
-                self.decode_directory(buffer, Some(start), response).map(Ok)
-            }
-            FileResponse::Failed(error) => Ok(Err(error)),
-            response => panic!("broker returned unexpected file directory response: {response:?}"),
-        }
-    }
-
-    /// Reads a page from the directory cursor of a guest descriptor.
+    /// Reads a page from a directory descriptor.
     pub fn fd_directory(
         &self,
         io: IoTarget,
         fd: GuestFd,
         buffer: SharedBufferSequence,
-        budget: DirectoryRecordBudget,
+        mode: DirectoryReadMode,
     ) -> Result<DirectoryReadResult, Channel::Error> {
+        let start = match mode {
+            DirectoryReadMode::List(start) => Some(start),
+            DirectoryReadMode::Cursor(_) => None,
+        };
         match self.fd_request(FdRequest {
             io,
             operation: FdOperation::File {
                 fd,
-                operation: FdFileOperation::Directory { buffer, budget },
+                operation: FdFileOperation::Directory { buffer, mode },
             },
         })? {
             FdResponse::Directory(response) => {
-                self.decode_directory(buffer, None, response).map(Ok)
+                self.decode_directory(buffer, start, response).map(Ok)
             }
             FdResponse::FileFailed(error) => Ok(Err(error)),
             _ => Err(BrokerLocalError::Broker(ErrorCode::Internal)),
@@ -841,7 +818,7 @@ mod tests {
             BrokerResult::File(FileResponse::Read(ReadFileResponse { read: 2 })),
             BrokerResult::File(FileResponse::Seek(SeekFileResponse { offset: 0 })),
             BrokerResult::File(FileResponse::PathStatus(status)),
-            BrokerResult::File(FileResponse::ReadDirectory(directory_response)),
+            BrokerResult::Fd(FdResponse::Directory(directory_response)),
             BrokerResult::File(FileResponse::Failed(FileError::NotForReading)),
         ]);
         let memory = Arc::new(TestSharedMemory::new(SHARED_BUFFER_POOL_SIZE));
@@ -901,7 +878,12 @@ mod tests {
         );
         assert_eq!(
             local
-                .read_directory(handle, sequence([4], directory_response.length), 0,)
+                .fd_directory(
+                    IoTarget::Caller,
+                    GuestFd(7),
+                    sequence([4], directory_response.length),
+                    DirectoryReadMode::List(0)
+                )
                 .unwrap(),
             Ok((directory_response, entries.into()))
         );
@@ -918,7 +900,7 @@ mod tests {
                 BrokerOperation::File(FileRequest::Read(_)),
                 BrokerOperation::File(FileRequest::Seek(_)),
                 BrokerOperation::File(FileRequest::PathStatus(_)),
-                BrokerOperation::File(FileRequest::ReadDirectory(_)),
+                BrokerOperation::Fd(FdRequest { operation: FdOperation::File { fd: GuestFd(7), operation: FdFileOperation::Directory { mode: DirectoryReadMode::List(0), .. } }, .. }),
                 BrokerOperation::File(FileRequest::HandleStatus(HandleFileStatusRequest { handle: sent_handle })),
             ] if *sent_handle == handle
         ));

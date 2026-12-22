@@ -13,10 +13,14 @@ use litebox::fs::errors::ChmodError;
 use litebox::fs::errors::{
     FileStatusError, MkdirError, OpenError, PathError, ReadDirError, RmdirError, UnlinkError,
 };
-use litebox::fs::{Context, File};
+use litebox::fs::{Context, DirectoryAnchor};
+use litebox_broker_protocol::error::ErrorCode;
+use litebox_broker_protocol::fd::{FdResponse, IoTarget};
 use litebox_broker_protocol::fs::{
     FileAccessMode, FileDirectoryEntry, FileMode, FileOpenFlags, FileStatus,
 };
+
+use crate::fd_file::FdFile;
 
 /// Broker filesystem subtree reserved for registry storage.
 pub(crate) const REGISTRY_ROOT: &str = "/registry";
@@ -98,16 +102,35 @@ impl<Platform: crate::ShimPlatform> Fs<Platform> {
         access: FileAccessMode,
         flags: FileOpenFlags,
         mode: FileMode,
-    ) -> Result<File<Platform>, OpenError> {
+    ) -> Result<FdFile<Platform>, OpenError> {
         let path = self.resolve_path(path)?;
-        self.litebox
-            .open_file(context, None, path.as_str(), access, flags, mode)
+        match self
+            .litebox
+            .open_fd(
+                IoTarget::Caller,
+                context,
+                DirectoryAnchor::None,
+                &path,
+                access,
+                flags | FileOpenFlags::ALLOW_DIRECTORY_WRITE,
+                mode,
+                true,
+            )
+            .map_err(|error| match error {
+                ErrorCode::TooManyOpenFiles => OpenError::TooManyOpenFiles,
+                _ => OpenError::Io,
+            })?? {
+            FdResponse::Installed { first, .. } => {
+                Ok(FdFile::from_open(self.litebox.clone(), first))
+            }
+            _ => Err(OpenError::Io),
+        }
     }
 
     pub(crate) fn read_file_directory(
         &self,
         directory_path: &str,
-        file: &File<Platform>,
+        file: &FdFile<Platform>,
     ) -> Result<Vec<FileDirectoryEntry>, ReadDirError> {
         let mut entries = file.list_directory()?;
         if self.namespace.hides_registry_entry(directory_path) {

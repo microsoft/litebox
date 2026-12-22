@@ -32,6 +32,8 @@ pub enum OpenError {
     NoSuchDevice,
     #[error("no space is left for a new object")]
     NoSpace,
+    #[error("the descriptor table has reached its open-file limit")]
+    TooManyOpenFiles,
 }
 
 /// Possible errors from [`super::File::read`].

@@ -13,7 +13,6 @@ use core::marker::PhantomData;
 use core::mem::size_of;
 
 use int_enum::IntEnum;
-use litebox::fd::{FdEnabledSubsystem, FdEnabledSubsystemEntry};
 use litebox::platform::{RawConstPointer as _, RawMutPointer as _, RawPointerProvider};
 use litebox::utils::TruncateExt as _;
 use litebox_common_windows::nt_status::NtStatus;
@@ -165,15 +164,11 @@ impl DirectoryAccess {
 
 pub(crate) struct DirectoryObjectSubsystem<Platform>(PhantomData<fn(Platform)>);
 
-impl<Platform: crate::ShimPlatform> FdEnabledSubsystem for DirectoryObjectSubsystem<Platform> {
-    type Entry = DirectoryHandleObject<Platform>;
-}
-
-impl<Platform: crate::ShimPlatform> FdEnabledSubsystemEntry for DirectoryHandleObject<Platform> {}
-
 impl<Platform: crate::ShimPlatform> crate::WindowsHandleSubsystem<Platform>
     for DirectoryObjectSubsystem<Platform>
 {
+    type Entry = DirectoryHandleObject<Platform>;
+
     fn normalize_desired_access(desired_access: u32) -> u32 {
         DirectoryAccess::from_desired_access(desired_access).bits()
     }
@@ -237,7 +232,9 @@ enum NamedObject<Platform: crate::ShimPlatform> {
 pub(super) trait NamedDispatcherObject<Platform: crate::ShimPlatform>: Sized {
     type Subsystem: crate::WindowsHandleSubsystem<Platform>;
 
-    fn handle_entry(object: Arc<Self>) -> <Self::Subsystem as FdEnabledSubsystem>::Entry;
+    fn handle_entry(
+        object: Arc<Self>,
+    ) -> <Self::Subsystem as crate::WindowsHandleSubsystem<Platform>>::Entry;
 
     fn lookup(node: &Arc<ObjectNode<Platform>>) -> ObjectLeafLookup<Arc<Self>>;
 
@@ -1227,7 +1224,7 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
     fn directory_entry(
         &self,
         handle: Handle,
-    ) -> Result<litebox::fd::EntryHandle<Platform, DirectoryObjectSubsystem<Platform>>, NtStatus>
+    ) -> Result<crate::HandleEntry<'_, Platform, DirectoryObjectSubsystem<Platform>>, NtStatus>
     {
         self.typed_handle_entry::<DirectoryObjectSubsystem<Platform>>(handle)
     }

@@ -8,15 +8,14 @@ use core::any::Any;
 use core::sync::atomic::AtomicUsize;
 
 use litebox_broker_protocol::ObjectHandle;
-use litebox_broker_protocol::fd::IoTarget;
 use litebox_broker_protocol::fd::{
-    FdFileOperation, FdIoTarget, FdKind, FdResponse, FileAttributeOperation, FileTarget, GuestFd,
+    DirectoryReadMode, FdFileOperation, FdIoTarget, FdKind, FdResponse, FileAttributeOperation,
+    FileTarget, GuestFd, IoTarget,
 };
 use litebox_broker_protocol::fs::{
-    DirectoryRecordBudget, DirectoryTransferError, FileAccessMode, FileError, FileLockOperation,
-    FileMode, FileOpenFlags, FileSeekWhence, FileStatus, FileStatusFlags, FileType, FileUser,
-    MAX_FILE_TRANSFER_SIZE, PathAnchor, ReadDirectoryResponse, SetFileTimes,
-    encode_directory_entries_chunk,
+    DirectoryTransferError, FileAccessMode, FileError, FileLockOperation, FileMode, FileOpenFlags,
+    FileSeekWhence, FileStatus, FileStatusFlags, FileType, FileUser, MAX_FILE_TRANSFER_SIZE,
+    PathAnchor, ReadDirectoryResponse, SetFileTimes, encode_directory_entries_chunk,
 };
 use litebox_broker_protocol::readiness::ReadinessFlags;
 use litebox_broker_protocol::terminal::{TerminalOperation, TerminalResponse};
@@ -302,12 +301,6 @@ impl ObjectEntry {
             _ => Err(BrokerError::InvalidRights),
         }
     }
-}
-
-#[derive(Clone, Copy)]
-enum DirectoryReadMode {
-    List(u64),
-    Cursor(DirectoryRecordBudget),
 }
 
 trait OpenFile: Send + Sync {
@@ -1743,7 +1736,7 @@ pub fn fd_operation(
         FdFileOperation::Sync { data_only } => {
             file.state.sync(data_only)?.map(|()| FdResponse::Done)
         }
-        FdFileOperation::Directory { budget, .. } => {
+        FdFileOperation::Directory { mode, .. } => {
             if !rights.contains(ObjectRights::WAIT) {
                 return Err(BrokerError::InvalidRights);
             }
@@ -1751,7 +1744,7 @@ pub fn fd_operation(
                 .read_directory(
                     Caller::new(process),
                     output.ok_or(BrokerError::Internal)?,
-                    DirectoryReadMode::Cursor(budget),
+                    mode,
                 )?
                 .map(FdResponse::Directory)
         }
@@ -1903,18 +1896,6 @@ pub fn fd_map_shared(
         object: Arc::clone(shared.object()),
         writable,
     }))
-}
-
-/// Lists one page without changing the directory's cursor (for handle clients).
-pub fn read_directory(
-    process: &BrokerProcess,
-    handle: ObjectHandle,
-    output: &mut dyn ReadBuffer,
-    start: u64,
-) -> ServiceResult<ReadDirectoryResponse> {
-    let file = file(process, handle, ObjectRights::WAIT)?;
-    file.state
-        .read_directory(Caller::new(process), output, DirectoryReadMode::List(start))
 }
 
 /// Returns status for a broker-owned open object.
@@ -3110,7 +3091,14 @@ mod tests {
         let link = link_status();
         assert_eq!(link.file_type, FileType::SymbolicLink);
         let mut bytes = [0; 128];
-        let page = read_directory(&owner, open_dir(&pid), &mut bytes.as_mut_slice(), 0)
+        let page = file(&owner, open_dir(&pid), ObjectRights::WAIT)
+            .unwrap()
+            .state
+            .read_directory(
+                Caller::new(&owner),
+                &mut bytes.as_mut_slice(),
+                DirectoryReadMode::List(0),
+            )
             .unwrap()
             .unwrap();
         let entries = decode_directory_entries(&bytes[..page.length as usize]).unwrap();
@@ -3264,7 +3252,14 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let page = read_directory(&owner, dir, &mut bytes.as_mut_slice(), 0)
+        let page = file(&owner, dir, ObjectRights::WAIT)
+            .unwrap()
+            .state
+            .read_directory(
+                Caller::new(&owner),
+                &mut bytes.as_mut_slice(),
+                DirectoryReadMode::List(0),
+            )
             .unwrap()
             .unwrap();
         let entries = decode_directory_entries(&bytes[..page.length as usize]).unwrap();
@@ -3921,7 +3916,14 @@ mod tests {
             Ok(Ok(()))
         );
         let mut bytes = [0; 256];
-        let page = read_directory(&child, child_d, &mut bytes.as_mut_slice(), 0)
+        let page = super::file(&child, child_d, ObjectRights::WAIT)
+            .unwrap()
+            .state
+            .read_directory(
+                Caller::new(&child),
+                &mut bytes.as_mut_slice(),
+                DirectoryReadMode::List(0),
+            )
             .unwrap()
             .unwrap();
         let mut names: alloc::vec::Vec<_> =

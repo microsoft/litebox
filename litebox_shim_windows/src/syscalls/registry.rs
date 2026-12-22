@@ -37,7 +37,6 @@ use litebox::event::{
     Events,
     polling::{Pollee, TryOpError},
 };
-use litebox::fd::{FdEnabledSubsystem, FdEnabledSubsystemEntry};
 use litebox::fs::errors::{
     FileStatusError, MkdirError, OpenError, PathError, ReadError, TruncateError, WriteError,
 };
@@ -48,43 +47,38 @@ use litebox_broker_protocol::fs::{FileAccessMode, FileMode as Mode, FileOpenFlag
 use litebox_common_windows::nt_status::NtStatus;
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
+use crate::fd_file::FdFile;
 use crate::fs::{Fs, REGISTRY_ROOT};
 use crate::syscalls::Handle;
 use crate::syscalls::file::map_read_dir_error;
-use crate::{ConstPtr, MutPtr, Task, probe_guest_output_preserving_value, raw_handle_entry};
+use crate::{
+    ConstPtr, HandleAttributes, HandleEntry, MutPtr, Task, probe_guest_output_preserving_value,
+};
 
 use crate::nt_types::{
     AccessMask, IoStatusBlock, ObjectAttributes, UnicodeString, read_object_attributes,
     read_unicode_string_at,
 };
 
-impl<Platform: crate::ShimPlatform> FdEnabledSubsystem for RegistryKeyObject<Platform> {
+impl<Platform: crate::ShimPlatform> crate::WindowsHandleSubsystem<Platform> for RegistryKeyObject {
     type Entry = Self;
-}
 
-impl<Platform: crate::ShimPlatform> FdEnabledSubsystemEntry for RegistryKeyObject<Platform> {}
-
-impl<Platform: crate::ShimPlatform> crate::WindowsHandleSubsystem<Platform>
-    for RegistryKeyObject<Platform>
-{
     fn normalize_desired_access(desired_access: u32) -> u32 {
         RegistryKeyAccess::from_desired_access(desired_access).bits()
     }
 }
 
-pub(crate) struct RegistryKeyObject<Platform: crate::ShimPlatform> {
+pub(crate) struct RegistryKeyObject {
     path: String,
-    fd: litebox::fs::File<Platform>,
     // Stored on the shared object because Windows shares tags across duplicated handles but not
     // across independently opened ones.
     handle_tags: AtomicU32,
 }
 
-impl<Platform: crate::ShimPlatform> RegistryKeyObject<Platform> {
-    fn new(path: String, fd: litebox::fs::File<Platform>) -> Self {
+impl RegistryKeyObject {
+    fn new(path: String) -> Self {
         Self {
             path,
-            fd,
             handle_tags: AtomicU32::new(0),
         }
     }
@@ -655,7 +649,7 @@ impl<Platform: crate::ShimPlatform> RegistryStore<Platform> {
         &self,
         path: &str,
         desired_access: RegistryKeyAccess,
-    ) -> Result<litebox::fs::File<Platform>, NtStatus> {
+    ) -> Result<FdFile<Platform>, NtStatus> {
         let (access, flags) = desired_access.open_flags();
         match self
             .fs()
@@ -805,11 +799,11 @@ impl<Platform: crate::ShimPlatform> RegistryStore<Platform> {
         self.notification_pollee.notify_observers(Events::IN);
     }
 
-    fn key_summary(&self, key: &RegistryKeyObject<Platform>) -> Result<KeySummary, NtStatus> {
+    fn key_summary(&self, path: &str, fd: &FdFile<Platform>) -> Result<KeySummary, NtStatus> {
         let mut summary = KeySummary::default();
         for entry in self
             .fs()
-            .read_file_directory(&key.path, &key.fd)
+            .read_file_directory(path, fd)
             .map_err(map_read_dir_error)?
         {
             if entry.file_type == FileType::Directory
@@ -824,7 +818,7 @@ impl<Platform: crate::ShimPlatform> RegistryStore<Platform> {
             }
         }
 
-        let Some((values_path, values_fd)) = self.open_values_directory(&key.path)? else {
+        let Some((values_path, values_fd)) = self.open_values_directory(path)? else {
             return Ok(summary);
         };
         let values = self
@@ -859,7 +853,7 @@ impl<Platform: crate::ShimPlatform> RegistryStore<Platform> {
     fn open_values_directory(
         &self,
         key_path: &str,
-    ) -> Result<Option<(String, litebox::fs::File<Platform>)>, NtStatus> {
+    ) -> Result<Option<(String, FdFile<Platform>)>, NtStatus> {
         let values_path = values_directory_path(key_path);
         match self.fs().open_file(
             &self.fs_context,
@@ -884,13 +878,14 @@ impl<Platform: crate::ShimPlatform> RegistryStore<Platform> {
     /// subkey names are sorted before indexing.
     fn nth_subkey_name(
         &self,
-        key: &RegistryKeyObject<Platform>,
+        path: &str,
+        fd: &FdFile<Platform>,
         index: u32,
     ) -> Result<Option<String>, NtStatus> {
         let mut names = Vec::new();
         for entry in self
             .fs()
-            .read_file_directory(&key.path, &key.fd)
+            .read_file_directory(path, fd)
             .map_err(map_read_dir_error)?
         {
             if entry.file_type == FileType::Directory
@@ -906,11 +901,7 @@ impl<Platform: crate::ShimPlatform> RegistryStore<Platform> {
     }
 
     /// Computes a [`KeySummary`] for the named direct subkey of `key`.
-    fn subkey_summary(
-        &self,
-        key: &RegistryKeyObject<Platform>,
-        name: &str,
-    ) -> Result<KeySummary, NtStatus> {
+    fn subkey_summary(&self, key: &RegistryKeyObject, name: &str) -> Result<KeySummary, NtStatus> {
         let child_path = format!("{}/{}", key.path.trim_end_matches('/'), name);
         let child_fd = self
             .fs()
@@ -922,8 +913,7 @@ impl<Platform: crate::ShimPlatform> RegistryStore<Platform> {
                 Mode::empty(),
             )
             .map_err(map_open_error)?;
-        let child = RegistryKeyObject::new(child_path, child_fd);
-        self.key_summary(&child)
+        self.key_summary(&child_path, &child_fd)
     }
 
     /// Returns the deterministically-ordered name of the `index`-th value of
@@ -934,7 +924,7 @@ impl<Platform: crate::ShimPlatform> RegistryStore<Platform> {
     /// files under the key's `.values` directory) are sorted before indexing.
     fn nth_value_name(
         &self,
-        key: &RegistryKeyObject<Platform>,
+        key: &RegistryKeyObject,
         index: u32,
     ) -> Result<Option<String>, NtStatus> {
         let Some((values_path, values_fd)) = self.open_values_directory(&key.path)? else {
@@ -1129,25 +1119,27 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
     fn registry_key_entry(
         &self,
         handle: Handle,
-    ) -> Result<litebox::fd::EntryHandle<Platform, RegistryKeyObject<Platform>>, NtStatus> {
-        raw_handle_entry::<Platform, RegistryKeyObject<Platform>>(
-            &self.global.litebox,
-            &self.process.handles,
-            handle,
-        )
-        .ok_or(NtStatus::INVALID_HANDLE)
+    ) -> Result<HandleEntry<'_, Platform, RegistryKeyObject>, NtStatus> {
+        self.typed_handle_entry(handle)
+            .map_err(|_| NtStatus::INVALID_HANDLE)
     }
 
     fn insert_registry_key_handle(
         &self,
-        key: RegistryKeyObject<Platform>,
+        path: String,
+        fd: FdFile<Platform>,
         granted_access: RegistryKeyAccess,
     ) -> Result<Handle, NtStatus> {
-        self.insert_typed_handle::<RegistryKeyObject<Platform>>(key, granted_access.bits())
+        self.insert_handle::<RegistryKeyObject>(
+            RegistryKeyObject::new(path),
+            Some(fd),
+            granted_access.bits(),
+            HandleAttributes::empty(),
+        )
     }
 
     pub(crate) fn close_registry_key_handle(&self, handle: Handle) {
-        self.close_typed_handle::<RegistryKeyObject<Platform>>(handle);
+        self.close_typed_handle::<RegistryKeyObject>(handle);
     }
 
     pub(crate) fn sys_nt_open_key(
@@ -1312,8 +1304,7 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
 
         let desired_access = RegistryKeyAccess::from_desired_access(desired_access);
         let fd = self.global.registry.open_key(&path, desired_access)?;
-        let handle =
-            self.insert_registry_key_handle(RegistryKeyObject::new(path, fd), desired_access)?;
+        let handle = self.insert_registry_key_handle(path, fd, desired_access)?;
         Ok((handle, disposition))
     }
 
@@ -1338,7 +1329,7 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
                     );
                 }
             })?;
-        self.insert_registry_key_handle(RegistryKeyObject::new(path, fd), desired_access)
+        self.insert_registry_key_handle(path, fd, desired_access)
     }
 
     fn registry_key_path(&self, object_attributes: ObjectAttributes) -> Result<String, NtStatus> {
@@ -1438,7 +1429,7 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
         length: u32,
         result_length: MutPtr<Platform, u32>,
     ) -> Result<(), NtStatus> {
-        let key = self.typed_handle_entry_with_access::<RegistryKeyObject<Platform>>(
+        let key = self.typed_handle_entry_with_access::<RegistryKeyObject>(
             key_handle,
             RegistryKeyAccess::QUERY_VALUE.bits(),
         )?;
@@ -1484,7 +1475,7 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
         data: Option<ConstPtr<Platform, u8>>,
         data_size: u32,
     ) -> NtStatus {
-        let key = match self.typed_handle_entry_with_access::<RegistryKeyObject<Platform>>(
+        let key = match self.typed_handle_entry_with_access::<RegistryKeyObject>(
             key_handle,
             RegistryKeyAccess::SET_VALUE.bits(),
         ) {
@@ -1530,7 +1521,7 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
         &self,
         params: NtNotifyChangeKeyRequest<Platform>,
     ) -> NtStatus {
-        let key = match self.typed_handle_entry_with_access::<RegistryKeyObject<Platform>>(
+        let key = match self.typed_handle_entry_with_access::<RegistryKeyObject>(
             params.key_handle,
             RegistryKeyAccess::NOTIFY.bits(),
         ) {
@@ -1673,7 +1664,7 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
             return NtStatus::ACCESS_VIOLATION;
         };
         let tags = tags & 0xffff;
-        let key = match self.typed_handle_entry::<RegistryKeyObject<Platform>>(key_handle) {
+        let key = match self.typed_handle_entry::<RegistryKeyObject>(key_handle) {
             Ok(key) => key,
             Err(status) => return status,
         };
@@ -1734,9 +1725,9 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
         let key = match key_information_class {
             KeyInformationClass::Name | KeyInformationClass::HandleTags => {
                 // Windows permits these classes with any nonzero granted access.
-                self.typed_handle_entry_with_any_access::<RegistryKeyObject<Platform>>(key_handle)?
+                self.typed_handle_entry_with_any_access::<RegistryKeyObject>(key_handle)?
             }
-            _ => self.typed_handle_entry_with_access::<RegistryKeyObject<Platform>>(
+            _ => self.typed_handle_entry_with_access::<RegistryKeyObject>(
                 key_handle,
                 RegistryKeyAccess::QUERY_VALUE.bits(),
             )?,
@@ -1745,7 +1736,11 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
             key_information_class,
             KeyInformationClass::Full | KeyInformationClass::Cached
         ) {
-            key.with_entry(|key| self.global.registry.key_summary(key))?
+            key.with_entry(|entry| {
+                self.global
+                    .registry
+                    .key_summary(&entry.path, key.fd().unwrap())
+            })?
         } else {
             KeySummary::default()
         };
@@ -1962,12 +1957,15 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
         length: u32,
         result_length: MutPtr<Platform, u32>,
     ) -> Result<(), NtStatus> {
-        let key = self.typed_handle_entry_with_access::<RegistryKeyObject<Platform>>(
+        let key = self.typed_handle_entry_with_access::<RegistryKeyObject>(
             key_handle,
             RegistryKeyAccess::ENUMERATE_SUB_KEYS.bits(),
         )?;
-        let Some(subkey_name) =
-            key.with_entry(|key| self.global.registry.nth_subkey_name(key, index))?
+        let Some(subkey_name) = key.with_entry(|entry| {
+            self.global
+                .registry
+                .nth_subkey_name(&entry.path, key.fd().unwrap(), index)
+        })?
         else {
             return Err(NtStatus::NO_MORE_ENTRIES);
         };
@@ -2072,13 +2070,13 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
         length: u32,
         result_length: MutPtr<Platform, u32>,
     ) -> Result<(), NtStatus> {
-        let key = self.typed_handle_entry_with_access::<RegistryKeyObject<Platform>>(
+        let key = self.typed_handle_entry_with_access::<RegistryKeyObject>(
             key_handle,
             RegistryKeyAccess::QUERY_VALUE.bits(),
         )?;
         let value_name = crate::nt_types::read_unicode_string::<Platform>(value_name)?;
         let value = key.with_entry(|key| {
-            // TODO: Open the value relative to `key.fd` once `Fs::open_file` takes a directory
+            // TODO: Open the value relative to the key's fd once `Fs::open_file` takes a directory
             // (keeping its namespace check) instead of rooting every name.
             self.global
                 .registry
@@ -2384,14 +2382,12 @@ fn write_value_at_path<Platform: crate::ShimPlatform>(
 }
 
 fn read_exact_at<Platform: crate::ShimPlatform>(
-    fd: &litebox::fs::File<Platform>,
+    fd: &FdFile<Platform>,
     mut data: &mut [u8],
 ) -> Result<(), NtStatus> {
     let mut offset = 0;
     while !data.is_empty() {
-        let read = fd
-            .read(&mut *data, Some(offset), None)
-            .map_err(map_read_error)?;
+        let read = fd.read(data, Some(offset), None).map_err(map_read_error)?;
         if read == 0 {
             return Err(NtStatus::UNSUCCESSFUL);
         }
@@ -2402,7 +2398,7 @@ fn read_exact_at<Platform: crate::ShimPlatform>(
 }
 
 fn write_all_at<Platform: crate::ShimPlatform>(
-    fd: &litebox::fs::File<Platform>,
+    fd: &FdFile<Platform>,
     mut data: &[u8],
     mut offset: usize,
 ) -> Result<(), NtStatus> {
@@ -2510,6 +2506,7 @@ fn map_open_error(error: OpenError) -> NtStatus {
             NtStatus::ACCESS_DENIED
         }
         OpenError::AlreadyExists => NtStatus::OBJECT_NAME_COLLISION,
+        OpenError::TooManyOpenFiles => NtStatus::QUOTA_EXCEEDED,
         OpenError::TruncateError(TruncateError::Busy) => NtStatus::USER_MAPPED_FILE,
         OpenError::NoSpace | OpenError::TruncateError(TruncateError::NoSpace) => {
             NtStatus::DISK_FULL

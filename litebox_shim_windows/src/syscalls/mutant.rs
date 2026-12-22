@@ -10,7 +10,6 @@ use litebox::utils::TruncateExt;
 
 use int_enum::IntEnum;
 use litebox::event::{Events, IOPollable, observer::Observer, polling::Pollee};
-use litebox::fd::{FdEnabledSubsystem, FdEnabledSubsystemEntry};
 use litebox::platform::RawMutPointer as _;
 use litebox::sync::Mutex;
 use litebox_common_windows::nt_status::NtStatus;
@@ -52,15 +51,11 @@ impl MutantAccess {
 
 pub(crate) struct MutantSubsystem<Platform>(PhantomData<fn(Platform)>);
 
-impl<Platform: crate::ShimPlatform> FdEnabledSubsystem for MutantSubsystem<Platform> {
-    type Entry = MutantHandleObject<Platform>;
-}
-
-impl<Platform: crate::ShimPlatform> FdEnabledSubsystemEntry for MutantHandleObject<Platform> {}
-
 impl<Platform: crate::ShimPlatform> crate::WindowsHandleSubsystem<Platform>
     for MutantSubsystem<Platform>
 {
+    type Entry = MutantHandleObject<Platform>;
+
     fn normalize_desired_access(desired_access: u32) -> u32 {
         MutantAccess::from_desired_access(desired_access).bits()
     }

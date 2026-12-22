@@ -741,6 +741,10 @@ impl BrokerTask<'_> {
         has_more: bool,
     ) -> Result<FdResponse> {
         const WORD_SIZE: u32 = u64::BITS / 8;
+        let single_file = matches!(mode, FdIoMode::File { .. });
+        if single_file && (has_more || !matches!(target, FdIoTarget::Number { .. })) {
+            return Err(BrokerError::InvalidArgument);
+        }
         let mut file = self.io_target(target)?;
         let mode = if let FdIoMode::ReadNext { object, mapping } = mode {
             if object != file.identity {
@@ -779,7 +783,10 @@ impl BrokerTask<'_> {
         }
         let write = matches!(
             mode,
-            FdIoMode::Write { .. } | FdIoMode::WriteVector { .. } | FdIoMode::EventWords { .. }
+            FdIoMode::Write { .. }
+                | FdIoMode::WriteVector { .. }
+                | FdIoMode::EventWords { .. }
+                | FdIoMode::File { write: true }
         );
         let (kind, fs_file, pipe_write) = {
             let object = file.object.read();
@@ -832,7 +839,7 @@ impl BrokerTask<'_> {
                             FdResponse::Io(transferred)
                         });
                     }
-                    if count == 0 || !has_more && transferred == len {
+                    if single_file || count == 0 || !has_more && transferred == len {
                         return Ok(FdResponse::Io(transferred));
                     }
                     file.offset = file
@@ -849,6 +856,9 @@ impl BrokerTask<'_> {
                         }));
                 }
                 Ok(Err(error)) => return Ok(FdResponse::FileFailed(error)),
+                Err(BrokerError::WouldBlock) if single_file => {
+                    return Ok(FdResponse::FileBlocked(file.identity));
+                }
                 Err(BrokerError::WouldBlock) if file.read_progress => {
                     return Err(BrokerError::NonBlockingWouldBlock);
                 }
@@ -863,6 +873,9 @@ impl BrokerTask<'_> {
                 }
                 Err(error) => return Err(error),
             }
+        }
+        if single_file {
+            return Ok(FdResponse::FileFailed(FileError::NotFile));
         }
         if mapping {
             return Ok(FdResponse::FileFailed(FileError::NoSuchDevice));

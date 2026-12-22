@@ -122,7 +122,10 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
     ) -> Result<FdResponse, Channel::Error> {
         let write = matches!(
             transfer,
-            FdIoMode::Write { .. } | FdIoMode::WriteVector { .. } | FdIoMode::EventWords { .. }
+            FdIoMode::Write { .. }
+                | FdIoMode::WriteVector { .. }
+                | FdIoMode::EventWords { .. }
+                | FdIoMode::File { write: true }
         );
         if write && !bytes.is_empty() {
             self.write_shared_buffer(buffer, bytes);
@@ -165,6 +168,7 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
             }
             FdResponse::SignalMask { .. } if transfer == FdIoMode::Read => return Ok(response),
             FdResponse::FileFailed(_)
+            | FdResponse::FileBlocked(_)
             | FdResponse::SocketFailed(_)
             | FdResponse::UnixFailed(_)
             | FdResponse::EventWords(_)

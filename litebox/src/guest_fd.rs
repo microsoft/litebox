@@ -330,6 +330,31 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
         }
     }
 
+    /// Attempts one buffered file transfer without retaining a broker retry.
+    /// Keep `fd` open if retrying a blocked transfer by number.
+    pub fn fd_file_io_attempt(
+        &self,
+        io: IoTarget,
+        fd: GuestFd,
+        offset: Option<u64>,
+        write: bool,
+        bytes: &mut [u8],
+    ) -> Result<FdResponse, FdIoError> {
+        let broker = self.broker_control().ok_or(ErrorCode::PeerClosed)?;
+        broker
+            .fd_io(
+                io,
+                FdIoTarget::Number { fd, offset },
+                FdIoMode::File { write },
+                false,
+                bytes,
+            )
+            .map_err(|error| match error {
+                BrokerControlError::Fault => FdIoError::Fault,
+                error => ErrorCode::from(error).into(),
+            })
+    }
+
     /// Reads from `fd`, waiting on the same open file even if the fd number is closed.
     /// If requested, records the open file's identity for later mapping probes.
     #[expect(

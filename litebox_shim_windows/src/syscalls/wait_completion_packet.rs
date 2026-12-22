@@ -6,7 +6,6 @@
 use alloc::sync::Arc;
 use core::marker::PhantomData;
 
-use litebox::fd::{ErrRawIntFd, FdEnabledSubsystem, FdEnabledSubsystemEntry};
 use litebox::platform::{RawMutPointer as _, RawPointerProvider};
 use litebox::sync::Mutex;
 use litebox_common_windows::nt_status::NtStatus;
@@ -51,18 +50,11 @@ impl WaitCompletionPacketAccess {
 
 pub(crate) struct WaitCompletionPacketSubsystem<Platform>(PhantomData<fn(Platform)>);
 
-impl<Platform: crate::ShimPlatform> FdEnabledSubsystem for WaitCompletionPacketSubsystem<Platform> {
-    type Entry = WaitCompletionPacketHandleObject<Platform>;
-}
-
-impl<Platform: crate::ShimPlatform> FdEnabledSubsystemEntry
-    for WaitCompletionPacketHandleObject<Platform>
-{
-}
-
 impl<Platform: crate::ShimPlatform> crate::WindowsHandleSubsystem<Platform>
     for WaitCompletionPacketSubsystem<Platform>
 {
+    type Entry = WaitCompletionPacketHandleObject<Platform>;
+
     fn normalize_desired_access(desired_access: u32) -> u32 {
         WaitCompletionPacketAccess::from_desired_access(desired_access).bits()
     }
@@ -114,26 +106,16 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
     fn wait_completion_packet_entry(
         &self,
         handle: Handle,
-    ) -> Result<litebox::fd::EntryHandle<Platform, WaitCompletionPacketSubsystem<Platform>>, NtStatus>
+    ) -> Result<crate::HandleEntry<'_, Platform, WaitCompletionPacketSubsystem<Platform>>, NtStatus>
     {
-        let Some(raw_fd) = handle.raw_fd() else {
-            return Err(NtStatus::OBJECT_TYPE_MISMATCH);
-        };
-        let typed = {
-            let handles = self.process.handles.read();
-            match handles.fd_from_raw_integer::<WaitCompletionPacketSubsystem<Platform>>(raw_fd) {
-                Ok(typed) => typed,
-                Err(ErrRawIntFd::NotFound | ErrRawIntFd::InvalidSubsystem) => {
-                    return Err(NtStatus::OBJECT_TYPE_MISMATCH);
+        self.typed_handle_entry_with_access(handle, WaitCompletionPacketAccess::SET_STATE.bits())
+            .map_err(|status| {
+                if status == NtStatus::INVALID_HANDLE {
+                    NtStatus::OBJECT_TYPE_MISMATCH
+                } else {
+                    status
                 }
-            }
-        };
-        self.require_typed_handle_access(&typed, WaitCompletionPacketAccess::SET_STATE.bits())?;
-        self.global
-            .litebox
-            .descriptor_table()
-            .entry_handle(&typed)
-            .ok_or(NtStatus::OBJECT_TYPE_MISMATCH)
+            })
     }
 
     fn validate_io_completion_for_wait_completion_packet(
@@ -158,57 +140,21 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
     ) -> Result<bool, NtStatus> {
         // TODO: support every waitable target object type that Windows accepts here; the
         // current subset only recognizes event and timer handles.
-        let Some(raw_fd) = handle.raw_fd() else {
-            return Err(NtStatus::ACCESS_DENIED);
-        };
-        if let Some(signaled) = self.event_signaled_for_wait_completion_packet(raw_fd)? {
-            return Ok(signaled);
-        }
-        if let Some(signaled) = self.timer_signaled_for_wait_completion_packet(raw_fd)? {
-            return Ok(signaled);
-        }
-        Err(NtStatus::INVALID_PARAMETER_3)
-    }
-
-    fn event_signaled_for_wait_completion_packet(
-        &self,
-        raw_fd: usize,
-    ) -> Result<Option<bool>, NtStatus> {
-        let typed = {
-            let handles = self.process.handles.read();
-            match handles.fd_from_raw_integer::<EventSubsystem<Platform>>(raw_fd) {
-                Ok(typed) => typed,
-                Err(ErrRawIntFd::NotFound) => return Err(NtStatus::ACCESS_DENIED),
-                Err(ErrRawIntFd::InvalidSubsystem) => return Ok(None),
-            }
-        };
-        let Some(entry) = self.global.litebox.descriptor_table().entry_handle(&typed) else {
-            return Err(NtStatus::ACCESS_DENIED);
-        };
-        self.require_typed_handle_access::<EventSubsystem<Platform>>(
-            &typed,
-            AccessMask::SYNCHRONIZE.bits(),
-        )?;
-        Ok(Some(entry.with_entry(EventHandleObject::is_signaled)))
-    }
-
-    fn timer_signaled_for_wait_completion_packet(
-        &self,
-        raw_fd: usize,
-    ) -> Result<Option<bool>, NtStatus> {
-        let handle = Handle::from_raw_fd(raw_fd).ok_or(NtStatus::ACCESS_DENIED)?;
-        match self.require_handle_access::<TimerSubsystem<Platform>>(
-            handle,
-            AccessMask::SYNCHRONIZE.bits(),
-        ) {
-            Ok(()) => {}
-            Err(NtStatus::OBJECT_TYPE_MISMATCH) => return Ok(None),
+        let access = AccessMask::SYNCHRONIZE.bits();
+        match self.typed_handle_entry_with_access::<EventSubsystem<Platform>>(handle, access) {
+            Ok(entry) => return Ok(entry.with_entry(EventHandleObject::is_signaled)),
+            Err(NtStatus::OBJECT_TYPE_MISMATCH) => {}
             Err(NtStatus::INVALID_HANDLE) => return Err(NtStatus::ACCESS_DENIED),
             Err(status) => return Err(status),
         }
-        // TODO: return the timer object's real signaled state after NtSetTimer2 models
-        // due-time expiration and periodic re-signaling.
-        Ok(Some(false))
+        match self.require_handle_access::<TimerSubsystem<Platform>>(handle, access) {
+            // TODO: return the timer object's real signaled state after NtSetTimer2 models
+            // due-time expiration and periodic re-signaling.
+            Ok(()) => Ok(false),
+            Err(NtStatus::OBJECT_TYPE_MISMATCH) => Err(NtStatus::INVALID_PARAMETER_3),
+            Err(NtStatus::INVALID_HANDLE) => Err(NtStatus::ACCESS_DENIED),
+            Err(status) => Err(status),
+        }
     }
 
     pub(crate) fn sys_nt_create_wait_completion_packet(

@@ -415,6 +415,7 @@ fn create<Memory: SharedMemory>(
         return Ok(pending.install_one(process, target, handle, kind, readiness)?);
     }
     if !request.flags.contains(FileOpenFlags::PATH)
+        && !request.flags.contains(FileOpenFlags::ALLOW_DIRECTORY_WRITE)
         && matches!(
             request.access,
             FileAccessMode::WriteOnly | FileAccessMode::ReadWrite

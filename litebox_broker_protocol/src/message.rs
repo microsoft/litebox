@@ -6,11 +6,10 @@ use crate::fd::{FdCreate, FdFileOperation, FdOperation, FdRequest, FdResponse, G
 use crate::fs::{
     ChmodFileRequest, ChownFileRequest, FileError, FilePathResponse, FileStatus, FileStatusFlags,
     FileUser, HandleFilePathRequest, HandleFileStatusRequest, MountFileRequest, OpenFileRequest,
-    OpenFileResponse, PathAnchor, PathFileStatusRequest, ReadDirectoryRequest,
-    ReadDirectoryResponse, ReadFileRequest, ReadFileResponse, ReadLinkFileRequest,
-    RenameFileRequest, RmdirFileRequest, SeekFileRequest, SeekFileResponse, SetStatusFlagsRequest,
-    SetTimesFileRequest, SymlinkFileRequest, UnlinkFileRequest, WriteFileRequest,
-    WriteFileResponse,
+    OpenFileResponse, PathAnchor, PathFileStatusRequest, ReadFileRequest, ReadFileResponse,
+    ReadLinkFileRequest, RenameFileRequest, RmdirFileRequest, SeekFileRequest, SeekFileResponse,
+    SetStatusFlagsRequest, SetTimesFileRequest, SymlinkFileRequest, UnlinkFileRequest,
+    WriteFileRequest, WriteFileResponse,
 };
 use crate::key::{
     AddKeyRequest, ComputeKeyRequest, JoinSessionKeyringRequest, KeyError, KeyId, KeyInfo,
@@ -124,7 +123,6 @@ impl BrokerOperation {
                 FileRequest::Open(OpenFileRequest { path: buffer, .. })
                 | FileRequest::Read(ReadFileRequest { buffer, .. })
                 | FileRequest::Write(WriteFileRequest { buffer, .. })
-                | FileRequest::ReadDirectory(ReadDirectoryRequest { buffer, .. })
                 | FileRequest::PathStatus(PathFileStatusRequest { path: buffer, .. })
                 | FileRequest::Chmod(ChmodFileRequest { path: buffer, .. })
                 | FileRequest::Chown(ChownFileRequest { path: buffer, .. })
@@ -698,8 +696,6 @@ wire_enum! {
         Write(WriteFileRequest),
         /// Reposition an open file.
         Seek(SeekFileRequest),
-        /// Read directory entries.
-        ReadDirectory(ReadDirectoryRequest),
         /// Read status by path.
         PathStatus(PathFileStatusRequest),
         /// Read status by open handle.
@@ -777,8 +773,6 @@ wire_enum! {
         Write(WriteFileResponse),
         /// Seek response.
         Seek(SeekFileResponse),
-        /// Directory-read response.
-        ReadDirectory(ReadDirectoryResponse),
         /// Path-status response.
         PathStatus(FileStatus),
         /// Handle-status response.

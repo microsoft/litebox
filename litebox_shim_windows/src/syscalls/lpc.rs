@@ -5,7 +5,6 @@ use core::marker::PhantomData;
 use core::mem::{align_of, size_of};
 
 use int_enum::IntEnum;
-use litebox::fd::{FdEnabledSubsystem, FdEnabledSubsystemEntry};
 use litebox::platform::{RawConstPointer as _, RawMutPointer as _};
 use litebox::utils::TruncateExt as _;
 use litebox_common_windows::nt_status::NtStatus;
@@ -100,15 +99,11 @@ bitflags::bitflags! {
 
 pub(crate) struct LpcPortSubsystem<Platform>(PhantomData<fn(Platform)>);
 
-impl<Platform: ShimPlatform> FdEnabledSubsystem for LpcPortSubsystem<Platform> {
-    type Entry = LpcPortHandleObject;
-}
-
-impl FdEnabledSubsystemEntry for LpcPortHandleObject {}
-
 impl<Platform: ShimPlatform> crate::WindowsHandleSubsystem<Platform>
     for LpcPortSubsystem<Platform>
 {
+    type Entry = LpcPortHandleObject;
+
     fn normalize_desired_access(desired_access: u32) -> u32 {
         desired_access
     }

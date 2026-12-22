@@ -66,15 +66,14 @@ impl Handle {
     }
 
     #[must_use]
-    pub(crate) fn from_raw_fd(raw_fd: usize) -> Option<Self> {
-        raw_fd
-            .checked_add(1)?
+    pub(crate) fn from_slot(slot: usize) -> Option<Self> {
+        slot.checked_add(1)?
             .checked_mul(1usize << HANDLE_SHIFT)
             .map(Self)
     }
 
     #[must_use]
-    pub(crate) fn raw_fd(self) -> Option<usize> {
+    pub(crate) fn slot(self) -> Option<usize> {
         if self.0 & HANDLE_TAG_MASK != 0 {
             return None;
         }
@@ -299,28 +298,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn handle_encodes_raw_fds_and_rejects_invalid_values() {
-        let first_handle = Handle::from_raw_fd(0).expect("raw fd 0 should encode");
+    fn handle_encodes_slots_and_rejects_invalid_values() {
+        let first_handle = Handle::from_slot(0).expect("slot 0 should encode");
         assert_eq!(first_handle, Handle::from_raw(1usize << HANDLE_SHIFT));
-        assert_eq!(first_handle.raw_fd(), Some(0));
+        assert_eq!(first_handle.slot(), Some(0));
 
-        let max_raw_fd = (usize::MAX >> HANDLE_SHIFT) - 1;
-        for raw_fd in [1, 42, max_raw_fd] {
-            let handle = Handle::from_raw_fd(raw_fd).expect("raw fd should encode");
-            assert_eq!(handle.raw_fd(), Some(raw_fd));
+        let max_slot = (usize::MAX >> HANDLE_SHIFT) - 1;
+        for slot in [1, 42, max_slot] {
+            let handle = Handle::from_slot(slot).expect("slot should encode");
+            assert_eq!(handle.slot(), Some(slot));
         }
 
-        assert_eq!(Handle::from_raw(0).raw_fd(), None);
+        assert_eq!(Handle::from_raw(0).slot(), None);
 
         for tag in 1..=HANDLE_TAG_MASK {
-            assert_eq!(Handle::from_raw(tag).raw_fd(), None);
+            assert_eq!(Handle::from_raw(tag).slot(), None);
             assert_eq!(
-                Handle::from_raw((2usize << HANDLE_SHIFT) | tag).raw_fd(),
+                Handle::from_raw((2usize << HANDLE_SHIFT) | tag).slot(),
                 None
             );
         }
 
-        assert_eq!(Handle::from_raw_fd(usize::MAX >> HANDLE_SHIFT), None);
-        assert_eq!(Handle::from_raw_fd(usize::MAX), None);
+        assert_eq!(Handle::from_slot(usize::MAX >> HANDLE_SHIFT), None);
+        assert_eq!(Handle::from_slot(usize::MAX), None);
     }
 }
