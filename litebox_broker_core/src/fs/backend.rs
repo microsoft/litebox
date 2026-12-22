@@ -383,8 +383,7 @@ pub trait Backend: Send + Sync + Any {
 
     /// Remove the non-directory `name` from `parent` after the resolver authorizes search and
     /// write access to `parent`. If `name` is a directory, fail without removing it.
-    /// For [`PermissionCheck::ByResolver`], check sticky ownership for `caller_uid` under
-    /// the same lock as removal.
+    /// For [`PermissionCheck::ByResolver`], check sticky ownership for `caller_uid`.
     fn unlink_at(
         &self,
         caller_uid: u32,

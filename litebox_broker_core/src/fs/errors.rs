@@ -243,7 +243,7 @@ pub enum ChownError {
 /// Possible errors from [`super::resolver::Resolver::unlink`]
 #[derive(Error, Debug)]
 pub enum UnlinkError {
-    #[error("the sticky directory does not allow the caller to remove this entry")]
+    #[error("the caller is not allowed to remove this entry")]
     NotTheOwner,
     #[error("the parent directory does not allow write permission")]
     NoWritePerms,
@@ -277,7 +277,7 @@ pub enum SymlinkError {
 /// Possible errors from [`super::resolver::Resolver::rename`].
 #[derive(Error, Debug)]
 pub enum RenameError {
-    #[error("the sticky directory does not allow the caller to remove this entry")]
+    #[error("the caller is not allowed to rename or replace this entry")]
     NotTheOwner,
     #[error("a parent directory does not allow write permission")]
     NoWritePerms,
@@ -348,7 +348,7 @@ fn regular_node_creation_preserves_backend_failures() {
 /// Possible errors from [`super::resolver::Resolver::rmdir`]
 #[derive(Error, Debug)]
 pub enum RmdirError {
-    #[error("the sticky directory does not allow the caller to remove this entry")]
+    #[error("the caller is not allowed to remove this directory")]
     NotTheOwner,
     #[error("the parent directory does not allow write permission")]
     NoWritePerms,

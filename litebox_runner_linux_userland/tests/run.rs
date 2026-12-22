@@ -289,7 +289,7 @@ fn test_sticky_directory() {
 #[cfg(target_os = "linux")]
 fn test_sticky_directory_ownership() {
     let name = "sticky_directory_ownership";
-    let target = common::compile("./tests/sticky_directory.c", name, true, false);
+    let target = common::compile("./tests/sticky_directory_ownership.c", name, true, false);
     let mut root = Runner::new(&target, name);
     let socket = unique_test_socket_path(name);
     let guests = [(1002, "denied"), (1000, "owner"), (1002, "cleared")];
