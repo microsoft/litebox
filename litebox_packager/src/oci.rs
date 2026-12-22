@@ -21,7 +21,7 @@ use oci_client::config::ConfigFile;
 use oci_client::secrets::RegistryAuth;
 use oci_client::{Client, Reference};
 
-use crate::{CliTargetArch, FileObject, RootfsNode};
+use crate::{CliTargetArch, FileObject, Owner, RootfsNode};
 
 /// Media types of the layers that can be merged, whatever the image's source.
 const LAYER_MEDIA_TYPES: [&str; 3] = [
@@ -355,10 +355,25 @@ enum LayerChange {
     /// Place this node at the path.
     Node(RootfsNode),
     /// Give the path the node at this (normalized) path.
-    HardLink(String),
+    HardLink {
+        target: String,
+        owner: Option<Owner>,
+    },
 }
 
 impl Rootfs {
+    pub(super) fn into_tar_nodes(mut self) -> BTreeMap<String, RootfsNode> {
+        // Keep TarRo's implicit root mode, but don't inherit the first child's owner.
+        self.nodes.insert(
+            ".".into(),
+            RootfsNode::Dir {
+                mode: 0o777,
+                owner: Owner::ROOT,
+            },
+        );
+        self.nodes
+    }
+
     /// Apply an OCI layer (tar, optionally gzipped) over the rootfs.
     ///
     /// Entries apply in archive order, as containerd applies layers, so that each resolves its
@@ -382,18 +397,19 @@ impl Rootfs {
             }
         }
         for (path, target) in forward_links {
-            if self
-                .apply(&path, LayerChange::HardLink(target.clone()), &mut written)
-                .is_some()
-            {
+            // The target's later header takes precedence over the forward link's owner.
+            let link = LayerChange::HardLink {
+                target,
+                owner: None,
+            };
+            if let Some(target) = self.apply(&path, link, &mut written) {
                 eprintln!("  warning: hard link target {target} not found, skipping {path}");
             }
         }
         Ok(())
     }
 
-    /// Apply one change of a layer. Returns the target of a hard link that does not (yet) name a
-    /// file or symlink, leaving the link unapplied.
+    /// Apply one change of a layer, returning any unresolved hard link for retry.
     fn apply(
         &mut self,
         path: &str,
@@ -428,17 +444,15 @@ impl Rootfs {
                 return None;
             }
             LayerChange::Node(node) => node,
-            LayerChange::HardLink(target) => {
-                let node = self
+            LayerChange::HardLink { target, owner } => {
+                let Some(node) = self
                     .resolve_parent(&target)
-                    .and_then(|target| self.nodes.get(&target));
-                match node {
-                    Some(RootfsNode::File(file)) => RootfsNode::File(file.clone()),
-                    Some(RootfsNode::Symlink { target }) => RootfsNode::Symlink {
-                        target: target.clone(),
-                    },
-                    Some(RootfsNode::Dir { .. }) | None => return Some(target),
-                }
+                    .and_then(|target| self.nodes.get(&target))
+                    .and_then(|node| node.hard_link(owner))
+                else {
+                    return Some(target);
+                };
+                node
             }
         };
         written.insert(resolved.clone());
@@ -462,7 +476,6 @@ impl Rootfs {
     /// existing directory and otherwise replacing whatever was there.
     fn insert(&mut self, path: String, node: RootfsNode) {
         if path.is_empty() {
-            // The root directory always exists, and its metadata is not packaged.
             return;
         }
         for (end, _) in path.match_indices('/') {
@@ -470,15 +483,12 @@ impl Rootfs {
                 .entry(path[..end].to_owned())
                 .or_insert(RootfsNode::Dir {
                     mode: IMPLICIT_DIR_MODE,
+                    owner: Owner::ROOT,
                 });
         }
-        if let (Some(RootfsNode::Dir { mode }), RootfsNode::Dir { mode: new_mode }) =
-            (self.nodes.get_mut(&path), &node)
-        {
-            *mode = *new_mode;
-            return;
+        if !matches!(node, RootfsNode::Dir { .. }) {
+            self.remove(&path);
         }
-        self.remove(&path);
         self.nodes.insert(path, node);
     }
 
@@ -536,7 +546,7 @@ impl Rootfs {
                 _ => {
                     resolved.push(component);
                     match self.nodes.get(&resolved.join("/")) {
-                        Some(RootfsNode::Symlink { target }) => {
+                        Some(RootfsNode::Symlink { target, .. }) => {
                             expansions += 1;
                             if expansions > MAX_SYMLINK_EXPANSIONS {
                                 return None;
@@ -557,6 +567,14 @@ impl Rootfs {
         }
         Some(resolved.join("/"))
     }
+}
+
+fn entry_owner(header: &tar::Header) -> anyhow::Result<Owner> {
+    // TODO: Validate PAX UID/GID overrides and use the last of any repeated records.
+    Ok(Owner {
+        uid: header.uid()?.try_into().context("UID out of range")?,
+        gid: header.gid()?.try_into().context("GID out of range")?,
+    })
 }
 
 /// Read the changes of a layer, in archive order.
@@ -587,14 +605,21 @@ fn read_layer(reader: impl Read, verbose: bool) -> anyhow::Result<Vec<(String, L
             changes.push((removed, LayerChange::Whiteout));
             continue;
         }
-        let entry_type = entry.header().entry_type();
+        let header = entry.header();
+        let entry_type = header.entry_type();
+        let owner =
+            || entry_owner(header).with_context(|| format!("invalid ownership for /{path}"));
         let mode = || {
-            let mode = entry.header().mode();
-            mode.map(|mode| mode & 0o7777)
+            header
+                .mode()
+                .map(|mode| mode & 0o7777)
                 .with_context(|| format!("invalid mode for {path}"))
         };
         let change = match entry_type {
-            tar::EntryType::Directory => LayerChange::Node(RootfsNode::Dir { mode: mode()? }),
+            tar::EntryType::Directory => LayerChange::Node(RootfsNode::Dir {
+                mode: mode()?,
+                owner: owner()?,
+            }),
             tar::EntryType::Symlink | tar::EntryType::Link => {
                 let target = entry
                     .link_name_bytes()
@@ -603,19 +628,26 @@ fn read_layer(reader: impl Read, verbose: bool) -> anyhow::Result<Vec<(String, L
                     eprintln!("  warning: skipping {path}: its link target is not UTF-8");
                     continue;
                 };
+                let owner = owner()?;
                 if entry_type == tar::EntryType::Link {
-                    LayerChange::HardLink(normalize_path(&target))
+                    LayerChange::HardLink {
+                        target: normalize_path(&target),
+                        owner: Some(owner),
+                    }
                 } else {
-                    LayerChange::Node(RootfsNode::Symlink { target })
+                    LayerChange::Node(RootfsNode::symlink(target, owner))
                 }
             }
             tar::EntryType::Regular | tar::EntryType::Continuous | tar::EntryType::GNUSparse => {
                 let mode = mode()?;
+                let owner = owner()?;
                 let mut data = Vec::new();
                 entry
                     .read_to_end(&mut data)
                     .with_context(|| format!("failed to read {path}"))?;
-                LayerChange::Node(RootfsNode::File(Arc::new(FileObject { data, mode })))
+                LayerChange::Node(RootfsNode::File(Arc::new(FileObject::new(
+                    data, mode, owner,
+                ))))
             }
             tar::EntryType::Fifo | tar::EntryType::Char | tar::EntryType::Block => {
                 if verbose {
@@ -661,6 +693,7 @@ fn normalize_path(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::packaged_owners;
 
     const LAYER_MEDIA_TYPE: &str = "application/vnd.oci.image.layer.v1.tar";
 
@@ -675,9 +708,19 @@ mod tests {
     }
 
     fn layer(entries: &[Entry<'_>]) -> Vec<u8> {
+        owned_layer(entries, Owner::ROOT)
+    }
+
+    fn owned_layer(entries: &[Entry<'_>], owner: Owner) -> Vec<u8> {
+        layer_with_owners(entries.iter().map(|entry| (entry, owner)))
+    }
+
+    fn layer_with_owners<'a>(entries: impl IntoIterator<Item = (&'a Entry<'a>, Owner)>) -> Vec<u8> {
         let mut builder = tar::Builder::new(Vec::new());
-        for entry in entries {
+        for (entry, owner) in entries {
             let mut header = tar::Header::new_gnu();
+            header.set_uid(owner.uid.into());
+            header.set_gid(owner.gid.into());
             header.set_size(0);
             match *entry {
                 Entry::Dir(path, mode) => {
@@ -718,6 +761,69 @@ mod tests {
         rootfs
     }
 
+    #[test]
+    fn packaged_ownership_follows_layer_replacements_and_link_targets() {
+        let mut rootfs = Rootfs::default();
+        let lower = owned_layer(
+            &[
+                Entry::Dir(".", 0o755),
+                Entry::Dir("root", 0o755),
+                Entry::File("root/file", b"data"),
+                Entry::HardLink("old_alias", "root/file"),
+            ],
+            Owner { uid: 42, gid: 84 },
+        );
+        rootfs.apply_layer(&lower, LAYER_MEDIA_TYPE, false).unwrap();
+        let upper = owned_layer(
+            &[
+                Entry::Dir("root", 0o700),
+                Entry::HardLink("alias", "root/file"),
+            ],
+            Owner { uid: 12, gid: 34 },
+        );
+        rootfs.apply_layer(&upper, LAYER_MEDIA_TYPE, false).unwrap();
+
+        let owners = packaged_owners(rootfs);
+        assert_eq!(owners["."], (0, 0));
+        for name in ["alias", "old_alias", "root", "root/file"] {
+            assert_eq!(owners[name], (12, 34), "{name}");
+        }
+    }
+
+    #[test]
+    fn forward_link_does_not_override_later_ownership() {
+        let data = layer_with_owners([
+            (&Entry::HardLink("early", "f"), Owner::GUEST),
+            (&Entry::File("f", b"data"), Owner::ROOT),
+            (&Entry::HardLink("late", "f"), Owner::ROOT),
+        ]);
+        let mut rootfs = Rootfs::default();
+        rootfs.apply_layer(&data, LAYER_MEDIA_TYPE, false).unwrap();
+        let owners = packaged_owners(rootfs);
+        for name in ["early", "f", "late"] {
+            assert_eq!(owners[name], (0, 0), "{name}");
+        }
+    }
+
+    #[test]
+    fn hard_links_share_symlink_ownership_but_not_the_referents() {
+        let data = layer_with_owners([
+            (&Entry::File("f", b"data"), Owner::ROOT),
+            (&Entry::Symlink("other", "f"), Owner::GUEST),
+            (&Entry::Symlink("s", "f"), Owner::ROOT),
+            (&Entry::HardLink("t", "s"), Owner::GUEST),
+            (&Entry::HardLink("u", "s"), Owner { uid: 42, gid: 84 }),
+        ]);
+        let mut rootfs = Rootfs::default();
+        rootfs.apply_layer(&data, LAYER_MEDIA_TYPE, false).unwrap();
+        let owners = packaged_owners(rootfs);
+        assert_eq!(owners["f"], (0, 0));
+        assert_eq!(owners["other"], (1000, 1000));
+        for name in ["s", "t", "u"] {
+            assert_eq!(owners[name], (42, 84), "{name}");
+        }
+    }
+
     /// Each node of `rootfs`, as a path and a description of the node.
     fn describe(rootfs: &Rootfs) -> Vec<(&str, String)> {
         rootfs
@@ -725,11 +831,11 @@ mod tests {
             .iter()
             .map(|(path, node)| {
                 let description = match node {
-                    RootfsNode::Dir { mode } => format!("dir {mode:o}"),
+                    RootfsNode::Dir { mode, .. } => format!("dir {mode:o}"),
                     RootfsNode::File(file) => {
                         format!("file {}", String::from_utf8_lossy(&file.data))
                     }
-                    RootfsNode::Symlink { target } => format!("symlink {target}"),
+                    RootfsNode::Symlink { target, .. } => format!("symlink {target}"),
                 };
                 (path.as_str(), description)
             })

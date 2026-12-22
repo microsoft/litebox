@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use tar::{Builder, Header};
 
 /// Package Linux ELF programs for execution under LiteBox.
@@ -27,7 +27,8 @@ use tar::{Builder, Header};
 ///   from a registry or reads it from a local OCI image layout archive, merges
 ///   its layers, rewrites the executable ELFs built for `--target-arch`, and
 ///   produces a tar that keeps the image's directories, symlinks and hard
-///   links.
+///   links, preserving numeric UIDs and GIDs except for `/`, which is always
+///   owned by `0:0`.
 #[derive(Parser, Debug)]
 #[command(name = "litebox-packager")]
 pub struct CliArgs {
@@ -345,10 +346,7 @@ fn run_host_mode(
                 let tar_path = tar_path.strip_prefix('/').unwrap_or(tar_path).to_string();
                 entries.push((
                     tar_path,
-                    FileObject {
-                        data: rewritten.clone(),
-                        mode,
-                    },
+                    FileObject::new(rewritten.clone(), mode, Owner::GUEST),
                 ));
             }
             Ok(entries)
@@ -405,10 +403,7 @@ fn run_host_mode(
         }
         nodes.insert(
             inc.tar_path.clone(),
-            RootfsNode::File(Arc::new(FileObject {
-                data: rewritten,
-                mode,
-            })),
+            RootfsNode::File(Arc::new(FileObject::new(rewritten, mode, Owner::GUEST))),
         );
     }
 
@@ -442,7 +437,7 @@ fn run_oci(
     // --- Phase 3: Store config.json and generate config_and_run.sh from image config ---
     add_image_files(&mut rootfs, &config, config_json, args.verbose)?;
 
-    finalize_tar(&rootfs.nodes, args)?;
+    finalize_tar(&rootfs.into_tar_nodes(), args)?;
 
     Ok(())
 }
@@ -469,17 +464,15 @@ fn add_image_files(
     let files = [
         (
             CONFIG_JSON_TAR_PATH,
-            FileObject {
-                data: config_json,
-                mode: 0o644,
-            },
+            FileObject::new(config_json, 0o644, Owner::GUEST),
         ),
         (
             CONFIG_AND_RUN_TAR_PATH,
-            FileObject {
-                data: oci::generate_config_and_run_script(config).into_bytes(),
-                mode: 0o755,
-            },
+            FileObject::new(
+                oci::generate_config_and_run_script(config).into_bytes(),
+                0o755,
+                Owner::GUEST,
+            ),
         ),
     ];
     for (path, file) in files {
@@ -566,10 +559,7 @@ fn rewrite_executables(
                 rewrite_options,
                 target_arch,
             )?;
-            Some(Arc::new(FileObject {
-                data,
-                mode: file.mode,
-            }))
+            Some(Arc::new(FileObject::new(data, file.mode, file.owner())))
         })
         .collect();
 
@@ -872,18 +862,78 @@ fn rewrite_elf(
 // Tar archive construction
 // ---------------------------------------------------------------------------
 
+/// Numeric ownership stored in a rootfs tar header.
+#[derive(Clone, Copy)]
+pub struct Owner {
+    pub uid: u32,
+    pub gid: u32,
+}
+
+impl Owner {
+    const GUEST: Self = Self {
+        uid: 1000,
+        gid: 1000,
+    };
+    const ROOT: Self = Self { uid: 0, gid: 0 };
+}
+
 /// A regular file; hard links are several names for one shared `FileObject`.
 pub struct FileObject {
     pub data: Vec<u8>,
     /// Unix permission bits.
     pub mode: u32,
+    owner: Mutex<Owner>,
+}
+
+impl FileObject {
+    pub fn new(data: Vec<u8>, mode: u32, owner: Owner) -> Self {
+        Self {
+            data,
+            mode,
+            owner: Mutex::new(owner),
+        }
+    }
+
+    /// The owner after applying all hard-link entries for this file.
+    pub fn owner(&self) -> Owner {
+        *self.owner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// A node of a packaged filesystem.
+#[derive(Clone)]
 pub enum RootfsNode {
-    Dir { mode: u32 },
+    Dir {
+        mode: u32,
+        owner: Owner,
+    },
     File(Arc<FileObject>),
-    Symlink { target: String },
+    Symlink {
+        target: String,
+        owner: Arc<Mutex<Owner>>,
+    },
+}
+
+impl RootfsNode {
+    /// Create a symlink with ownership independent of its target.
+    pub fn symlink(target: impl Into<String>, owner: Owner) -> Self {
+        Self::Symlink {
+            target: target.into(),
+            owner: Arc::new(Mutex::new(owner)),
+        }
+    }
+
+    fn hard_link(&self, owner: Option<Owner>) -> Option<Self> {
+        let shared = match self {
+            Self::Dir { .. } => return None,
+            Self::File(file) => &file.owner,
+            Self::Symlink { owner, .. } => owner.as_ref(),
+        };
+        if let Some(owner) = owner {
+            *shared.lock().unwrap_or_else(PoisonError::into_inner) = owner;
+        }
+        Some(self.clone())
+    }
 }
 
 /// Write `nodes` as a tar for the LiteBox read-only tar filesystem.
@@ -897,17 +947,23 @@ fn build_tar(nodes: &BTreeMap<String, RootfsNode>, output: impl Write) -> anyhow
 
     for (path, node) in nodes {
         let mut header = Header::new_ustar();
-        // The default guest user owns everything.
-        header.set_uid(1000);
-        header.set_gid(1000);
+        let owner = match node {
+            RootfsNode::Dir { owner, .. } => *owner,
+            RootfsNode::Symlink { owner, .. } => {
+                *owner.lock().unwrap_or_else(PoisonError::into_inner)
+            }
+            RootfsNode::File(file) => file.owner(),
+        };
+        header.set_uid(owner.uid.into());
+        header.set_gid(owner.gid.into());
         header.set_size(0);
         let result = match node {
-            RootfsNode::Dir { mode } => {
+            RootfsNode::Dir { mode, .. } => {
                 header.set_entry_type(tar::EntryType::Directory);
                 header.set_mode(mode & 0o777);
                 append_literal(&mut builder, &mut header, path, None, &[])
             }
-            RootfsNode::Symlink { target } => {
+            RootfsNode::Symlink { target, .. } => {
                 header.set_entry_type(tar::EntryType::Symlink);
                 header.set_mode(0o777);
                 append_literal(&mut builder, &mut header, path, Some(target), &[])
@@ -1036,10 +1092,25 @@ mod tests {
     }
 
     fn file_object(data: &[u8], mode: u32) -> Arc<FileObject> {
-        Arc::new(FileObject {
-            data: data.to_vec(),
-            mode,
-        })
+        Arc::new(FileObject::new(data.to_vec(), mode, Owner::GUEST))
+    }
+
+    pub(super) fn packaged_owners(rootfs: oci::Rootfs) -> BTreeMap<String, (u64, u64)> {
+        let mut output = Vec::new();
+        build_tar(&rootfs.into_tar_nodes(), &mut output).unwrap();
+        tar::Archive::new(output.as_slice())
+            .entries()
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let mut path = String::from_utf8(entry.path_bytes().into_owned()).unwrap();
+                if matches!(path.as_str(), "./" | "/") {
+                    path = ".".into();
+                }
+                let header = entry.header();
+                (path, (header.uid().unwrap(), header.gid().unwrap()))
+            })
+            .collect()
     }
 
     fn finalize_patch_count(binary: &mut [u8]) -> usize {
@@ -1087,7 +1158,12 @@ mod tests {
         let elf = |mode| file_object(AARCH64_ELF, mode);
         let mut x86_64_elf = AARCH64_ELF.to_vec();
         x86_64_elf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
-        let (shared, kept, kept_by_alias) = (elf(0o755), elf(0o755), elf(0o755));
+        let shared = Arc::new(FileObject::new(
+            AARCH64_ELF.to_vec(),
+            0o755,
+            Owner { uid: 42, gid: 84 },
+        ));
+        let (kept, kept_by_alias) = (elf(0o755), elf(0o755));
         let unchanged = [
             ("bin/d", elf(0o644)),
             ("bin/script", file_object(b"#!/bin/sh\n", 0o755)),
@@ -1095,19 +1171,20 @@ mod tests {
         ];
         let mut rootfs = oci::Rootfs {
             nodes: [
-                ("bin", RootfsNode::Dir { mode: 0o755 }),
+                (
+                    "bin",
+                    RootfsNode::Dir {
+                        mode: 0o755,
+                        owner: Owner::GUEST,
+                    },
+                ),
                 ("bin/a", RootfsNode::File(shared.clone())),
                 ("bin/b", RootfsNode::File(shared)),
                 ("bin/c", RootfsNode::File(kept)),
                 ("bin/e", RootfsNode::File(kept_by_alias.clone())),
                 ("bin/f", RootfsNode::File(kept_by_alias)),
-                ("bin/link", RootfsNode::Symlink { target: "f".into() }),
-                (
-                    "sbin",
-                    RootfsNode::Symlink {
-                        target: "/bin".into(),
-                    },
-                ),
+                ("bin/link", RootfsNode::symlink("f", Owner::GUEST)),
+                ("sbin", RootfsNode::symlink("/bin", Owner::GUEST)),
             ]
             .into_iter()
             .chain(
@@ -1140,12 +1217,18 @@ mod tests {
         for (path, original) in &unchanged {
             assert!(Arc::ptr_eq(&file(path), original), "{path}");
         }
+        let owners = packaged_owners(rootfs);
+        assert_eq!(owners["bin/a"], (42, 84));
+        assert_eq!(owners["bin/b"], (42, 84));
     }
 
     #[test]
     fn image_files_that_cannot_be_added_are_errors() {
         let file = || RootfsNode::File(file_object(b"the image's own", 0o644));
-        let dir = || RootfsNode::Dir { mode: 0o755 };
+        let dir = || RootfsNode::Dir {
+            mode: 0o755,
+            owner: Owner::GUEST,
+        };
         for (nodes, path) in [
             (
                 [("litebox", dir()), ("litebox/config.json", file())],
@@ -1209,51 +1292,62 @@ mod tests {
         let nodes: BTreeMap<String, RootfsNode> = [
             ("a\\b".into(), RootfsNode::File(backslash_file.clone())),
             ("a\\c".into(), RootfsNode::File(backslash_file.clone())),
-            (
-                "a\\s".into(),
-                RootfsNode::Symlink {
-                    target: "a\\b".into(),
-                },
-            ),
+            ("a\\s".into(), RootfsNode::symlink("a\\b", Owner::GUEST)),
             (
                 backslash_split.clone(),
                 RootfsNode::File(backslash_file.clone()),
             ),
             (
                 backslash_long.clone(),
-                RootfsNode::Symlink {
-                    target: "../a\\b".into(),
-                },
+                RootfsNode::symlink("../a\\b", Owner::GUEST),
             ),
             ("usr/bin/b".into(), RootfsNode::File(shared.clone())),
             ("usr/bin/a".into(), RootfsNode::File(shared)),
-            ("usr".into(), RootfsNode::Dir { mode: 0o1777 }),
-            ("usr/bin".into(), RootfsNode::Dir { mode: 0o755 }),
-            (long_dir.clone(), RootfsNode::Dir { mode: 0o700 }),
+            (
+                "usr".into(),
+                RootfsNode::Dir {
+                    mode: 0o1777,
+                    owner: Owner::GUEST,
+                },
+            ),
+            (
+                "usr/bin".into(),
+                RootfsNode::Dir {
+                    mode: 0o755,
+                    owner: Owner::GUEST,
+                },
+            ),
+            (
+                long_dir.clone(),
+                RootfsNode::Dir {
+                    mode: 0o700,
+                    owner: Owner::GUEST,
+                },
+            ),
             (long_path.clone(), RootfsNode::File(long_file.clone())),
             (long_hard_link.clone(), RootfsNode::File(long_file.clone())),
             (
                 long_symlink.clone(),
-                RootfsNode::Symlink {
-                    target: long_target.clone(),
+                RootfsNode::symlink(&long_target, Owner::GUEST),
+            ),
+            (
+                split_path.clone(),
+                RootfsNode::Dir {
+                    mode: 0o755,
+                    owner: Owner::GUEST,
                 },
             ),
-            (split_path.clone(), RootfsNode::Dir { mode: 0o755 }),
             ("z".into(), RootfsNode::File(long_file)),
             (
                 "link".into(),
-                RootfsNode::Symlink {
-                    target: long_target.clone(),
-                },
+                RootfsNode::symlink(&long_target, Owner::GUEST),
             ),
         ]
         .into_iter()
         .chain(literal_targets.iter().enumerate().map(|(index, target)| {
             (
                 format!("literal{index}"),
-                RootfsNode::Symlink {
-                    target: target.clone(),
-                },
+                RootfsNode::symlink(target, Owner::GUEST),
             )
         }))
         .collect();
