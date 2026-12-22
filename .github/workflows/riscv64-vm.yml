@@ -31,15 +31,16 @@ jobs:
       (github.event.action == 'labeled' && github.event.label.name == 'riscv64-vm') ||
       (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'riscv64-vm'))
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
       RUSTFLAGS: -Dwarnings
       CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: riscv64-linux-gnu-gcc
     steps:
       - name: Check out repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Set up Rust
-        run: |
-          rustup toolchain install $(awk -F'"' '/channel/{print $2}' rust-toolchain.toml) --profile minimal --no-self-update --target riscv64gc-unknown-linux-gnu
+      - uses: ./.github/actions/setup-rust
+        with:
+          targets: riscv64gc-unknown-linux-gnu
       - name: Install RV64 cross toolchain, emulators and mmdebstrap
         # mmdebstrap runs the image's RV64 package scripts through binfmt_misc,
         # with the static emulator, which works inside the image's chroot.

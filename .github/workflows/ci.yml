@@ -19,38 +19,77 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  NEXTEST_VERSION: 0.9.152
+  # Crates that build and run on AArch64. Linux-on-Linux userland is the
+  # only configuration AArch64 supports, so the other runners (LVBS, SNP)
+  # and shims (Windows, OP-TEE) are left to the x86-64 job. This list grows
+  # as each crate gains AArch64 support, so that the PR adding that support
+  # is the PR the AArch64 jobs start covering it.
+  AARCH64_CRATES: >-
+    -p litebox
+    -p litebox_broker_core
+    -p litebox_broker_host
+    -p litebox_broker_in_process
+    -p litebox_broker_local
+    -p litebox_broker_local_userland
+    -p litebox_broker_platform_linux_userland
+    -p litebox_broker_protocol
+    -p litebox_broker_transport
+    -p litebox_broker_transport_linux_userland
+    -p litebox_broker_userland
+    -p litebox_common_linux
+    -p litebox_egress_proxy
+    -p litebox_syscall_rewriter
+    -p litebox_trampoline
+    -p litebox_packager
+    -p litebox_platform
+    -p litebox_platform_linux_userland
+    -p litebox_shim_linux
+    -p litebox_runner_linux_userland
+    -p litebox_guest_service_protocol
+    -p litebox_guest_service
+    -p litebox_containerd_shim
+  # Crates that build and run on Windows.
+  WINDOWS_CRATES: >-
+    -p litebox_common_linux
+    -p litebox_common_windows
+    -p litebox_egress_proxy
+    -p litebox_syscall_rewriter
+    -p litebox_trampoline
+    -p litebox_packager
+    -p litebox_broker_protocol
+    -p litebox_broker_transport
+    -p litebox_broker_local_userland
+    -p litebox_broker_core
+    -p litebox_broker_local
+    -p litebox_broker_host
+    -p litebox_broker_transport_windows_userland
+    -p litebox_broker_platform_windows_userland
+    -p litebox_broker_userland
+    -p litebox_platform_windows_userland
+    -p litebox_shim_linux
+    -p litebox_shim_windows
+    -p litebox_runner_linux_on_windows_userland
+    -p litebox_runner_windows_userland
+    -p litebox_containerd_shim
+    -p dev_test_support
 
 jobs:
-  build_and_test:
-    name: Build and Test
+  lint:
+    name: Lint
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       RUSTFLAGS: -Dwarnings
     steps:
       - name: Check out repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Use Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-      - name: Set up Rust
-        run: |
-          rustup toolchain install $(awk -F'"' '/channel/{print $2}' rust-toolchain.toml) --profile minimal --no-self-update --component rustfmt,clippy --target x86_64-unknown-linux-gnu,x86_64-unknown-none
-      - name: Set up Nextest
-        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+      - uses: ./.github/actions/setup-rust
         with:
-          tool: nextest@${{ env.NEXTEST_VERSION }}
-      - name: Install iperf3
-        run: |
-          sudo apt install -y iperf3
-      - name: Install diod
-        run: |
-          sudo apt install -y diod
-      - name: Install AArch64 binutils
-        run: |
-          sudo apt install -y binutils-aarch64-linux-gnu
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          shared-key: linux-x86_64-stable
+          components: rustfmt,clippy
+          targets: x86_64-unknown-linux-gnu,x86_64-unknown-none
+          cache: true
+          # Build and Test's, for the build scripts and proc macros.
+          shared-key: build_and_test
           save-if: false
       - run: ./.github/tools/github_actions_run_cargo fmt
       - run: |
@@ -74,6 +113,38 @@ jobs:
           # their directories and tested in the `test_vmm` job.
           # `litebox_runner_optee_on_linux_userland` conflicts with `litebox_runner_linux_userland` due to
           # feature unification (`optee_syscall` versus `linux_syscall`). Build it separately for now.
+      - name: Build documentation (fail on warnings)
+        env:
+          RUSTDOCFLAGS: -Dwarnings
+        run: ./.github/tools/github_actions_run_cargo doc --no-deps --all-features --document-private-items --workspace --exclude litebox_runner_lvbs --exclude litebox_runner_optee_on_qemu --exclude litebox_runner_optee_on_vm_userland --exclude litebox_runner_linux_on_vm_userland --exclude litebox_runner_vm_kernel --exclude litebox_runner_snp --exclude litebox_runner_linux_on_macos_userland --exclude litebox_runner_magnetar
+
+  build_and_test:
+    name: Build and Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: -Dwarnings
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Use Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: ./.github/actions/setup-rust
+        with:
+          targets: x86_64-unknown-linux-gnu,x86_64-unknown-none
+          nextest: true
+          cache: true
+          # Lint restores it too.
+          shared-key: build_and_test
+      - name: Install iperf3
+        run: |
+          sudo apt install -y iperf3
+      - name: Install diod
+        run: |
+          sudo apt install -y diod
+      - name: Install AArch64 binutils
+        run: |
+          sudo apt install -y binutils-aarch64-linux-gnu
       - run: |
           ./.github/tools/github_actions_run_cargo build
           ./.github/tools/github_actions_run_cargo build -p litebox_runner_optee_on_linux_userland
@@ -104,36 +175,21 @@ jobs:
           path: target/tmp
           key: ${{ steps.fixture-key.outputs.key }}
           restore-keys: ${{ steps.fixture-key.outputs.prefix }}
-      - name: Allow unprivileged user namespaces
-        # The broker's network-namespace tests need them, and Ubuntu's AppArmor
-        # restricts them by default.
-        run: |
-          if sysctl -n kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
+      - uses: ./.github/actions/userns
       - run: |
           ./.github/tools/github_actions_run_cargo nextest
           ./.github/tools/github_actions_run_cargo nextest -p litebox_runner_optee_on_linux_userland
           # Not a default member, as its platform proper only builds for Magnetar.
           ./.github/tools/github_actions_run_cargo nextest -p litebox_platform_magnetar
       - name: Test the containerd shim's root file system mounts and unprivileged user
-        # They need mount privilege, which a user namespace of its own gives, and users other than
-        # root for the broker (`LITEBOX_USER`), which `--map-auto` maps from the runner's
-        # subordinate IDs; that user searches the home directory for the broker and the runner.
+        # They need mount privilege, which a user namespace of its own gives (see the userns action).
         run: |
-          command -v newuidmap >/dev/null || sudo apt-get install -y uidmap
-          grep -q "^$(id -un):" /etc/subuid || sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$(id -un)"
-          chmod o+x "$HOME"
           unshare --map-auto --map-root-user --mount -- ./.github/tools/github_actions_run_cargo nextest -p litebox_containerd_shim --run-ignored only -E 'not test(/^(vm|ch)::/)'
       - run: |
           ./.github/tools/github_actions_run_cargo test --doc
           # We need to run `cargo test --doc` separately because doc tests
           # aren't included in nextest at the moment. See relevant discussion at
           # https://github.com/nextest-rs/nextest/issues/16
-      - name: Build documentation (fail on warnings)
-        env:
-          RUSTDOCFLAGS: -Dwarnings
-        run: ./.github/tools/github_actions_run_cargo doc --no-deps --all-features --document-private-items --workspace --exclude litebox_runner_lvbs --exclude litebox_runner_optee_on_qemu --exclude litebox_runner_optee_on_vm_userland --exclude litebox_runner_linux_on_vm_userland --exclude litebox_runner_vm_kernel --exclude litebox_runner_snp --exclude litebox_runner_linux_on_macos_userland --exclude litebox_runner_magnetar
       # Base-branch saves avoid large PR-scoped caches evicting dependency caches.
       # Save before cleanup: rust-cache's post step does not preserve these fixtures.
       - name: Save Linux test fixtures
@@ -151,68 +207,64 @@ jobs:
         # Fixtures are cached separately above; keep them out of rust-cache.
         run: rm -rf -- target/tmp
 
-  # Note: these VMM jobs share one rust-cache key; on a miss only the first job's save is kept.
-  test_vmm_qemu_linux:
-    name: Build and Test Linux on QEMU (KVM)
+  # Each run builds what it runs. They share one rust-cache key, which only the QEMU debug run
+  # saves: release builds' dependencies are left to compile on every run, to spare cache space.
+  test_vmm_linux:
+    name: Build and Test Linux on VM (${{ matrix.vmm }}, ${{ matrix.profile }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        vmm: [qemu, cloud-hypervisor]
+        profile: [debug, release]
     env:
       RUSTFLAGS: -Dwarnings
-      VHOST_DEVICE_VSOCK_VERSION: 0.3.0
     steps:
       - name: Check out repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Set up Rust
-        run: |
-          rustup toolchain install "$(awk -F'"' '/channel/{print $2}' rust-toolchain.toml)" --profile minimal --no-self-update --target x86_64-unknown-linux-gnu,x86_64-unknown-none
-      - name: Install QEMU and virtiofsd
-        # virtiofsd serves the virtiofs test's share (in /usr/libexec, not on the PATH).
-        run: |
-          if ! sudo apt-get install -y --no-install-recommends qemu-system-x86 virtiofsd; then
-            sudo timeout --kill-after=10s 90s apt-get update
-            sudo apt-get install -y --no-install-recommends qemu-system-x86 virtiofsd
-          fi
-          /usr/libexec/virtiofsd --version
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: ./.github/actions/setup-rust
         with:
-          shared-key: linux-x86_64-stable
-          save-if: ${{ github.event_name == 'push' }}
-      - name: Enable KVM
-        # GitHub-hosted x64 Linux runners support KVM, but the runner user
-        # cannot open /dev/kvm by default.
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-          ls -l /dev/kvm
-      - name: Restore vhost-device-vsock
-        id: vhost-device-vsock
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+          targets: x86_64-unknown-linux-gnu,x86_64-unknown-none
+          cache: true
+          shared-key: vm
+          save-if: ${{ github.event_name == 'push' && matrix.vmm == 'qemu' && matrix.profile == 'debug' }}
+      - uses: ./.github/actions/vm-tools
         with:
-          path: ~/vhost-device-vsock
-          key: vhost-device-vsock-${{ env.VHOST_DEVICE_VSOCK_VERSION }}-${{ runner.os }}-${{ runner.arch }}
-      - name: Install vhost-device-vsock
-        # The VM scripts' vsock device; it has no release binaries.
-        if: steps.vhost-device-vsock.outputs.cache-hit != 'true'
-        run: |
-          env -u RUSTFLAGS cargo install --locked --root ~/vhost-device-vsock \
-            vhost-device-vsock --version "$VHOST_DEVICE_VSOCK_VERSION"
-      - name: Put vhost-device-vsock on the PATH
-        run: echo "$HOME/vhost-device-vsock/bin" >> "$GITHUB_PATH"
+          qemu: ${{ matrix.vmm == 'qemu' }}
+          cloud-hypervisor: ${{ matrix.vmm == 'cloud-hypervisor' }}
+      - uses: ./.github/actions/enable-kvm
       - name: Run static and dynamic Linux programs in a QEMU VM with stacked runners on 2 CPUs with RAM above 4 GiB (KVM)
+        if: matrix.vmm == 'qemu' && matrix.profile == 'debug'
         run: |
           VM_MEM=6G VM_CPUS=2 QEMU_ACCEL=kvm CARGO_BUILD="$PWD/.github/tools/github_actions_run_cargo build" \
             ./dev_tools/run_linux_on_vm_userland.sh
       - name: Run threaded Linux programs in a QEMU VM with stacked runners on 4 CPUs, release (KVM)
+        if: matrix.vmm == 'qemu' && matrix.profile == 'release'
         run: |
           VM_CPUS=4 QEMU_ACCEL=kvm CARGO_BUILD="$PWD/.github/tools/github_actions_run_cargo build" \
             ./dev_tools/run_linux_on_vm_userland.sh -r -t smp -t sched -t fork -t pthread
-      - name: Save vhost-device-vsock
-        if: github.event_name != 'merge_group' && steps.vhost-device-vsock.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/vhost-device-vsock
-          key: ${{ steps.vhost-device-vsock.outputs.cache-primary-key }}
+      - name: Run Linux programs, with the userland runner's C tests, and OP-TEE TAs in a Cloud Hypervisor VM with stacked runners on 2 CPUs
+        if: matrix.vmm == 'cloud-hypervisor' && matrix.profile == 'debug'
+        # TIMEOUT: the hosted test's one boot takes some 70s.
+        run: |
+          export VMM=cloud-hypervisor VM_CPUS=2 CARGO_BUILD="$PWD/.github/tools/github_actions_run_cargo build"
+          TIMEOUT=300 VM_MEM=6G ./dev_tools/run_linux_on_vm_userland.sh \
+            -t pid1 -t smp -t highmem -t console_flood -t net -t vsock_hybrid -t virtiofs \
+            -t hosted -t hosted_dedicated -t hosted_init
+          ./dev_tools/run_optee_on_vm_userland.sh -t hello-ta
+      - name: Run the userland runner's C tests that are not gated on in a Cloud Hypervisor VM
+        if: matrix.vmm == 'cloud-hypervisor' && matrix.profile == 'debug'
+        # New tests the VM may not support yet: reported, never failing the job.
+        continue-on-error: true
+        run: |
+          VMM=cloud-hypervisor VM_CPUS=2 CARGO_BUILD="$PWD/.github/tools/github_actions_run_cargo build" \
+            ./dev_tools/run_linux_on_vm_userland.sh -t hosted_unlisted
+      - name: Run SMP Linux programs in a Cloud Hypervisor VM with stacked runners on 4 CPUs, release
+        if: matrix.vmm == 'cloud-hypervisor' && matrix.profile == 'release'
+        run: |
+          VMM=cloud-hypervisor VM_CPUS=4 CARGO_BUILD="$PWD/.github/tools/github_actions_run_cargo build" \
+            ./dev_tools/run_linux_on_vm_userland.sh -r -t smp
 
   test_vmm_optee_and_shim:
     name: Build and Test OP-TEE and containerd shim on VMMs (KVM)
@@ -220,83 +272,23 @@ jobs:
     timeout-minutes: 30
     env:
       RUSTFLAGS: -Dwarnings
-      VHOST_DEVICE_VSOCK_VERSION: 0.3.0
-      CLOUD_HYPERVISOR_VERSION: v54.1
-      CLOUD_HYPERVISOR_SHA256: f9ffb9646783233d1f0fb09e77db1fca66499d1041e63bc011b90683c0d49933
-      PASST_VERSION: 2026_10_02.cba3570
-      PASST_COMMIT: cba357068dc586e7540971eb40bb56c5e62c4de1
     steps:
       - name: Check out repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Set up Rust
-        run: |
-          rustup toolchain install "$(awk -F'"' '/channel/{print $2}' rust-toolchain.toml)" --profile minimal --no-self-update --target x86_64-unknown-linux-gnu,x86_64-unknown-none
-      - name: Set up Nextest
-        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+      - uses: ./.github/actions/setup-rust
         with:
-          tool: nextest@${{ env.NEXTEST_VERSION }}
-      - name: Install QEMU, virtiofsd and shim test dependencies
-        run: |
-          packages=(qemu-system-x86 virtiofsd)
-          command -v newuidmap >/dev/null || packages+=(uidmap)
-          if ! sudo apt-get install -y --no-install-recommends "${packages[@]}"; then
-            sudo timeout --kill-after=10s 90s apt-get update
-            sudo apt-get install -y --no-install-recommends "${packages[@]}"
-          fi
-          /usr/libexec/virtiofsd --version
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+          targets: x86_64-unknown-linux-gnu,x86_64-unknown-none
+          nextest: true
+          cache: true
+          # test_vmm_linux's.
+          shared-key: vm
+          save-if: false
+      - uses: ./.github/actions/vm-tools
         with:
-          shared-key: linux-x86_64-stable
-          save-if: ${{ github.event_name == 'push' }}
-      - name: Enable KVM
-        # GitHub-hosted x64 Linux runners support KVM, but the runner user
-        # cannot open /dev/kvm by default.
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-          ls -l /dev/kvm
-      - name: Restore vhost-device-vsock
-        id: vhost-device-vsock
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/vhost-device-vsock
-          key: vhost-device-vsock-${{ env.VHOST_DEVICE_VSOCK_VERSION }}-${{ runner.os }}-${{ runner.arch }}
-      - name: Install vhost-device-vsock
-        # The VM scripts' vsock device; it has no release binaries.
-        if: steps.vhost-device-vsock.outputs.cache-hit != 'true'
-        run: |
-          env -u RUSTFLAGS cargo install --locked --root ~/vhost-device-vsock \
-            vhost-device-vsock --version "$VHOST_DEVICE_VSOCK_VERSION"
-      - name: Put vhost-device-vsock on the PATH
-        run: echo "$HOME/vhost-device-vsock/bin" >> "$GITHUB_PATH"
-      - name: Install Cloud Hypervisor
-        run: |
-          mkdir -p ~/cloud-hypervisor
-          curl -fsSL --retry 3 -o ~/cloud-hypervisor/cloud-hypervisor \
-            "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/$CLOUD_HYPERVISOR_VERSION/cloud-hypervisor-static"
-          echo "$CLOUD_HYPERVISOR_SHA256  $HOME/cloud-hypervisor/cloud-hypervisor" | sha256sum -c -
-          chmod +x ~/cloud-hypervisor/cloud-hypervisor
-          echo "$HOME/cloud-hypervisor" >> "$GITHUB_PATH"
-      - name: Restore passt
-        id: passt
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/passt/passt
-            ~/passt/passt.avx2
-          key: passt-${{ env.PASST_COMMIT }}-${{ runner.os }}-${{ runner.arch }}
-      - name: Install passt
-        # Cloud Hypervisor's network device.
-        if: steps.passt.outputs.cache-hit != 'true'
-        run: |
-          git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$PASST_VERSION" \
-            https://passt.top/passt ~/passt
-          test "$(git -C ~/passt rev-parse HEAD)" = "$PASST_COMMIT"
-          # passt runs passt.avx2 where it can.
-          make -C ~/passt passt passt.avx2
-      - name: Put passt on the PATH
-        run: echo "$HOME/passt" >> "$GITHUB_PATH"
+          qemu: true
+          cloud-hypervisor: true
+          shim-tests: true
+      - uses: ./.github/actions/enable-kvm
       - name: Run OP-TEE TAs in a QEMU VM (KVM)
         # Also builds the runner.
         run: |
@@ -312,19 +304,11 @@ jobs:
         run: |
           QEMU_ACCEL=kvm CARGO_BUILD="$PWD/.github/tools/github_actions_run_cargo build" \
             ./dev_tools/run_optee_on_vm_userland.sh -u -t concurrent-sessions -t ta-death -t hello-ta
-      - name: Allow unprivileged user namespaces
-        # For the containerd shim's privileged tests; Ubuntu's AppArmor restricts them.
-        run: |
-          if sysctl -n kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
+      - uses: ./.github/actions/userns
       - name: Test the containerd shim on the VM backends, QEMU and Cloud Hypervisor (KVM)
         # The privileged ones run under `unshare`, as in the build job.
         run: |
           ./.github/tools/github_actions_run_cargo nextest -p litebox_containerd_shim --run-ignored only -E 'test(/^(vm|ch)::/) and not test(/with_mount_privilege|with_litebox_user|as_root_/)'
-          command -v newuidmap >/dev/null || sudo apt-get install -y uidmap
-          grep -q "^$(id -un):" /etc/subuid || sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$(id -un)"
-          chmod o+x "$HOME"
           unshare --map-auto --map-root-user --mount -- ./.github/tools/github_actions_run_cargo nextest -p litebox_containerd_shim --run-ignored only -E 'test(/^(vm|ch)::(with_mount_privilege|with_litebox_user|as_root_)/)'
       - name: Run OP-TEE TAs in a QEMU VM with stacked runners on 2 CPUs (KVM)
         run: |
@@ -334,84 +318,11 @@ jobs:
         run: |
           VM_CPUS=2 QEMU_ACCEL=kvm CARGO_BUILD="$PWD/.github/tools/github_actions_run_cargo build" \
             ./dev_tools/run_optee_on_vm_userland.sh -u -t concurrent-sessions -t ta-death -t hello-ta
-      - name: Save vhost-device-vsock
-        if: github.event_name != 'merge_group' && steps.vhost-device-vsock.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/vhost-device-vsock
-          key: ${{ steps.vhost-device-vsock.outputs.cache-primary-key }}
-      - name: Save passt
-        if: github.event_name != 'merge_group' && steps.passt.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/passt/passt
-            ~/passt/passt.avx2
-          key: ${{ steps.passt.outputs.cache-primary-key }}
-
-  test_vmm_cloud_hypervisor:
-    name: Build and Test on Cloud Hypervisor (KVM)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      RUSTFLAGS: -Dwarnings
-      CLOUD_HYPERVISOR_VERSION: v54.1
-      CLOUD_HYPERVISOR_SHA256: f9ffb9646783233d1f0fb09e77db1fca66499d1041e63bc011b90683c0d49933
-    steps:
-      - name: Check out repo
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Set up Rust
-        run: |
-          rustup toolchain install "$(awk -F'"' '/channel/{print $2}' rust-toolchain.toml)" --profile minimal --no-self-update --target x86_64-unknown-linux-gnu,x86_64-unknown-none
-      - name: Install virtiofsd
-        run: |
-          if ! sudo apt-get install -y --no-install-recommends virtiofsd; then
-            sudo timeout --kill-after=10s 90s apt-get update
-            sudo apt-get install -y --no-install-recommends virtiofsd
-          fi
-          /usr/libexec/virtiofsd --version
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          shared-key: linux-x86_64-stable
-          save-if: ${{ github.event_name == 'push' }}
-      - name: Enable KVM
-        # GitHub-hosted x64 Linux runners support KVM, but the runner user
-        # cannot open /dev/kvm by default.
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-          ls -l /dev/kvm
-      - name: Install Cloud Hypervisor
-        run: |
-          mkdir -p ~/cloud-hypervisor
-          curl -fsSL --retry 3 -o ~/cloud-hypervisor/cloud-hypervisor \
-            "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/$CLOUD_HYPERVISOR_VERSION/cloud-hypervisor-static"
-          echo "$CLOUD_HYPERVISOR_SHA256  $HOME/cloud-hypervisor/cloud-hypervisor" | sha256sum -c -
-          chmod +x ~/cloud-hypervisor/cloud-hypervisor
-          echo "$HOME/cloud-hypervisor" >> "$GITHUB_PATH"
-      - name: Run Linux programs, with the userland runner's C tests, and OP-TEE TAs in a Cloud Hypervisor VM with stacked runners on 2 CPUs
-        # TIMEOUT: the hosted test's one boot takes some 70s.
-        run: |
-          export VMM=cloud-hypervisor VM_CPUS=2 CARGO_BUILD="$PWD/.github/tools/github_actions_run_cargo build"
-          TIMEOUT=300 VM_MEM=6G ./dev_tools/run_linux_on_vm_userland.sh \
-            -t pid1 -t smp -t highmem -t console_flood -t net -t vsock_hybrid -t virtiofs \
-            -t hosted -t hosted_dedicated -t hosted_init
-          ./dev_tools/run_optee_on_vm_userland.sh -t hello-ta
-      - name: Run the userland runner's C tests that are not gated on in a Cloud Hypervisor VM
-        # New tests the VM may not support yet: reported, never failing the job.
-        continue-on-error: true
-        run: |
-          VMM=cloud-hypervisor VM_CPUS=2 CARGO_BUILD="$PWD/.github/tools/github_actions_run_cargo build" \
-            ./dev_tools/run_linux_on_vm_userland.sh -t hosted_unlisted
-      - name: Run SMP Linux programs in a Cloud Hypervisor VM with stacked runners on 4 CPUs, release
-        run: |
-          VMM=cloud-hypervisor VM_CPUS=4 CARGO_BUILD="$PWD/.github/tools/github_actions_run_cargo build" \
-            ./dev_tools/run_linux_on_vm_userland.sh -r -t smp
 
   build_and_test_riscv64:
     name: Build and Test (RV64 Linux, QEMU user mode)
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
       RUSTFLAGS: -Dwarnings
       CARGO_BUILD_TARGET: riscv64gc-unknown-linux-gnu
@@ -448,13 +359,12 @@ jobs:
     steps:
       - name: Check out repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Set up Rust
-        run: |
-          rustup toolchain install $(awk -F'"' '/channel/{print $2}' rust-toolchain.toml) --profile minimal --no-self-update --component clippy --target "$CARGO_BUILD_TARGET"
-      - name: Set up Nextest
-        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+      - uses: ./.github/actions/setup-rust
         with:
-          tool: nextest@${{ env.NEXTEST_VERSION }}
+          components: clippy
+          targets: ${{ env.CARGO_BUILD_TARGET }}
+          nextest: true
+          cache: true
       - name: Install RV64 cross toolchain and emulator
         run: |
           sudo apt-get update -qq
@@ -462,17 +372,8 @@ jobs:
       - name: Install diod
         run: |
           sudo apt install -y diod
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          save-if: ${{ github.event_name == 'push' }}
       - run: ./.github/tools/github_actions_run_cargo clippy --all-targets --all-features $RISCV64_CRATES
-      - name: Allow unprivileged user namespaces
-        # The broker's network-namespace tests need them, and Ubuntu's AppArmor
-        # restricts them by default.
-        run: |
-          if sysctl -n kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
+      - uses: ./.github/actions/userns
       # QEMU user mode can't run some tests, which run in an RV64 VM instead (`riscv64-vm.yml`):
       # - It doesn't emulate seccomp (`prctl(PR_SET_SECCOMP)` fails with `EINVAL`, `seccomp` with
       #   `ENOSYS`): so not the runner's tests, the platform's tests that install a filter, or the
@@ -501,37 +402,9 @@ jobs:
   build_and_test_arm64:
     name: Build and Test (AArch64)
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
     env:
       RUSTFLAGS: -Dwarnings
-      # Crates that build and run on AArch64. Linux-on-Linux userland is the
-      # only configuration AArch64 supports, so the other runners (LVBS, SNP)
-      # and shims (Windows, OP-TEE) are left to the x86-64 job. This list grows
-      # as each crate gains AArch64 support, so that the PR adding that support
-      # is the PR this job starts covering it.
-      AARCH64_CRATES: >-
-        -p litebox
-        -p litebox_broker_core
-        -p litebox_broker_host
-        -p litebox_broker_in_process
-        -p litebox_broker_local
-        -p litebox_broker_local_userland
-        -p litebox_broker_platform_linux_userland
-        -p litebox_broker_protocol
-        -p litebox_broker_transport
-        -p litebox_broker_transport_linux_userland
-        -p litebox_broker_userland
-        -p litebox_common_linux
-        -p litebox_egress_proxy
-        -p litebox_syscall_rewriter
-        -p litebox_trampoline
-        -p litebox_packager
-        -p litebox_platform
-        -p litebox_platform_linux_userland
-        -p litebox_shim_linux
-        -p litebox_runner_linux_userland
-        -p litebox_guest_service_protocol
-        -p litebox_guest_service
-        -p litebox_containerd_shim
       # Non-default features shared by the explicit TP configurations. The
       # x18 and PACGA modes are mutually exclusive on Linux AArch64.
       # Keep in sync with non-mode features of AARCH64_CRATES.
@@ -539,22 +412,20 @@ jobs:
     steps:
       - name: Check out repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Set up Rust
-        run: |
-          rustup toolchain install $(awk -F'"' '/channel/{print $2}' rust-toolchain.toml) --profile minimal --no-self-update --component rustfmt,clippy --target aarch64-unknown-none
-      - name: Set up Nextest
-        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+      - uses: ./.github/actions/setup-rust
         with:
-          tool: nextest@${{ env.NEXTEST_VERSION }}
+          components: clippy
+          targets: aarch64-unknown-none
+          nextest: true
+          cache: true
+          # test_arm64_fork_and_pacga restores it too.
+          shared-key: build_and_test_arm64
       - name: Install iperf3
         run: |
           sudo apt install -y iperf3
       - name: Install diod
         run: |
           sudo apt install -y diod
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          save-if: ${{ github.event_name == 'push' }}
       - name: Restore custom out directories
         id: custom-out-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -562,7 +433,6 @@ jobs:
           path: |
             target/*/build/litebox_runner_linux_userland-*/out
           key: custom-out-${{ runner.os }}-${{ github.job }}-${{ hashFiles('**/Cargo.lock') }}-${{ hashFiles('**/litebox_syscall_rewriter/**/*.rs', '**/litebox_trampoline/**/*.rs') }}
-      - run: ./.github/tools/github_actions_run_cargo fmt
       - run: |
           ./.github/tools/github_actions_run_cargo clippy --all-targets $AARCH64_CRATES --features $AARCH64_COMMON_FEATURES,litebox_broker_userland/aarch64_virtualize_x18
           ./.github/tools/github_actions_run_cargo clippy --all-targets $AARCH64_CRATES --features $AARCH64_COMMON_FEATURES,litebox_broker_userland/aarch64_pacga
@@ -575,37 +445,12 @@ jobs:
         run: |
           ./.github/tools/github_actions_run_cargo build -p litebox_guest_service --target aarch64-unknown-linux-gnu --target-dir target/static-guest-service
           file target/static-guest-service/aarch64-unknown-linux-gnu/debug/litebox-guest-service | grep -E 'static-pie linked|statically linked'
-      - name: Allow unprivileged user namespaces
-        # The broker's network-namespace tests need them, and Ubuntu's AppArmor
-        # restricts them by default.
-        run: |
-          if sysctl -n kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
+      - uses: ./.github/actions/userns
       - run: ./.github/tools/github_actions_run_cargo nextest $AARCH64_CRATES
       - name: Test the containerd shim's root file system mounts and unprivileged user
-        # As in the x86-64 job: they need mount privilege, which a user namespace of its own gives,
-        # and users other than root for the broker (`LITEBOX_USER`), which `--map-auto` maps from
-        # the runner's subordinate IDs; that user searches the home directory for the broker and
-        # the runner.
+        # As in the x86-64 job.
         run: |
-          command -v newuidmap >/dev/null || sudo apt-get install -y uidmap
-          grep -q "^$(id -un):" /etc/subuid || sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$(id -un)"
-          chmod o+x "$HOME"
           unshare --map-auto --map-root-user --mount -- ./.github/tools/github_actions_run_cargo nextest -p litebox_containerd_shim --run-ignored only -E 'not test(/^(vm|ch)::/)'
-      - name: Test AArch64 copy-based fork
-        # Forces copy-based fork, which refuses to fork a process with shared mappings.
-        # Native runs don't use LiteBox's fork.
-        env:
-          LITEBOX_DISABLE_NATIVE_FORK: "1"
-        run: |
-          ./.github/tools/github_actions_run_cargo nextest -p litebox_runner_linux_userland --features litebox_runner_linux_userland/aarch64_copy_based_fork -E '(binary(run) and test(/fork|hwcaps/) and not test(/^deep_fork|^forked_children_share_futexes|^test_native::|::(sigtimedwait_fork_parent|fork_after_leader_exit)$/)) or (binary(rewritten_guests) and test(sve))'
-      - name: Test AArch64 native TP (PACGA)
-        run: |
-          ./.github/tools/github_actions_run_cargo nextest -p litebox_syscall_rewriter -p litebox_trampoline -p litebox_platform_linux_userland -p litebox_shim_linux --features litebox_platform_linux_userland/aarch64_pacga,litebox_shim_linux/aarch64_pacga
-          # In-process runner tests need a matching native-TP broker.
-          ./.github/tools/github_actions_run_cargo build -p litebox_broker_userland --features litebox_broker_userland/aarch64_pacga
-          ./.github/tools/github_actions_run_cargo nextest -p litebox_runner_linux_userland --features litebox_runner_linux_userland/aarch64_pacga -E '(binary(run) and not test(/^test_native::/)) or binary(rewritten_guests)'
       # Nextest does not run doctests.
       - run: |
           ./.github/tools/github_actions_run_cargo test --doc $AARCH64_CRATES
@@ -623,9 +468,48 @@ jobs:
             target/*/build/litebox_runner_linux_userland-*/out
           key: ${{ steps.custom-out-cache.outputs.cache-primary-key }}
 
+  test_arm64_fork_and_pacga:
+    name: Test AArch64 copy-based fork and PACGA
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: -Dwarnings
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-rust
+        with:
+          targets: aarch64-unknown-none
+          nextest: true
+          cache: true
+          # build_and_test_arm64's.
+          shared-key: build_and_test_arm64
+          save-if: false
+      - name: Install iperf3
+        run: |
+          sudo apt install -y iperf3
+      # The runner's tests run the broker and the egress proxy that the workspace build puts beside
+      # the runner.
+      - run: ./.github/tools/github_actions_run_cargo build $AARCH64_CRATES
+      - uses: ./.github/actions/userns
+      - name: Test AArch64 copy-based fork
+        # Forces copy-based fork, which refuses to fork a process with shared mappings.
+        # Native runs don't use LiteBox's fork.
+        env:
+          LITEBOX_DISABLE_NATIVE_FORK: "1"
+        run: |
+          ./.github/tools/github_actions_run_cargo nextest -p litebox_runner_linux_userland --features litebox_runner_linux_userland/aarch64_copy_based_fork -E '(binary(run) and test(/fork|hwcaps/) and not test(/^deep_fork|^forked_children_share_futexes|^test_native::|::(sigtimedwait_fork_parent|fork_after_leader_exit)$/)) or (binary(rewritten_guests) and test(sve))'
+      - name: Test AArch64 native TP (PACGA)
+        run: |
+          ./.github/tools/github_actions_run_cargo nextest -p litebox_syscall_rewriter -p litebox_trampoline -p litebox_platform_linux_userland -p litebox_shim_linux --features litebox_platform_linux_userland/aarch64_pacga,litebox_shim_linux/aarch64_pacga
+          # In-process runner tests need a matching native-TP broker.
+          ./.github/tools/github_actions_run_cargo build -p litebox_broker_userland --features litebox_broker_userland/aarch64_pacga
+          ./.github/tools/github_actions_run_cargo nextest -p litebox_runner_linux_userland --features litebox_runner_linux_userland/aarch64_pacga -E '(binary(run) and not test(/^test_native::/)) or binary(rewritten_guests)'
+
   build_macos_guests:
     name: Build Linux C guests for macOS tests
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: bash .github/tools/build_macos_guests.sh "$RUNNER_TEMP/macos-guests"
@@ -642,6 +526,7 @@ jobs:
     # Fail the required macOS check rather than skipping it if the guest build fails.
     if: ${{ !cancelled() }}
     runs-on: xcode-27
+    timeout-minutes: 30
     env:
       RUSTFLAGS: -Dwarnings
       MACOS_AARCH64_CRATES: >-
@@ -664,17 +549,11 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Verify AArch64 host
         run: test "$(uname -m)" = arm64
-      - name: Set up Rust
-        run: |
-          rustup toolchain install $(awk -F'"' '/channel/{print $2}' rust-toolchain.toml) --profile minimal --no-self-update --component rustfmt,clippy
-      - name: Set up Nextest
-        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+      - uses: ./.github/actions/setup-rust
         with:
-          tool: nextest@${{ env.NEXTEST_VERSION }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          save-if: ${{ github.event_name == 'push' }}
-      - run: ./.github/tools/github_actions_run_cargo fmt
+          components: clippy
+          nextest: true
+          cache: true
       - run: ./.github/tools/github_actions_run_cargo clippy --all-targets --all-features $MACOS_AARCH64_CRATES
       - run: ./.github/tools/github_actions_run_cargo build $MACOS_AARCH64_CRATES
       - run: ./.github/tools/github_actions_run_cargo nextest $MACOS_AARCH64_CRATES
@@ -704,6 +583,7 @@ jobs:
   build_and_test_lvbs:
     name: Build and Test LVBS
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       RUSTFLAGS: -Dwarnings
     steps:
@@ -719,22 +599,15 @@ jobs:
       #
       # Version alignment: The nightly version should match the stable version (e.g., stable
       # 1.100.x -> nightly 1.100.x). Use `rustc +nightly-YYYY-MM-DD --version` to find a date.
-      - name: Set up Rust
-        run: |
-          RUST_CHANNEL=$(awk -F'"' '/channel/{print $2}' litebox_runner_lvbs/rust-toolchain.toml)
-          rustup toolchain install ${RUST_CHANNEL} --profile minimal --no-self-update --component rustfmt,clippy --target x86_64-unknown-none
-          rustup component add rust-src --toolchain ${RUST_CHANNEL}-x86_64-unknown-linux-gnu
-          rustup default ${RUST_CHANNEL}
-          rustup override set ${RUST_CHANNEL}
-          rustup show
-      - name: Set up Nextest
-        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+      - uses: ./.github/actions/setup-rust
         with:
-          tool: nextest@${{ env.NEXTEST_VERSION }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
+          toolchain-file: litebox_runner_lvbs/rust-toolchain.toml
+          components: rustfmt,clippy,rust-src
+          targets: x86_64-unknown-none
+          set-default: true
+          nextest: true
+          cache: true
           shared-key: nightly-bare-metal
-          save-if: ${{ github.event_name == 'push' }}
       - name: Restore custom out directories
         id: custom-out-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -769,6 +642,7 @@ jobs:
   build_windows_guests:
     name: Build Linux C guests for Windows tests
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: bash .github/tools/build_windows_guests.sh "$RUNNER_TEMP/windows-guests"
@@ -786,33 +660,10 @@ jobs:
     # Fail the required Windows check rather than skipping it if the guest build fails.
     if: ${{ !cancelled() }}
     runs-on: windows-latest
+    timeout-minutes: 30
     env:
       RUSTFLAGS: -Dwarnings
       RUSTDOCFLAGS: -Dwarnings
-      # Crates that build and run on Windows.
-      WINDOWS_CRATES: >-
-        -p litebox_common_linux
-        -p litebox_common_windows
-        -p litebox_egress_proxy
-        -p litebox_syscall_rewriter
-        -p litebox_trampoline
-        -p litebox_packager
-        -p litebox_broker_protocol
-        -p litebox_broker_transport
-        -p litebox_broker_local_userland
-        -p litebox_broker_core
-        -p litebox_broker_local
-        -p litebox_broker_host
-        -p litebox_broker_transport_windows_userland
-        -p litebox_broker_platform_windows_userland
-        -p litebox_broker_userland
-        -p litebox_platform_windows_userland
-        -p litebox_shim_linux
-        -p litebox_shim_windows
-        -p litebox_runner_linux_on_windows_userland
-        -p litebox_runner_windows_userland
-        -p litebox_containerd_shim
-        -p dev_test_support
     steps:
       - name: Check Linux guest build result
         if: needs.build_windows_guests.result != 'success'
@@ -826,17 +677,13 @@ jobs:
         with:
           python-version: '3.12'
           architecture: x64
-      - name: Set up Rust
-        run: |
-          rustup toolchain install $(awk -F'"' '/channel/{print $2}' rust-toolchain.toml) --profile minimal --no-self-update --component rustfmt,clippy --target x86_64-pc-windows-msvc,x86_64-unknown-none,x86_64-unknown-linux-musl
-      - name: Set up Nextest
-        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+      - uses: ./.github/actions/setup-rust
         with:
-          tool: nextest@${{ env.NEXTEST_VERSION }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          save-if: ${{ github.event_name == 'push' }}
-      - run: cargo clippy --locked --verbose --all-targets --all-features ($env:WINDOWS_CRATES -split ' ')
+          targets: x86_64-pc-windows-msvc,x86_64-unknown-none,x86_64-unknown-linux-musl
+          nextest: true
+          cache: true
+          # lint_windows restores it too.
+          shared-key: build_and_test_windows
       - run: cargo build --locked --verbose ($env:WINDOWS_CRATES -split ' ')
       - name: Identify Windows OCI test fixtures
         id: fixture-key
@@ -888,8 +735,6 @@ jobs:
           # We need to run `cargo test --doc` separately because doc tests
           # aren't included in nextest at the moment. See relevant discussion at
           # https://github.com/nextest-rs/nextest/issues/16
-      - name: Build documentation (fail on warnings)
-        run: cargo doc --locked --verbose --no-deps --all-features --document-private-items ($env:WINDOWS_CRATES -split ' ')
       # Save before rust-cache's post step, and avoid large PR-scoped caches.
       - name: Save Windows OCI test fixtures
         if: >-
@@ -908,24 +753,44 @@ jobs:
         run: |
           Remove-Item -Recurse -Force -ErrorAction SilentlyContinue target/tmp/windows_python_rewriter, target/tmp/windows_node_rewriter
 
+  lint_windows:
+    name: Lint Windows
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: -Dwarnings
+      RUSTDOCFLAGS: -Dwarnings
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-rust
+        with:
+          components: clippy
+          targets: x86_64-pc-windows-msvc,x86_64-unknown-none,x86_64-unknown-linux-musl
+          cache: true
+          # build_and_test_windows's, for the build scripts and proc macros.
+          shared-key: build_and_test_windows
+          save-if: false
+      - run: cargo clippy --locked --verbose --all-targets --all-features ($env:WINDOWS_CRATES -split ' ')
+      - name: Build documentation (fail on warnings)
+        run: cargo doc --locked --verbose --no-deps --all-features --document-private-items ($env:WINDOWS_CRATES -split ' ')
+
   build_and_test_snp:
     name: Build and Test SNP
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       RUSTFLAGS: -Dwarnings
     steps:
       - name: Check out repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Set up Rust
-        run: |
-          RUST_CHANNEL=$(awk -F'"' '/channel/{print $2}' litebox_runner_snp/rust-toolchain.toml)
-          rustup toolchain install ${RUST_CHANNEL} --profile minimal --no-self-update --component rustfmt,clippy --target x86_64-unknown-none
-          rustup component add rust-src --toolchain ${RUST_CHANNEL}-x86_64-unknown-linux-gnu
-          rustup default ${RUST_CHANNEL}
-          rustup override set ${RUST_CHANNEL}
-          rustup show
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: ./.github/actions/setup-rust
         with:
+          toolchain-file: litebox_runner_snp/rust-toolchain.toml
+          components: rustfmt,clippy,rust-src
+          targets: x86_64-unknown-none
+          set-default: true
+          cache: true
           shared-key: nightly-bare-metal
           save-if: false
       - run: ./.github/tools/github_actions_run_cargo clippy -Zjson-target-spec --all-features --target litebox_runner_snp/target.json --manifest-path=litebox_runner_snp/Cargo.toml -Zbuild-std=core,compiler_builtins,alloc
@@ -937,6 +802,7 @@ jobs:
   build_magnetar:
     name: Build Magnetar
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       RUSTFLAGS: -Dwarnings
     steps:
@@ -946,10 +812,11 @@ jobs:
       # `-Z build-std`, and thus the runner's pinned nightly toolchain, while the host tools that
       # build the sample program and link the image build with the workspace's toolchain.
       # Running the image needs the private Magnetar repository, so CI only builds and checks it.
-      - name: Set up Rust
-        run: |
-          rustup toolchain install $(awk -F'"' '/channel/{print $2}' rust-toolchain.toml) --profile minimal --no-self-update
-          rustup toolchain install $(awk -F'"' '/channel/{print $2}' litebox_runner_magnetar/rust-toolchain.toml) --profile minimal --no-self-update --component clippy,rust-src
+      - uses: ./.github/actions/setup-rust
+      - uses: ./.github/actions/setup-rust
+        with:
+          toolchain-file: litebox_runner_magnetar/rust-toolchain.toml
+          components: clippy,rust-src
       - name: Build the image with its sample program
         run: ./dev_tools/build_magnetar_hello.sh
       - name: Check the image's crates on the Magnetar target
@@ -963,12 +830,13 @@ jobs:
   confirm_no_std:
     name: Confirm no_std
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Check out repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Set up Rust
-        run: |
-          rustup toolchain install $(awk -F'"' '/channel/{print $2}' rust-toolchain.toml) --profile minimal --no-self-update --target x86_64-unknown-none
+      - uses: ./.github/actions/setup-rust
+        with:
+          targets: x86_64-unknown-none
       - name: Confirm that we haven't accidentally pulled in std into LiteBox
         run: |
           # Essentially, we run a build on a target that simply does NOT have
@@ -1164,9 +1032,8 @@ jobs:
     # Wait for the cache writers, including the rust-cache post steps.
     needs:
       - build_and_test
-      - test_vmm_qemu_linux
+      - test_vmm_linux
       - test_vmm_optee_and_shim
-      - test_vmm_cloud_hypervisor
       - build_and_test_riscv64
       - build_and_test_arm64
       - build_and_test_macos_arm64
@@ -1174,6 +1041,7 @@ jobs:
       - build_and_test_windows
     if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/ulitebox' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     continue-on-error: true
     permissions:
       actions: write
@@ -1185,7 +1053,7 @@ jobs:
           # Keep the rust-cache job/shared key, platform and environment hash;
           # only its final lock/manifest hash is superseded.
           KEY_PATTERNS: |
-            ^(?<prefix>v0-rust-(?:linux-x86_64-stable|nightly-bare-metal|build_and_test_riscv64)-Linux-x64-[0-9a-f]{8}-)[0-9a-f]{8}$
+            ^(?<prefix>v0-rust-(?:build_and_test|vm|nightly-bare-metal|build_and_test_riscv64)-Linux-x64-[0-9a-f]{8}-)[0-9a-f]{8}$
             ^(?<prefix>v0-rust-build_and_test_arm64-Linux-arm64-[0-9a-f]{8}-)[0-9a-f]{8}$
             ^(?<prefix>v0-rust-build_and_test_macos_arm64-Darwin-arm64-[0-9a-f]{8}-)[0-9a-f]{8}$
             ^(?<prefix>v0-rust-build_and_test_windows-Windows_NT-x64-[0-9a-f]{8}-)[0-9a-f]{8}$

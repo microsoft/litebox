@@ -1,0 +1,23 @@
+name: Set up user namespaces
+description: Let tests create user namespaces and map subordinate IDs into them.
+
+runs:
+  using: composite
+  steps:
+    - name: Allow unprivileged user namespaces
+      # The broker's network-namespace tests and the containerd shim's privileged tests need them,
+      # and Ubuntu's AppArmor restricts them by default.
+      shell: bash
+      run: |
+        if sysctl -n kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+        fi
+    - name: Map subordinate IDs for the containerd shim's tests
+      # Its privileged tests run under `unshare --map-auto`, which maps the runner's subordinate IDs
+      # for users other than root for the broker (`LITEBOX_USER`); that user searches the home
+      # directory for the broker and the runner.
+      shell: bash
+      run: |
+        command -v newuidmap >/dev/null || sudo apt-get install -y uidmap
+        grep -q "^$(id -un):" /etc/subuid || sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$(id -un)"
+        chmod o+x "$HOME"

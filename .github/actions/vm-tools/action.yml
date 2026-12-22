@@ -1,0 +1,122 @@
+name: Set up VM tools
+description: >-
+  Install virtiofsd and the other host programs the VM scripts in dev_tools need, caching those
+  built from source.
+
+inputs:
+  qemu:
+    description: Install QEMU and vhost-device-vsock, its vsock device.
+    default: 'false'
+  cloud-hypervisor:
+    description: Install Cloud Hypervisor.
+    default: 'false'
+  shim-tests:
+    description: >-
+      Also install what the containerd shim's VM tests need: uidmap, and passt, Cloud
+      Hypervisor's network device.
+    default: 'false'
+  # Pins that cache keys use.
+  vhost-device-vsock-version:
+    description: The pinned vhost-device-vsock version.
+    default: 0.3.0
+  passt-commit:
+    description: The commit of the pinned passt tag.
+    default: cba357068dc586e7540971eb40bb56c5e62c4de1
+
+runs:
+  using: composite
+  steps:
+    - name: Install virtiofsd and other packages
+      # virtiofsd serves the virtiofs test's share (in /usr/libexec, not on the PATH).
+      shell: bash
+      env:
+        QEMU: ${{ inputs.qemu }}
+        SHIM_TESTS: ${{ inputs.shim-tests }}
+      run: |
+        packages=(virtiofsd)
+        if [[ $QEMU == true ]]; then packages+=(qemu-system-x86); fi
+        if [[ $SHIM_TESTS == true ]]; then packages+=(uidmap); fi
+        if ! sudo apt-get install -y --no-install-recommends "${packages[@]}"; then
+          sudo timeout --kill-after=10s 90s apt-get update
+          sudo apt-get install -y --no-install-recommends "${packages[@]}"
+        fi
+        /usr/libexec/virtiofsd --version
+
+    - name: Restore vhost-device-vsock
+      if: inputs.qemu == 'true'
+      id: vhost-device-vsock
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/vhost-device-vsock
+        key: vhost-device-vsock-${{ inputs.vhost-device-vsock-version }}-${{ runner.os }}-${{ runner.arch }}
+    - name: Install vhost-device-vsock
+      # It has no release binaries.
+      if: inputs.qemu == 'true' && steps.vhost-device-vsock.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        VERSION: ${{ inputs.vhost-device-vsock-version }}
+      run: |
+        env -u RUSTFLAGS cargo install --locked --root ~/vhost-device-vsock \
+          vhost-device-vsock --version "$VERSION"
+    - name: Save vhost-device-vsock
+      if: >-
+        inputs.qemu == 'true' && github.event_name != 'merge_group' &&
+        steps.vhost-device-vsock.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/vhost-device-vsock
+        key: ${{ steps.vhost-device-vsock.outputs.cache-primary-key }}
+    - name: Put vhost-device-vsock on the PATH
+      if: inputs.qemu == 'true'
+      shell: bash
+      run: echo "$HOME/vhost-device-vsock/bin" >> "$GITHUB_PATH"
+
+    - name: Install Cloud Hypervisor
+      if: inputs.cloud-hypervisor == 'true'
+      shell: bash
+      env:
+        VERSION: v54.1
+        SHA256: f9ffb9646783233d1f0fb09e77db1fca66499d1041e63bc011b90683c0d49933
+      run: |
+        mkdir -p ~/cloud-hypervisor
+        curl -fsSL --retry 3 -o ~/cloud-hypervisor/cloud-hypervisor \
+          "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/$VERSION/cloud-hypervisor-static"
+        echo "$SHA256  $HOME/cloud-hypervisor/cloud-hypervisor" | sha256sum -c -
+        chmod +x ~/cloud-hypervisor/cloud-hypervisor
+        echo "$HOME/cloud-hypervisor" >> "$GITHUB_PATH"
+
+    - name: Restore passt
+      if: inputs.shim-tests == 'true'
+      id: passt
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/passt/passt
+          ~/passt/passt.avx2
+        key: passt-${{ inputs.passt-commit }}-${{ runner.os }}-${{ runner.arch }}
+    - name: Install passt
+      if: inputs.shim-tests == 'true' && steps.passt.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        VERSION: 2026_10_02.cba3570
+        COMMIT: ${{ inputs.passt-commit }}
+      run: |
+        git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$VERSION" \
+          https://passt.top/passt ~/passt
+        test "$(git -C ~/passt rev-parse HEAD)" = "$COMMIT"
+        # passt runs passt.avx2 where it can.
+        make -C ~/passt passt passt.avx2
+    - name: Save passt
+      if: >-
+        inputs.shim-tests == 'true' && github.event_name != 'merge_group' &&
+        steps.passt.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/passt/passt
+          ~/passt/passt.avx2
+        key: ${{ steps.passt.outputs.cache-primary-key }}
+    - name: Put passt on the PATH
+      if: inputs.shim-tests == 'true'
+      shell: bash
+      run: echo "$HOME/passt" >> "$GITHUB_PATH"
