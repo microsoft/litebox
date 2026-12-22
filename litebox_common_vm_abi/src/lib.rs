@@ -200,17 +200,22 @@
 //!   [`Status::InvalidArgument`]; either way, it is the clone's one attempt.
 //! - The runner publishes requests and consumes responses as the userland
 //!   transport does, with [`CallId::Futex`] in place of the host's futex, on
-//!   the waitable words of `litebox_broker_transport`'s single-lane
-//!   `ControlRingLayout`. On those words:
-//!   - [`FutexOp::Wake`] wakes the broker first if it waits there, then up to
+//!   the waitable words of `litebox_broker_transport`'s multi-lane
+//!   `ControlRingLayout`. Lane zero is always served. The runner publishes
+//!   increased demand and wakes the demand counter before using a new lane.
+//!   On the ring words:
+//!   - [`FutexOp::Wake`] wakes the lane's worker first if it waits there, then up to
 //!     the rest of `count` of the process's threads; `woken` counts both. On
 //!     the notifications' consumer wake counter, it publishes what a full ring
-//!     held back and wakes nobody.
+//!     held back and wakes nobody. A nonzero Wake on the demand counter also
+//!     starts workers for newly demanded lanes, not counted as woken; it is
+//!     [`Status::NoMemory`] if the kernel lacks memory for one, whose lane is
+//!     then never served: the runner keeps to the lanes it demanded before.
 //!   - [`FutexOp::Wait`] returns at a Wake, once the word differs from
 //!     `expected`, or at its deadline; it is not interrupted
 //!     ([`Status::Interrupted`]). Without a deadline, on a word other than the
 //!     notifications' producer wake counter, the Wait of a process's only live
-//!     thread is [`Status::Stalled`] once the broker waits on the ring.
+//!     thread is [`Status::Stalled`] once all workers wait on the ring.
 //!   - A wake counter that moves four times in a row without a new request or
 //!     room for a response fails the association.
 //! - The ring's notification direction carries readiness of broker objects
@@ -221,8 +226,8 @@
 //!   them through its own mapping. The shared buffers stay lazily populated
 //!   and are touched only while executing a request that names them, or by a
 //!   launched process's handshake.
-//! - If the response ring is full, the kernel holds one response and consumes
-//!   no further request.
+//! - If a response ring is full, the kernel holds one response and consumes
+//!   no further request on that lane.
 //! - A malformed ring or request kills the process. Before the handshake, a
 //!   futex operation on the control ring is [`Status::Denied`]; one on a word
 //!   that is not waitable, [`Status::InvalidArgument`].

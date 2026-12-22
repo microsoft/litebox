@@ -139,6 +139,17 @@
     ]
   },
   {
+    "name": "vfork_concurrent_spawn_parent",
+    "argv": [
+      "/hosted/vfork_concurrent_spawn_parent"
+    ],
+    "kernel_args": "litebox.hooks=broker_slice_us:50",
+    "expect_status": "exited 0",
+    "expect_console_contains": [
+      "128 concurrent spawns ok"
+    ]
+  },
+  {
     "name": "shared_memory_segment",
     "argv": [
       "/hosted/shared_memory_segment"

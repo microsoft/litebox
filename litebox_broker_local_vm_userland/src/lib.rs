@@ -15,7 +15,7 @@
 //! which also waits for them, or, as the platform's waits and interrupts
 //! need, with a [`Receiver`] (in place of the userland receiver thread).
 //!
-//! Calls from several threads take turns: one call is in flight at a time.
+//! Calls claim the lowest available lane until the response is consumed.
 
 #![cfg(target_arch = "x86_64")]
 #![no_std]
@@ -23,6 +23,8 @@
 
 extern crate alloc;
 
+mod admission;
+use admission::VmAdmission;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -36,11 +38,16 @@ use litebox_broker_protocol::message::{
 };
 use litebox_broker_protocol::process::ProcessStartupData;
 use litebox_broker_protocol::wire::{self, WireError};
+use litebox_broker_transport::call_lane_pool::{CallFrameError, Pool};
 use litebox_broker_transport::channel::{LocalCallChannel, LocalSetupChannel};
+#[cfg(test)]
+use litebox_broker_transport::control_ring::ControlRingProducer;
+#[cfg(any(debug_assertions, test))]
+use litebox_broker_transport::control_ring::ControlRingWriteStatus;
 use litebox_broker_transport::control_ring::{
     CONTROL_RING_NOTIFICATION_SLOT_COUNT, ControlRing, ControlRingConsumer, ControlRingError,
-    ControlRingLayout, ControlRingProducer, ControlRingReadError, ControlRingReadStatus,
-    ControlRingWriteStatus, LocalControlRingEndpoints, WaitableSharedMemory,
+    ControlRingLayout, ControlRingReadError, ControlRingReadStatus, ControlRingWakeHandle,
+    LocalControlRingEndpoints, LocalControlRingLane, LocalLaneDemand, WaitableSharedMemory,
 };
 use litebox_broker_transport::shared_memory::{ControlRingMemory, SharedMemory, SharedMemoryError};
 use litebox_common_vm_abi::{
@@ -52,7 +59,7 @@ use litebox_platform::peer_memory;
 use litebox_platform::time::{Instant as _, TimeProvider as _};
 use litebox_platform_vm_userland::{Instant, NotificationReceiver, VmUserland, kcall};
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub enum ChannelError {
     Kernel(Status),
     Wire(WireError),
@@ -62,8 +69,6 @@ pub enum ChannelError {
     NoRequest,
     /// A response for another request.
     UnexpectedResponse,
-    /// An earlier call failed the association.
-    Failed,
 }
 
 impl core::fmt::Display for ChannelError {
@@ -76,7 +81,6 @@ impl core::fmt::Display for ChannelError {
             Self::Oversized => f.write_str("broker frame too large"),
             Self::NoRequest => f.write_str("no handshake request was sent"),
             Self::UnexpectedResponse => f.write_str("broker response for another request"),
-            Self::Failed => f.write_str("the broker association failed"),
         }
     }
 }
@@ -110,68 +114,47 @@ impl LocalSetupChannel for KernelBrokerSetup {
     }
 }
 
-/// The local ends of the request and response rings.
-struct Rings {
-    requests: ControlRingProducer<KernelControlRing>,
-    responses: ControlRingConsumer<KernelControlRing>,
+type Rings = LocalControlRingLane<KernelControlRing>;
+type Lanes = Pool<Rings, VmAdmission>;
+
+impl From<CallFrameError> for ChannelError {
+    fn from(error: CallFrameError) -> Self {
+        match error {
+            CallFrameError::Ring(error) => Self::Ring(error),
+            CallFrameError::Wire(error) => Self::Wire(error),
+            CallFrameError::UnexpectedResponse => Self::UnexpectedResponse,
+        }
+    }
 }
 
-impl Rings {
-    /// One call in flight, so responses arrive in order.
-    fn call(&mut self, request: BrokerRequest) -> Result<BrokerResponse, ChannelError> {
-        let request_id = request.request_id;
-        let frame = wire::encode_request(&request);
-        loop {
-            match self
-                .requests
-                .try_write(&frame)
-                .map_err(ChannelError::Ring)?
-            {
-                ControlRingWriteStatus::Written => break,
-                ControlRingWriteStatus::Full { wake_count } => {
-                    self.requests.wait_for_capacity(wake_count)?;
+/// The association's call lanes, shared by its channel and notifications.
+struct CallLanes {
+    lanes: Lanes,
+    demand: LocalLaneDemand<KernelControlRing>,
+    wakes: Vec<ControlRingWakeHandle<KernelControlRing>>,
+}
+
+impl CallLanes {
+    fn call(&self, request: BrokerRequest) -> Result<BrokerResponse, ChannelError> {
+        self.lanes.call(request, &self.demand, |error| {
+            if self.lanes.record_failure(error) {
+                for wake in &self.wakes {
+                    let _ = wake.interrupt_wait();
                 }
             }
-        }
-        self.requests.wake_consumer()?;
-        let response = loop {
-            match self.responses.try_read(wire::decode_response) {
-                Ok(ControlRingReadStatus::Message(response)) => break response,
-                Ok(ControlRingReadStatus::Empty { wake_count }) => {
-                    self.responses.wait_for_message(wake_count)?;
-                }
-                Err(ControlRingReadError::Ring(error)) => return Err(ChannelError::Ring(error)),
-                Err(ControlRingReadError::Decode(error)) => return Err(ChannelError::Wire(error)),
-            }
-        };
-        self.responses.publish_head().map_err(ChannelError::Ring)?;
-        self.responses.wake_producer()?;
-        if response.request_id != request_id {
-            return Err(ChannelError::UnexpectedResponse);
-        }
-        Ok(response)
+        })
     }
 }
 
 pub struct KernelBrokerChannel {
-    /// `None` once a call has failed the association. A thread may be
-    /// preempted, or wait in the kernel, holding it.
-    #[cfg(not(debug_assertions))]
-    rings: litebox_platform::sync::Mutex<VmUserland, Option<Rings>>,
-    #[cfg(debug_assertions)]
-    rings: Arc<litebox_platform::sync::Mutex<VmUserland, Option<Rings>>>,
+    calls: Arc<CallLanes>,
 }
 
 impl LocalCallChannel for KernelBrokerChannel {
     type Error = ChannelError;
 
     fn call(&self, request: BrokerRequest) -> Result<BrokerResponse, ChannelError> {
-        let mut rings = self.rings.lock();
-        let result = rings.as_mut().ok_or(ChannelError::Failed)?.call(request);
-        if result.is_err() {
-            *rings = None;
-        }
-        result
+        self.calls.call(request)
     }
 }
 
@@ -231,7 +214,8 @@ impl SharedMemory for KernelSharedMemory {
 }
 
 /// The layout of the control ring the kernel serves.
-const LAYOUT: ControlRingLayout = ControlRingLayout::SINGLE_LANE;
+const LAYOUT: ControlRingLayout = ControlRingLayout::MULTI_LANE;
+const _: () = assert!(LAYOUT.lane_count() > 1);
 
 /// The control ring at the start of its region. Accesses keep to [`LAYOUT`].
 struct KernelControlRing {
@@ -369,8 +353,9 @@ pub struct Notifications {
     consumer: ControlRingConsumer<KernelControlRing>,
     /// For [`self_check`].
     words: KernelControlRing,
-    #[cfg(debug_assertions)]
-    rings: Arc<litebox_platform::sync::Mutex<VmUserland, Option<Rings>>>,
+    /// The association's failure record, which interrupts the receiver's
+    /// waits; [`self_check`] also calls through it.
+    calls: Option<Arc<CallLanes>>,
 }
 
 /// Returns the broker's local endpoint, the startup data of a launched
@@ -380,6 +365,10 @@ pub struct Notifications {
 /// # Errors
 ///
 /// The kernel rejects the association or negotiation fails.
+///
+/// # Panics
+///
+/// If the multi-lane transport omits its demand counter.
 pub fn connect(
     info: &StartupInfo,
 ) -> litebox_broker_local::Result<
@@ -396,30 +385,26 @@ pub fn connect(
                 KernelControlRing::new(info.broker_control_ring)
                     .ok_or(ChannelError::Memory(SharedMemoryError::InvalidRange))
             };
-            let LocalControlRingEndpoints {
-                lanes,
-                lane_demand: _,
-                notification_consumer,
-            } = ControlRing::new(ring()?, LAYOUT)
+            let endpoints = ControlRing::new(ring()?, LAYOUT)
                 .map_err(ChannelError::Ring)?
                 .into_local();
-            let [lane] = <[_; 1]>::try_from(lanes)
-                .unwrap_or_else(|_| unreachable!("a single-lane layout has one lane"));
-            let (request_producer, response_consumer) =
-                (lane.request_producer, lane.response_consumer);
-            let rings = litebox_platform::sync::Mutex::new(Some(Rings {
-                requests: request_producer,
-                responses: response_consumer,
-            }));
-            #[cfg(debug_assertions)]
-            let rings = Arc::new(rings);
+            let wakes = endpoints.wake_handles();
+            let LocalControlRingEndpoints {
+                lanes,
+                lane_demand,
+                notification_consumer,
+            } = endpoints;
+            let calls = Arc::new(CallLanes {
+                lanes: Lanes::new(lanes),
+                demand: lane_demand.expect("a multi-lane layout has a demand counter"),
+                wakes,
+            });
             let notifications = Notifications {
                 consumer: notification_consumer,
                 words: ring()?,
-                #[cfg(debug_assertions)]
-                rings: rings.clone(),
+                calls: Some(calls.clone()),
             };
-            let channel = KernelBrokerChannel { rings };
+            let channel = KernelBrokerChannel { calls };
             let shared_memory: Arc<dyn SharedMemory> = Arc::new(KernelSharedMemory {
                 region: info.broker_shared_memory,
             });
@@ -436,8 +421,8 @@ impl Notifications {
     ///
     /// # Errors
     ///
-    /// A malformed ring, or a wait the kernel rejects ([`Status::Stalled`]
-    /// if nothing could publish).
+    /// A malformed ring, a failed association, or a wait the kernel rejects
+    /// ([`Status::Stalled`] if nothing could publish).
     pub fn receive(
         &mut self,
         deadline: Option<Instant>,
@@ -449,6 +434,14 @@ impl Notifications {
                 self.read_published(&mut dispatch, || publish_rest(start))?;
             if received != 0 {
                 return Ok(received);
+            }
+            // A failure interrupts the wait, after the wake count it compares.
+            if let Some(error) = self
+                .calls
+                .as_ref()
+                .and_then(|calls| calls.lanes.current_failure())
+            {
+                return Err(error);
             }
             let notified = LAYOUT.notifications().producer_wake_offset();
             match broker_wait(self.words.start, notified, wake_count, deadline) {
@@ -693,6 +686,9 @@ fn broker_wait(
 /// On a failed check.
 #[cfg(debug_assertions)]
 pub fn self_check(notifications: &Notifications, platform: &VmUserland) {
+    use litebox_broker_protocol::RequestId;
+    use litebox_broker_protocol::message::{BrokerOperation, BrokerResult};
+
     let start = notifications.words.start;
     let current = |offset| {
         notifications
@@ -712,8 +708,12 @@ pub fn self_check(notifications: &Notifications, platform: &VmUserland) {
     }
     assert_eq!(broker_wake(start, requested, 0), Ok(0), "a Wake of none");
     assert_eq!(broker_wake(start, notified, 1), Ok(0), "no waiter");
-    let mut rings = notifications.rings.lock();
-    let rings = rings.as_mut().expect("the association works");
+    let calls = notifications.calls.as_ref().expect("connected");
+    let mut lane = calls
+        .lanes
+        .claim(|_| unreachable!("first lane"))
+        .expect("the association works");
+    let rings = &mut *lane;
     let soon = platform
         .now()
         .checked_add(core::time::Duration::from_millis(1))
@@ -759,9 +759,20 @@ pub fn self_check(notifications: &Notifications, platform: &VmUserland) {
         }
     };
     assert_eq!(stalled, Err(Status::Stalled), "the broker holds a response");
+    // Another lane serves a call while this one is blocked.
+    let response = calls
+        .call(BrokerRequest {
+            request_id: RequestId(u64::MAX),
+            operation: BrokerOperation::ReadClocks,
+        })
+        .expect("a call on another lane");
+    assert!(
+        matches!(response.result, BrokerResult::ReadClocks(_)),
+        "a clock response"
+    );
     assert_eq!(drain_responses(rings, 0).0, held);
     rings
-        .responses
+        .response_consumer
         .wake_producer()
         .expect("a Wake of the broker");
     await_response(rings, held);
@@ -775,7 +786,7 @@ fn await_response(rings: &mut Rings, request_id: u64) {
             return;
         }
         rings
-            .responses
+            .response_consumer
             .wait_for_message(wake_count)
             .expect("the response's Wait");
     }
@@ -790,17 +801,17 @@ fn write_request(rings: &mut Rings, request_id: u64) {
         ),
     });
     while let ControlRingWriteStatus::Full { wake_count } = rings
-        .requests
+        .request_producer
         .try_write(&request)
         .expect("a ring that works")
     {
         rings
-            .requests
+            .request_producer
             .wait_for_capacity(wake_count)
             .expect("room for a request");
     }
     rings
-        .requests
+        .request_producer
         .wake_consumer()
         .expect("a Wake of the broker");
 }
@@ -809,7 +820,7 @@ fn write_request(rings: &mut Rings, request_id: u64) {
 fn drain_responses(rings: &mut Rings, mut answered: u64) -> (u64, u32) {
     let wake_count = loop {
         match rings
-            .responses
+            .response_consumer
             .try_read(wire::decode_response)
             .expect("a well-formed response")
         {
@@ -824,7 +835,10 @@ fn drain_responses(rings: &mut Rings, mut answered: u64) -> (u64, u32) {
             ControlRingReadStatus::Empty { wake_count } => break wake_count,
         }
     };
-    rings.responses.publish_head().expect("a ring that works");
+    rings
+        .response_consumer
+        .publish_head()
+        .expect("a ring that works");
     (answered, wake_count)
 }
 
@@ -850,8 +864,7 @@ mod tests {
                 .into_local()
                 .notification_consumer,
             words: ring(),
-            #[cfg(debug_assertions)]
-            rings: Arc::new(litebox_platform::sync::Mutex::new(None)),
+            calls: None,
         };
         let producer = ControlRing::new(ring(), LAYOUT)
             .expect("ring")
@@ -915,6 +928,29 @@ mod tests {
             producer.try_write(&readiness(99)),
             Ok(ControlRingWriteStatus::Written)
         );
+    }
+
+    #[test]
+    fn receiving_stops_waiting_once_the_association_fails() {
+        let mut memory = ring_memory();
+        let (mut notifications, _producer) = ring(&mut memory);
+        let region = UserRange {
+            start: memory.as_mut_ptr() as u64,
+            len: LAYOUT.memory_size() as u64,
+        };
+        let ring = KernelControlRing::new(region).expect("room for the ring");
+        let endpoints = ControlRing::new(ring, LAYOUT).expect("ring").into_local();
+        let calls = Arc::new(CallLanes {
+            wakes: endpoints.wake_handles(),
+            lanes: Lanes::new(endpoints.lanes),
+            demand: endpoints.lane_demand.expect("a demand counter"),
+        });
+        assert!(calls.lanes.record_failure(ChannelError::UnexpectedResponse));
+        notifications.calls = Some(calls);
+        assert!(matches!(
+            notifications.receive(None, |_| {}),
+            Err(ChannelError::UnexpectedResponse)
+        ));
     }
 
     #[test]

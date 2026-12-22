@@ -9,6 +9,7 @@
 //   while another thread waits with a distant timeout), and threads
 //   computing at once (preempted, with their own rounding modes); prints
 //   `basic: ok`.
+// - "lanes": more readers than broker call lanes check their own replies.
 // - "exit": one thread calls `exit(7)` while others spin (in guest code) or
 //   wait forever, and the main thread waits to join one of them.
 // - "detach": the main thread exits with `pthread_exit`; a detached thread
@@ -278,6 +279,45 @@ static int basic(void) {
     return 0;
 }
 
+// More callers than the eight lanes, with different offsets and reply sizes.
+#define READERS 24
+static pthread_barrier_t readers_ready;
+static char reference[4096];
+
+static void *read_lane(void *arg) {
+    size_t id = (long)arg;
+    int fd = open("/pthread", O_RDONLY);
+    CHECK(fd >= 0);
+    int rc = pthread_barrier_wait(&readers_ready);
+    CHECK(rc == 0 || rc == PTHREAD_BARRIER_SERIAL_THREAD);
+    char data[64 + READERS];
+    size_t len = 64 + id;
+    for (int i = 0; i < 100; i++) {
+        size_t offset = i * READERS + id;
+        CHECK(pread(fd, data, len, offset) == (ssize_t)len);
+        CHECK(memcmp(data, reference + offset, len) == 0);
+    }
+    CHECK(close(fd) == 0);
+    return NULL;
+}
+
+static int lanes(void) {
+    int fd = open("/pthread", O_RDONLY);
+    CHECK(fd >= 0 && read(fd, reference, sizeof(reference)) == sizeof(reference));
+    CHECK(close(fd) == 0);
+    CHECK(pthread_barrier_init(&readers_ready, NULL, READERS) == 0);
+    pthread_t threads[READERS];
+    for (long i = 0; i < READERS; i++) {
+        CHECK(pthread_create(&threads[i], NULL, read_lane, (void *)i) == 0);
+    }
+    for (int i = 0; i < READERS; i++) {
+        CHECK(pthread_join(threads[i], NULL) == 0);
+    }
+    CHECK(pthread_barrier_destroy(&readers_ready) == 0);
+    puts("lanes: ok");
+    return 0;
+}
+
 static void *spin_forever(void *arg) {
     (void)arg;
     volatile unsigned long n = 0;
@@ -400,6 +440,9 @@ int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "basic") == 0) {
         return basic();
     }
+    if (argc >= 2 && strcmp(argv[1], "lanes") == 0) {
+        return lanes();
+    }
     if (argc >= 2 && strcmp(argv[1], "exit") == 0) {
         return exit_mode();
     }
@@ -412,6 +455,6 @@ int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "alarm") == 0) {
         return alarm_mode();
     }
-    fprintf(stderr, "usage: %s basic|exit|detach|input|alarm\n", argv[0]);
+    fprintf(stderr, "usage: %s basic|lanes|exit|detach|input|alarm\n", argv[0]);
     return 2;
 }

@@ -24,6 +24,9 @@ use spin::mutex::SpinMutex;
 const QUANTUM_NANOS: u64 = 10_000_000;
 /// The length of a slice.
 pub const QUANTUM: Duration = Duration::from_nanos(QUANTUM_NANOS);
+/// How long [`Scheduler::reap_ended`] keeps running each dead process's broker
+/// threads: about two slices.
+const REAP_BUDGET: Duration = Duration::from_nanos(2 * QUANTUM_NANOS);
 /// How long a kernel thread's run goes on past its slice end without reaching
 /// a safe point.
 pub const GRACE: Duration = NOTIFIED;
@@ -303,10 +306,12 @@ impl Scheduler {
         self.0.reap();
     }
 
-    /// Never waits: runs at most one slice of each due association thread of
-    /// the processes dead as it begins (e.g., on one CPU, the ENDs that free
-    /// their memory), then, as that thread awaits the process's CPU time,
-    /// posts it (with the claim) and runs it once more, to complete the exit.
+    /// Never waits: for up to `REAP_BUDGET` for each process dead as it
+    /// begins, runs its due broker threads until none is (e.g., on one CPU,
+    /// the ENDs that free its memory: each lane's worker exits, then lane
+    /// zero's thread, which joins them, ends the association), then, as lane
+    /// zero's thread awaits the process's CPU time, posts it (with the claim)
+    /// and runs them again, to complete the exit.
     pub fn reap_ended(&self) {
         let shared = &self.0;
         let dead: Vec<_> = shared
@@ -318,12 +323,18 @@ impl Scheduler {
             .cloned()
             .collect();
         for process in &dead {
-            shared.run_due_of(process);
+            let end = shared
+                .platform
+                .now()
+                .checked_add(REAP_BUDGET)
+                .unwrap_or(Instant::from_nanos(u64::MAX));
+            let run_due = || while shared.platform.now() < end && shared.run_due_of(process) {};
+            run_due();
             if let Some(claim) = process.try_claim() {
                 // Its release posts the CPU time (see `report_final_usage`).
                 finish_parked(&claim);
                 drop(claim);
-                shared.run_due_of(process);
+                run_due();
             }
         }
         shared.reap();
@@ -786,7 +797,7 @@ impl Shared {
     }
 
     /// Outside a step, which looks at no process: so it keeps the floor.
-    fn run_due_of(&self, process: &Owned) {
+    fn run_due_of(&self, process: &Owned) -> bool {
         let now = self.platform.now();
         let mut found = Found::default();
         let broker = {
@@ -795,13 +806,14 @@ impl Shared {
                 matches!(&broker.run, BrokerRun::Association(thread)
                     if thread.is_due(now) && process.owns(thread))
             }) else {
-                return;
+                return false;
             };
             found.other(queue.floor);
             queue.start_run(Role::Association);
             queue.brokers.swap_remove(at)
         };
         self.run_broker(cpu::current(), broker, &found);
+        true
     }
 
     fn run_broker(&self, cpu: CpuId, mut broker: BrokerThread, found: &Found<'_>) {
@@ -1014,7 +1026,7 @@ impl Shared {
         }
     }
 
-    /// Runs the association's thread that `thread`'s broker call unparked,
+    /// Runs the lane's worker that `thread`'s broker call unparked,
     /// holding no claim, on the caller's account; retakes the claim, and only then
     /// publishes the thread's stop: so no other CPU's step ends a Wake first.
     fn hand_off<'a>(

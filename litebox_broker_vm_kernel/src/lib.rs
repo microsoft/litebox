@@ -101,6 +101,7 @@
 extern crate alloc;
 
 mod inbox;
+mod lanes;
 mod memory;
 pub mod objects;
 pub mod policy;
@@ -141,8 +142,8 @@ use litebox_broker_transport::channel::{
     HostCallLane, HostReceive, HostSetupChannel, PeerCredential,
 };
 use litebox_broker_transport::control_ring::{
-    ControlRing, ControlRingLayout, ControlRingReadError, ControlRingReadStatus,
-    ControlRingWriteStatus, HostControlRingEndpoints, HostControlRingLane,
+    ControlRing, ControlRingDemandStatus, ControlRingLayout, ControlRingReadError,
+    ControlRingReadStatus, ControlRingWriteStatus, HostControlRingEndpoints, HostControlRingLane,
 };
 use litebox_broker_transport::shared_memory::{ControlRingMemory, SharedBufferPool};
 use litebox_common_vm_abi::{Status, WireFrame};
@@ -162,9 +163,9 @@ use timers::{KernelTimers, PublishedDeadline};
 /// Size of a process's broker shared memory.
 pub const SHARED_MEMORY_SIZE: usize = SHARED_BUFFER_POOL_SIZE;
 
-/// Layout of a process's broker control ring: the kernel serves one call at a
-/// time, so a single lane.
-pub const CONTROL_RING_LAYOUT: ControlRingLayout = ControlRingLayout::SINGLE_LANE;
+/// One worker per demanded lane, with one shared notification direction.
+pub const CONTROL_RING_LAYOUT: ControlRingLayout = ControlRingLayout::MULTI_LANE;
+const _: () = assert!(CONTROL_RING_LAYOUT.lane_count() > 1);
 
 /// Size of a process's broker control ring.
 pub const CONTROL_RING_SIZE: usize = CONTROL_RING_LAYOUT.memory_size();
@@ -474,7 +475,9 @@ impl BrokerHandle {
             .expect("the pages hold the control ring");
         let readiness = Arc::new(KernelReadiness::new());
         let children = Arc::new(KernelProcessLauncher::default());
+        let pending_lanes = lanes::PendingLanes::default();
         let parts = AssociationParts {
+            pending_lanes: pending_lanes.clone(),
             ring: ControlRing::new(ring.clone(), CONTROL_RING_LAYOUT)
                 .expect("a pinned control ring has the exact size"),
             shared_memory: UserSharedMemory::new(shared_memory),
@@ -483,6 +486,7 @@ impl BrokerHandle {
             enforcement: enforcement.clone().unwrap_or_default(),
         };
         let association = Association {
+            pending_lanes,
             ring,
             readiness,
             launcher: children,
@@ -583,7 +587,13 @@ impl Stopped {
         let inbox = ring.inbox();
         let thread = match ran {
             Ran::Parked(thread) => inbox
-                .commit(thread, handoff, |wait| ring.differs(wait), epoch)
+                .commit(
+                    ring.primary(),
+                    thread,
+                    handoff,
+                    |wait| ring.differs(wait),
+                    epoch,
+                )
                 .err()?,
             Ran::Slept(thread) | Ran::Preempted(thread) => {
                 if handoff {
@@ -594,6 +604,7 @@ impl Stopped {
             Ran::Finished(stack) => {
                 drop(stack);
                 inbox.exit(handoff, epoch);
+                ring.worker_finished();
                 return None;
             }
         };
@@ -640,6 +651,7 @@ impl HostSetupChannel for KernelHostSetup {
 }
 
 struct AssociationParts {
+    pending_lanes: lanes::PendingLanes,
     ring: ControlRing<PinnedControlRing>,
     shared_memory: UserSharedMemory,
     readiness: Arc<KernelReadiness>,
@@ -654,6 +666,7 @@ enum Runner {
 }
 
 pub struct Association {
+    pending_lanes: lanes::PendingLanes,
     ring: PinnedControlRing,
     readiness: Arc<KernelReadiness>,
     launcher: Arc<KernelProcessLauncher>,
@@ -691,6 +704,7 @@ impl Wait {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ticket {
+    lane: usize,
     watched: Watched,
     handoffs: u64,
 }
@@ -791,13 +805,14 @@ impl Association {
                 return Err(EnterError::Failed);
             }
         }
-        let inbox = self.ring.inbox();
-        Ok(Watched::at(offset)
-            .filter(|&watched| count != 0 && inbox.parked_on(watched))
-            .map(|watched| Ticket {
+        Ok(Watched::at(offset).and_then(|(lane, watched)| {
+            let inbox = self.ring.lane_inbox(lane)?;
+            (count != 0 && inbox.parked_on(watched)).then(|| Ticket {
+                lane,
                 watched,
                 handoffs: inbox.handoffs(),
-            }))
+            })
+        }))
     }
 
     pub fn wait(
@@ -817,14 +832,15 @@ impl Association {
 
     /// Under the claim the Wake was made under, the thread is still parked.
     pub fn wake_broker(&self, ticket: Ticket) -> Option<AssociationThread> {
-        self.ring
-            .inbox()
-            .wake(ticket.watched)
-            .map(|thread| self.own(thread))
+        let ring = self.ring.lane(ticket.lane)?;
+        let thread = ring.inbox().wake(ticket.watched)?;
+        Some(AssociationThread { ring, thread })
     }
 
     pub fn handed_off(&self, ticket: Ticket) -> bool {
-        self.ring.inbox().handoffs() != ticket.handoffs
+        self.ring
+            .lane_inbox(ticket.lane)
+            .is_some_and(|inbox| inbox.handoffs() != ticket.handoffs)
     }
 
     pub fn take_pending_associations(&self) -> Vec<PendingRunnerAssociation> {
@@ -856,7 +872,7 @@ impl Association {
         self.push(thread);
     }
 
-    /// Whether the association's thread, the process ended, waits for its CPU
+    /// Whether lane zero's thread, the process ended, waits for its CPU
     /// time ([`Self::used`]) to complete its exit, its runs charged.
     pub fn awaits_usage(&self) -> bool {
         self.ring.inbox().awaits_usage()
@@ -876,6 +892,16 @@ impl Association {
         } else if let Some(unthreaded) = self.unthreaded.take() {
             drop(unthreaded);
             inbox.exit_unthreaded();
+        }
+        for i in 1..CONTROL_RING_LAYOUT.lane_count() {
+            if let Some(ring) = self.ring.lane(i)
+                && let Some(thread) = ring.inbox().end(status)
+            {
+                self.broker
+                    .runtime
+                    .run_queue()
+                    .push(AssociationThread { ring, thread });
+            }
         }
         self.launcher.end();
     }
@@ -899,11 +925,11 @@ impl Association {
     }
 
     pub fn is_idle(&self) -> bool {
-        self.ring.inbox().is_idle()
+        self.ring.inbox().is_idle() && self.ring.workers().all(inbox::Inbox::is_idle)
     }
 
     pub fn owns(&self, thread: &AssociationThread) -> bool {
-        core::ptr::eq(self.ring.inbox(), thread.ring.inbox())
+        core::ptr::eq(self.ring.primary(), thread.ring.primary())
     }
 
     pub fn set_stopped(&self, stopped: bool) {
@@ -912,7 +938,7 @@ impl Association {
 
     /// Whether the process has work that no step has polled since: shared as
     /// its claim was released, or published without it (e.g., a thread
-    /// parked, or a call its association's thread ended from the queue). A
+    /// parked, or a call a lane's worker ended from the queue). A
     /// step clears it as it begins to poll, before it finishes parked runs.
     pub fn set_unpolled(&self, unpolled: bool) {
         self.ring.inbox().set_unpolled(unpolled);
@@ -935,7 +961,10 @@ impl Association {
         self.readiness.flush();
         // Before the word, which the thread wrote before it parked; failure after, as
         // after any completion it guards.
-        let parked = inbox.is_parked();
+        let stalled = alone
+            && wait.may_stall()
+            && inbox.is_parked()
+            && self.ring.workers().all(inbox::Inbox::is_parked);
         let word = self
             .ring
             .load_u32_acquire(wait.offset)
@@ -954,7 +983,7 @@ impl Association {
         if wait.deadline.is_some_and(|deadline| now >= deadline) {
             return Err(EnterError::Status(Status::TimedOut));
         }
-        if wait.may_stall() && parked && alone {
+        if stalled {
             return Err(EnterError::Status(Status::Stalled));
         }
         Ok(WaitState::Blocked {
@@ -1030,6 +1059,7 @@ impl BrokerState {
         runner: Runner,
     ) -> Option<Arc<BrokerProcess>> {
         let AssociationParts {
+            pending_lanes,
             ring,
             shared_memory,
             readiness,
@@ -1094,11 +1124,24 @@ impl BrokerState {
         let served = association.map(|association| {
             let HostControlRingEndpoints {
                 lanes,
-                lane_demand: _,
+                lane_demand,
                 notification_producer,
             } = ring.into_host();
-            let [lane] = <[_; 1]>::try_from(lanes)
-                .unwrap_or_else(|_| unreachable!("a single-lane layout has one lane"));
+            let mut demand = lane_demand.expect("the multi-lane layout has a demand counter");
+            // Lane zero is this thread's, so the pending lanes start at lane 1.
+            let first = demand.try_next_lane();
+            assert!(
+                matches!(first, Ok(ControlRingDemandStatus::Lane(0))),
+                "lane zero is always demanded"
+            );
+            let mut lanes = lanes.into_iter();
+            let lane = lanes.next().expect("the initial lane");
+            let association = Arc::new(association);
+            *pending_lanes.lock() = Some(lanes::FurtherLanes {
+                demand,
+                lanes,
+                association: association.clone(),
+            });
             readiness.activate(notification_producer);
             // Before the reply, after which the runner uses the ring.
             inbox.activate();
@@ -1130,7 +1173,14 @@ impl BrokerState {
             adoption_response,
             served: false,
         };
-        dispatch_requests(association, lane, &readiness, &launcher, self);
+        dispatch_requests(
+            association,
+            lane,
+            &readiness,
+            &launcher,
+            self,
+            &pending_lanes,
+        );
         Some(process)
     }
 
@@ -1226,12 +1276,14 @@ fn connect(
 }
 
 fn dispatch_requests(
-    association: BrokerHostAssociation<UserSharedMemory>,
+    association: Arc<BrokerHostAssociation<UserSharedMemory>>,
     lane: KernelCallLane<'_>,
     readiness: &Arc<KernelReadiness>,
     launcher: &Arc<KernelProcessLauncher>,
     broker: &BrokerState,
+    pending_lanes: &lanes::PendingLanes,
 ) {
+    let words = lane.words.clone();
     serving::serve(readiness, || {
         serve(
             &association,
@@ -1241,7 +1293,11 @@ fn dispatch_requests(
             lane,
         );
     });
+    let remaining = pending_lanes.lock().take();
+    drop(remaining);
     association.request_cancellation();
+    // Workers must retire pending launches before owner death fails starting children.
+    words.join();
     association.association_ending();
     readiness.close();
 }
@@ -1371,7 +1427,7 @@ impl HostCallLane for KernelCallLane<'_> {
             if failure_coordinator.failed() {
                 return Err(LaneEnded);
             }
-            if self.words.inbox().is_ending() {
+            if self.words.primary().is_ending() {
                 return Ok(HostReceive::PeerClosed);
             }
             if let Some(request) = read {
@@ -1416,7 +1472,7 @@ impl HostCallLane for KernelCallLane<'_> {
         let frame = wire::encode_response(response);
         let mut mismatches = Mismatches::default();
         loop {
-            if failure_coordinator.failed() || self.words.inbox().is_ending() {
+            if failure_coordinator.failed() || self.words.primary().is_ending() {
                 return Err(LaneEnded);
             }
             self.answer_handshake();
@@ -1498,6 +1554,8 @@ pub struct PendingRunnerAssociation {
     /// See [`Self::clone_to_adopt`].
     clone: Option<u64>,
     launcher: Weak<KernelProcessLauncher>,
+    /// The waiting start's outcome, set once a failed start is cleaned up.
+    outcome: Weak<spin::Once<Result<(), BrokerError>>>,
     enforcement: Option<Arc<Enforcement>>,
 }
 
@@ -1535,10 +1593,11 @@ impl PendingRunnerAssociation {
             startup: self.startup.take(),
             clone: self.clone,
             launcher: Weak::new(),
+            outcome: core::mem::take(&mut self.outcome),
             enforcement: self.enforcement.take(),
         };
         launcher.failed.lock().push((start, error));
-        launcher.started.wake(1);
+        launcher.started.wake(usize::MAX);
         true
     }
 }
@@ -1559,8 +1618,13 @@ impl Drop for PendingRunnerAssociation {
             let _ = process.fail_start(BrokerError::PeerClosed, false, true);
             process.retire(true);
         }
+        if let Some(outcome) = self.outcome.upgrade()
+            && let Some(result) = process.startup_result()
+        {
+            outcome.call_once(|| result);
+        }
         if let Some(launcher) = self.launcher.upgrade() {
-            launcher.started.wake(1);
+            launcher.started.wake(usize::MAX);
         }
     }
 }
@@ -1585,22 +1649,32 @@ impl KernelProcessLauncher {
 
     fn end(&self) {
         self.ended.store(true, Ordering::SeqCst);
-        self.started.wake(1);
+        self.started.wake(usize::MAX);
     }
 
     fn start(self: &Arc<Self>, mut launch: PendingRunnerAssociation) -> Result<(), BrokerError> {
         let process = launch.process().clone();
+        // Not the process's status, which a failing start sets before its cleanup.
+        let outcome = Arc::new(spin::Once::new());
         launch.launcher = Arc::downgrade(self);
+        launch.outcome = Arc::downgrade(&outcome);
         self.pending.lock().push(launch);
+        let own = |(launch, _): &mut (PendingRunnerAssociation, BrokerError)| {
+            Arc::ptr_eq(launch.process(), &process)
+        };
         loop {
             // Before the registration: failing a start is broker work, which may itself
-            // sleep.
-            let failed = core::mem::take(&mut *self.failed.lock());
+            // sleep. Only this worker fails its start: a handed-back start wakes no one.
+            let failed: Vec<_> = self.failed.lock().extract_if(.., own).collect();
             for (launch, error) in failed {
                 launch.fail(error);
             }
             let prepared = self.started.prepare();
-            if let Some(result) = process.startup_result() {
+            if let Some(&result) = outcome.get() {
+                debug_assert!(
+                    result.is_ok() || process.thread_info(process.initial_thread_id()).is_err(),
+                    "a failed start is reported after its cleanup"
+                );
                 return result;
             }
             if self.ended.load(Ordering::SeqCst) {
@@ -1609,7 +1683,7 @@ impl KernelProcessLauncher {
                 let _failed = core::mem::take(&mut *self.failed.lock());
                 return process.fail_start(BrokerError::PeerClosed, false, true);
             }
-            if self.failed.lock().is_empty() {
+            if !self.failed.lock().iter_mut().any(own) {
                 prepared.sleep(None);
             }
         }
@@ -1642,6 +1716,7 @@ impl ProcessLauncher for KernelProcessLauncher {
                 startup: Some(startup),
                 clone: None,
                 launcher: Weak::new(),
+                outcome: Weak::new(),
                 enforcement: None,
             }
             .fail(BrokerError::UnsupportedOperation);
@@ -1656,6 +1731,7 @@ impl ProcessLauncher for KernelProcessLauncher {
             startup: Some(startup),
             clone: None,
             launcher: Weak::new(),
+            outcome: Weak::new(),
             enforcement: Some(enforcement),
         })
     }
@@ -1677,6 +1753,7 @@ impl ProcessLauncher for KernelProcessLauncher {
             startup: Some(startup),
             clone,
             launcher: Weak::new(),
+            outcome: Weak::new(),
             enforcement: None,
         };
         if clone.is_none() {
@@ -1685,7 +1762,7 @@ impl ProcessLauncher for KernelProcessLauncher {
             return Err(BrokerError::PolicyDenied);
         }
         // As `launch` does: the clone runs as soon as it is adopted, before
-        // its association's thread starts.
+        // lane zero's thread starts.
         let enforcement = Arc::default();
         install_enforcement(launch.process(), &enforcement);
         launch.enforcement = Some(enforcement);
