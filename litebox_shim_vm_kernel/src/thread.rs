@@ -58,6 +58,9 @@ pub(crate) struct Thread {
     pub(crate) slice_end: Cell<Option<Instant>>,
     pub(crate) slice_start: Cell<Instant>,
     pub(crate) upcall_stack: UserRange,
+    /// See `litebox_common_vm_abi`, Upcalls. The main thread's comes with
+    /// [`CallId::Ready`](litebox_common_vm_abi::CallId::Ready).
+    pub(crate) pending_interrupt_addr: Cell<u64>,
     pub(crate) suspended: Cell<Suspended>,
     /// [`CallId::InterruptThread`](litebox_common_vm_abi::CallId::InterruptThread):
     /// deliver an interrupt once it runs.
@@ -93,7 +96,8 @@ impl Thread {
     /// A process clone's main thread (see `crate::fork`): a copy of
     /// `thread`, whose run ended in its `Clone`, on the main thread's upcall
     /// stack, which returns from the call too, with its reply at `slot`.
-    pub(crate) fn cloned(thread: &Self, slot: u64) -> Self {
+    /// `pending_interrupt_addr` is the main thread's.
+    pub(crate) fn cloned(thread: &Self, slot: u64, pending_interrupt_addr: u64) -> Self {
         let clone = Self::new(
             MAIN,
             thread.ctx_mut().clone(),
@@ -101,6 +105,7 @@ impl Thread {
             &NewThread {
                 fs_base: thread.fs_base.get() as u64,
                 upcall_stack: layout::UPCALL_STACK,
+                pending_interrupt_addr,
                 ..NewThread::default()
             },
         );
@@ -121,6 +126,7 @@ impl Thread {
             slice_end: Cell::new(None),
             slice_start: Cell::new(Instant::from_nanos(0)),
             upcall_stack: thread.upcall_stack,
+            pending_interrupt_addr: Cell::new(thread.pending_interrupt_addr),
             suspended: Cell::new(Suspended::No),
             kicked: Cell::new(false),
             timer_due: Cell::new(false),
@@ -340,6 +346,7 @@ impl Inner {
             fs_base: r.fs_base,
             gs_base: r.gs_base,
             upcall_stack: r.upcall_stack,
+            pending_interrupt_addr: r.pending_interrupt_addr,
         };
         let thread = Thread::new(id, ctx, user_state, &new);
         thread.suspended.set(Suspended::Preempted);

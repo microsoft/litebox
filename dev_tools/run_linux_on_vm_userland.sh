@@ -105,11 +105,11 @@
 # 1,500 bytes.
 #
 # With VM_CPUS above 4, the preempt test is skipped: it checks preemption
-# with 8 CPU-bound programs. With fewer than 2, the smp test is skipped: it
-# checks threads of a program running at once. With VM_MEM below 4G, the
-# highmem test is skipped: it needs RAM above 4 GiB. A test given with -t that
-# would be skipped is an error instead. Release builds skip the hooked init
-# tests.
+# with 8 CPU-bound programs. With fewer than 2, the smp and upcall tests are
+# skipped: they check threads, or processes, running at once. With VM_MEM
+# below 4G, the highmem test is skipped: it needs RAM above 4 GiB. A test
+# given with -t that would be skipped is an error instead. Release builds skip
+# the hooked init tests.
 #
 # Usage: dev_tools/run_linux_on_vm_userland.sh [-t <test>]... [-r] [-u] [-v]
 #   -t   test to run, e.g. hello (repeatable; default: every test but the
@@ -254,7 +254,7 @@ skip_reason() {
     fi
     case $1 in
         preempt) [[ $VM_CPUS -le 4 ]] || echo "more CPUs than its preemption checks allow" ;;
-        smp) [[ $VM_CPUS -ge 2 ]] || echo "needs threads running at once" ;;
+        smp | upcall) [[ $VM_CPUS -ge 2 ]] || echo "needs threads running at once" ;;
         highmem) [[ $VM_MIB -ge 4096 ]] || echo "needs VM_MEM of at least 4G" ;;
         virtiofs | bthread_stress.virtiofs | image) [[ -n $VIRTIOFSD ]] || echo "needs virtiofsd, not found ($virtiofsd_wanted)" ;;
     esac

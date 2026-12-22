@@ -72,6 +72,12 @@
 //! [Threads](crate#threads)). The runner resumes the guest itself. Without an
 //! upcall entry, an upcall kills the process.
 //!
+//! While the thread is still on its upcall stack, another upcall would
+//! overwrite the frame. An [`UpcallKind::Interrupt`] due then comes as a flag
+//! instead: the kernel sets the thread's pending-interrupt byte
+//! ([`ReadyRequest::pending_interrupt_addr`], [`NewThread::pending_interrupt_addr`]) to
+//! 1, for the runner to check, and clear, before it next enters the guest.
+//!
 //! # Messages
 //!
 //! The runner serves requests: [`CallId::Ready`] and [`CallId::ReplyAndWait`]
@@ -143,7 +149,8 @@
 //!   which, as its main thread, has the main thread's upcall stack and
 //!   returns from the call too. It runs nothing until the kernel adopts it
 //!   (see [Broker](crate#broker)), and has no deadline, pending interrupt, or
-//!   other thread.
+//!   other thread; but its copy of the pending-interrupt byte may be set, for
+//!   the runner to clear (see [Upcalls](crate#upcalls)).
 //! - A thread runs until [`CallId::ExitThread`]; [`CallId::Exit`] ends every
 //!   thread. The main thread cannot exit alone, and replies (or waits for its
 //!   first request) only once it is the only thread: like `exec`, a request
@@ -855,15 +862,20 @@ pub struct ReadyRequest {
     /// Otherwise in the runner's executable segments, or
     /// [`Status::InvalidArgument`].
     pub upcall_entry: u64,
+    /// Address of the main thread's pending-interrupt byte, also in a process
+    /// clone (see [Upcalls](crate#upcalls)); one the kernel cannot write kills
+    /// the process.
+    pub pending_interrupt_addr: u64,
 }
 
 impl ReadyRequest {
     /// For this [`ABI_VERSION`].
-    pub const fn new(upcall_entry: u64) -> Self {
+    pub const fn new(upcall_entry: u64, pending_interrupt_addr: u64) -> Self {
         Self {
             abi_version: ABI_VERSION,
             reserved: Reserved::Zero,
             upcall_entry,
+            pending_interrupt_addr,
         }
     }
 }
@@ -953,7 +965,8 @@ pub enum CloneKind {
 /// with the given FS and GS bases (valid user addresses, or zero), and a
 /// copy of the calling thread's extended state. Its upcalls go on
 /// `upcall_stack`: page-aligned, nonempty, in
-/// [`RUNNER_MANAGED_MIN`]..[`USER_END`].
+/// [`RUNNER_MANAGED_MIN`]..[`USER_END`]; `pending_interrupt_addr` is as
+/// [`ReadyRequest::pending_interrupt_addr`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, TryFromBytes, IntoBytes, Immutable, KnownLayout)]
 #[repr(C)]
 pub struct CloneRequest {
@@ -963,6 +976,7 @@ pub struct CloneRequest {
     pub fs_base: u64,
     pub gs_base: u64,
     pub upcall_stack: UserRange,
+    pub pending_interrupt_addr: u64,
 }
 
 /// A [`CloneRequest`]'s thread: where it starts, and what it starts with.
@@ -972,6 +986,7 @@ pub struct NewThread {
     pub fs_base: u64,
     pub gs_base: u64,
     pub upcall_stack: UserRange,
+    pub pending_interrupt_addr: u64,
 }
 
 impl CloneRequest {
@@ -981,6 +996,7 @@ impl CloneRequest {
             fs_base,
             gs_base,
             upcall_stack,
+            pending_interrupt_addr,
         } = thread;
         Self {
             kind,
@@ -989,6 +1005,7 @@ impl CloneRequest {
             fs_base,
             gs_base,
             upcall_stack,
+            pending_interrupt_addr,
         }
     }
 }
@@ -1145,8 +1162,8 @@ impl UpcallFlags {
     }
 }
 
-/// See [Upcalls](crate#upcalls). An upcall while `rsp` is on the thread's
-/// upcall stack kills the process.
+/// See [Upcalls](crate#upcalls). A syscall or exception upcall while `rsp` is
+/// on the thread's upcall stack kills the process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, TryFromBytes, IntoBytes, Immutable, KnownLayout)]
 #[repr(C)]
 pub struct UpcallFrame {
@@ -1318,7 +1335,7 @@ mod tests {
                 "{id:?}"
             );
         };
-        check(CallId::Ready, ReadyRequest::new(0).as_bytes(), 4);
+        check(CallId::Ready, ReadyRequest::new(0, 0).as_bytes(), 4);
         check(
             CallId::Protect,
             ProtectRequest::new(range, Prot::Read).as_bytes(),

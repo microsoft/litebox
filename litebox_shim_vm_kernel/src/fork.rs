@@ -47,6 +47,7 @@ impl Inner {
             fs_base: r.fs_base,
             gs_base: r.gs_base,
             upcall_stack: r.upcall_stack,
+            pending_interrupt_addr: r.pending_interrupt_addr,
         };
         if thread != NewThread::default() {
             return Err(Status::InvalidArgument);
@@ -147,7 +148,11 @@ impl Inner {
             armed_deadline: Cell::new(None),
             notified: Cell::new(false),
             shared: Cell::new(false),
-            threads: RefCell::new(alloc::vec![new_thread(Thread::cloned(thread, slot))]),
+            threads: RefCell::new(alloc::vec![new_thread(Thread::cloned(
+                thread,
+                slot,
+                self.main_pending_interrupt_addr(),
+            ))]),
             // As Linux's `fork`: the clone has used none.
             reaped_usage: Cell::new(crate::usage::CpuUsage::default()),
             broker_usage: alloc::sync::Arc::default(),
@@ -162,6 +167,16 @@ impl Inner {
                     .is_some_and(|config| config.give_up_once),
             ),
         })
+    }
+
+    fn main_pending_interrupt_addr(&self) -> u64 {
+        self.threads
+            .borrow()
+            .iter()
+            .find(|thread| thread.is_main())
+            .expect("a process keeps its main thread")
+            .pending_interrupt_addr
+            .get()
     }
 
     /// A process clone not adopted yet (see the module docs), which runs

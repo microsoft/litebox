@@ -47,8 +47,9 @@ pub(crate) struct SwitchState {
     /// Set while guest code runs, and while `vmu_enter_guest` switches to it;
     /// decides who an upcall is for.
     in_guest: AtomicBool,
-    /// An interrupt upcall arrived while the runner ran; the next guest
-    /// entry handles it instead (it may be due to the guest).
+    /// An interrupt upcall arrived while the runner ran, or was due while it
+    /// was on its upcall stack, where the kernel sets this instead; the next
+    /// guest entry handles it (it may be due to the guest).
     pending_interrupt: AtomicBool,
     /// The kernel's ID of the thread.
     thread: AtomicU64,
@@ -138,6 +139,12 @@ pub(crate) fn current() -> &'static SwitchState {
         // `spawn`), which lives as long as the thread.
         base => unsafe { &*(base as *const SwitchState) },
     }
+}
+
+/// Address of the main thread's [`SwitchState::pending_interrupt`], for the
+/// kernel.
+pub(crate) fn main_pending_interrupt_addr() -> u64 {
+    MAIN.state.pending_interrupt.as_ptr() as u64
 }
 
 /// The kernel's ID of the calling thread.
@@ -550,6 +557,8 @@ extern "C" fn upcall_dispatch(frame: *const UpcallFrame) -> ! {
         // Interrupted on the way into the guest: the guest context is intact,
         // unlike the registers, which are partly the runner's.
         state.in_guest.store(false, Ordering::Relaxed);
+        // The kernel may just have set it, too: only before handling the
+        // interrupt, which then also handles that one's cause.
         state.pending_interrupt.store(false, Ordering::Relaxed);
         // Safety: `run_thread_arch` is active (the guest was being entered).
         unsafe { vmu_guest_interrupt_upcall() }
@@ -716,6 +725,7 @@ pub(crate) fn spawn(
         fs_base: unsafe { litebox::arch::x86_64::rdfsbase() } as u64,
         gs_base: core::ptr::from_ref(&record.state) as u64,
         upcall_stack: record.upcall_stack.range(),
+        pending_interrupt_addr: record.state.pending_interrupt.as_ptr() as u64,
     };
     match kcall::clone_thread(thread) {
         Ok(_) => {

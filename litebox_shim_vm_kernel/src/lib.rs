@@ -60,7 +60,6 @@ use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use core::ops::Range;
 use core::sync::atomic::AtomicU64;
-use core::time::Duration;
 use litebox::shim::{ContinueOperation, EnterShim, Exception, ExceptionInfo};
 use litebox::utils::TruncateExt as _;
 use litebox_broker_core::BrokerError;
@@ -76,7 +75,7 @@ use litebox_common_vm_abi::{
     ReleaseRequest, Request, RestrictRequest, SetTimerRequest, Sharing, StartupInfo, Status,
     UnmapRequest, UpcallFlags, UpcallFrame, UpcallKind, UserRange, WallClock,
 };
-use litebox_platform::time::{Instant as _, TimeProvider as _};
+use litebox_platform::time::TimeProvider as _;
 #[cfg(doc)]
 use litebox_platform_vm_kernel::UserThreadState;
 use litebox_platform_vm_kernel::cpu;
@@ -133,9 +132,8 @@ pub trait ProcessTimer: Sync {
     fn arm_if_earlier(&self, deadline: Instant);
 
     /// Whether a deadline that has passed may be left to software, unarmed:
-    /// the shim then takes its interrupt itself, and rechecks a retried
-    /// upcall's deadlines at once. Otherwise every deadline is armed, for the
-    /// timer to interrupt, and a retry waits for its own interrupt.
+    /// the shim then takes its interrupt itself. Otherwise every deadline is
+    /// armed, for the timer to interrupt.
     fn may_leave_passed_to_software(&self) -> bool;
 }
 
@@ -1074,6 +1072,9 @@ impl Inner {
                     return Flow::Return(Err(Status::InvalidArgument));
                 }
                 let upcall_entry = (entry != 0).then_some(entry);
+                thread
+                    .pending_interrupt_addr
+                    .set(ready.pending_interrupt_addr);
                 if self.broker.is_launched() {
                     // It has no request: it serves until it exits.
                     *self.state.borrow_mut() = State::Serving { upcall_entry };
@@ -1481,55 +1482,23 @@ enum InterruptAction {
     /// Before the deadline: another interrupt, or the timer fired early
     /// (e.g., a one-shot count capped short of it). Arm it again.
     Rearm,
-    /// Due, but the runner is still taking an earlier upcall, which a nested
-    /// one would overwrite: fire again shortly. The deadline stays (past), so
-    /// a re-arm in the meantime (a kernel call from the upcall stack) is taken
-    /// at once and retries again; runners rarely make one there.
-    Retry,
+    /// Due, but the runner is still on its upcall stack, where another upcall
+    /// would overwrite the frame: set its pending-interrupt byte instead, as
+    /// it would for an upcall in its own code.
+    SetPending,
     /// Due: deliver [`UpcallKind::Interrupt`].
     Deliver,
 }
 
 impl InterruptAction {
-    /// Ample for the runner to leave the upcall stack, without spinning on
-    /// retries.
-    const UPCALL_STACK_RETRY: Duration = Duration::from_micros(100);
-
     /// `deadline` is the armed one, if any.
     fn decide(deadline: Option<Instant>, now: Instant, on_upcall_stack: bool) -> Self {
         match deadline {
             None => Self::Ignore,
             Some(deadline) if now < deadline => Self::Rearm,
-            Some(_) if on_upcall_stack => Self::Retry,
+            Some(_) if on_upcall_stack => Self::SetPending,
             Some(_) => Self::Deliver,
         }
-    }
-
-    /// When [`Self::Retry`] fires again: shortly, or at the slice end if
-    /// earlier, and with `every_deadline`, at the broker's or the process's
-    /// deadline (one still to come) if earlier still; `None` to preempt, once
-    /// the slice end or the broker's deadline is due.
-    fn retry_at(
-        slice_end: Option<Instant>,
-        broker: Option<Instant>,
-        process: Option<Instant>,
-        now: Instant,
-        every_deadline: bool,
-    ) -> Option<Instant> {
-        let due = |deadline: Option<Instant>| deadline.is_some_and(|deadline| now >= deadline);
-        if due(slice_end) || due(broker) {
-            return None;
-        }
-        let retry = now.saturating_add(Self::UPCALL_STACK_RETRY);
-        let mut at = slice_end.map_or(retry, |slice_end| slice_end.min(retry));
-        if every_deadline {
-            let process = process.filter(|&deadline| deadline > now);
-            at = [broker, process]
-                .into_iter()
-                .flatten()
-                .fold(at, Instant::min);
-        }
-        Some(at)
     }
 }
 
@@ -1622,9 +1591,11 @@ impl Inner {
     /// once the armed deadline has passed. Otherwise resumes:
     /// - with no deadline armed, there is nothing to deliver;
     /// - before the deadline, this re-arms it (e.g., the timer fired early,
-    ///   as a one-shot count capped short of it);
-    /// - on the upcall stack, the runner is still taking an earlier upcall
-    ///   (which a nested one would overwrite), so this retries shortly.
+    ///   as a one-shot count capped short of it).
+    ///
+    /// On the upcall stack, the runner is still taking an earlier upcall
+    /// (which a nested one would overwrite), so this sets its
+    /// pending-interrupt byte instead (see `litebox_common_vm_abi`, Upcalls).
     fn on_interrupt(&self, thread: &Thread, ctx: &mut PtRegs) -> ContinueOperation {
         self.broker.poll_events();
         if self.broker.take_published() {
@@ -1652,24 +1623,22 @@ impl Inner {
                 self.rearm_timer(thread);
                 ContinueOperation::Resume
             }
-            InterruptAction::Retry => {
-                // Takes the pending interrupts (e.g., the last retry's
-                // timer). Otherwise, if handling outlasts a retry,
-                // the thread never runs. The retry polls for them.
-                cpu::relax();
-                self.retry_upcall(thread, broker, now)
-            }
             // Kept until there is an upcall entry to deliver it to.
-            InterruptAction::Deliver if self.upcall_entry().is_none() => {
+            InterruptAction::SetPending | InterruptAction::Deliver
+                if self.upcall_entry().is_none() =>
+            {
                 self.arm_timer(thread, None);
                 ContinueOperation::Resume
             }
-            InterruptAction::Deliver => {
+            action @ (InterruptAction::SetPending | InterruptAction::Deliver) => {
                 // For the other threads too.
                 self.expire_deadline();
                 // The upcall is for everything published so far.
                 self.notified.set(false);
                 thread.kicked.set(false);
+                if action == InterruptAction::SetPending {
+                    return self.set_pending_interrupt(thread);
+                }
                 self.upcall(
                     thread,
                     ctx,
@@ -1683,33 +1652,12 @@ impl Inner {
         }
     }
 
-    /// Retries [`UpcallKind::Interrupt`] shortly, the runner being on its
-    /// upcall stack: only the upcall waits ([`InterruptAction::retry_at`]).
-    /// `broker` and `now` are the interrupt's samples, taken again after a
-    /// poll if passed deadlines are left to software.
-    fn retry_upcall(
-        &self,
-        thread: &Thread,
-        mut broker: Option<Instant>,
-        mut now: Instant,
-    ) -> ContinueOperation {
-        let every = self.timer.may_leave_passed_to_software();
-        if every {
-            // What the relax took (e.g., a device's interrupt), at once.
-            self.broker.poll_events();
-            self.take_notified(thread);
-            broker = self.broker_deadline(thread);
-            now = self.platform.now();
-            // The other threads' wakes do not wait for this one's upcall.
-            self.expire_deadline();
+    /// Kills the process if it cannot write the byte.
+    fn set_pending_interrupt(&self, thread: &Thread) -> ContinueOperation {
+        if copy_to_user(thread.pending_interrupt_addr.get(), &[1]).is_err() {
+            return self.kill_and_stop("cannot set the pending-interrupt byte");
         }
-        let slice_end = thread.slice_end.get();
-        let process = self.armed_deadline.get();
-        let Some(at) = InterruptAction::retry_at(slice_end, broker, process, now, every) else {
-            thread.suspended.set(Suspended::Preempted);
-            return ContinueOperation::Terminate;
-        };
-        self.arm_timer(thread, Some(at));
+        self.rearm_timer(thread);
         ContinueOperation::Resume
     }
 }
@@ -2047,7 +1995,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn interrupts_wait_out_early_fires_and_upcall_delivery() {
+    fn interrupts_wait_out_early_fires_and_nest_no_upcall() {
         let at = Instant::from_nanos;
         assert_eq!(
             InterruptAction::decide(None, at(100), false),
@@ -2062,32 +2010,15 @@ mod tests {
             InterruptAction::decide(Some(at(200)), at(100), true),
             InterruptAction::Rearm
         );
-        // Due while the runner takes another upcall: retry, not kill.
+        // Due while the runner takes another upcall: not a nested one.
         assert_eq!(
             InterruptAction::decide(Some(at(100)), at(150), true),
-            InterruptAction::Retry
+            InterruptAction::SetPending
         );
         assert_eq!(
             InterruptAction::decide(Some(at(100)), at(100), false),
             InterruptAction::Deliver
         );
-        // A retry comes shortly, capped by the slice end and, with every
-        // deadline, by the broker's and the process's still to come; a due
-        // slice end or broker deadline preempts.
-        let retry_at = InterruptAction::retry_at;
-        let retry = Some(at(150 + 100_000));
-        let (slice_end, broker, process) = (Some(at(300)), Some(at(250)), Some(at(200)));
-        assert_eq!(retry_at(None, broker, process, at(150), false), retry);
-        assert_eq!(
-            retry_at(slice_end, broker, process, at(150), false),
-            slice_end
-        );
-        assert_eq!(retry_at(None, None, Some(at(100)), at(150), true), retry);
-        assert_eq!(retry_at(slice_end, broker, process, at(150), true), process);
-        for every in [false, true] {
-            assert_eq!(retry_at(Some(at(150)), None, None, at(150), every), None);
-            assert_eq!(retry_at(None, Some(at(100)), None, at(150), every), None);
-        }
     }
 
     #[test]

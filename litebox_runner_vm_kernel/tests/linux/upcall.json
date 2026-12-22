@@ -1,0 +1,6 @@
+[
+  { "argv": ["/upcall"], "expect_stdout": "upcall: ok\n", "expect_stderr": "" },
+  { "argv": ["/upcall", "thread"], "expect_stdout": "upcall: ok\n", "expect_stderr": "" },
+  { "argv": ["/upcall-dyn", "thread"], "expect_stdout": "upcall: ok\n", "expect_stderr": "" },
+  { "argv": ["/upcall", "suspend"], "expect_stdout": "upcall: ok\n", "expect_stderr": "" }
+]

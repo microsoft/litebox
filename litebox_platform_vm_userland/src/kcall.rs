@@ -95,7 +95,10 @@ pub fn log(level: LogLevel, message: &str) {
 ///
 /// See [`call`].
 pub fn ready(upcall_entry: usize) -> Result<Message, Status> {
-    let result = call(&ReadyRequest::new(upcall_entry as u64));
+    let result = call(&ReadyRequest::new(
+        upcall_entry as u64,
+        crate::thread::main_pending_interrupt_addr(),
+    ));
     crate::thread::current();
     result
 }
