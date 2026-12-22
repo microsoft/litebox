@@ -1,6 +1,6 @@
 [package]
 name = "litebox_common_lvbs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/microsoft/litebox"
@@ -8,7 +8,7 @@ description = "Shared VSM/HEKI wire types and constants for the LiteBox LVBS pla
 
 [dependencies]
 bitflags = "2.9.0"
-litebox = { path = "../litebox/", version = "0.1.0" }
+litebox = { path = "../litebox/", version = "0.2.0" }
 num_enum = { version = "0.7.3", default-features = false }
 thiserror = { version = "2.0.6", default-features = false }
 zerocopy = { version = "0.8", default-features = false, features = ["derive"] }

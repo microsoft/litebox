@@ -1,6 +1,6 @@
 [package]
 name = "litebox_runner_linux_userland"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/microsoft/litebox"
@@ -10,14 +10,14 @@ description = "Run Linux programs with LiteBox on unmodified Linux"
 anyhow = "1.0.97"
 clap = { version = "4.5.33", features = ["derive"] }
 libc = { version = "0.2.169", default-features = false }
-litebox = { version = "0.1.0", path = "../litebox" }
-litebox_common_linux = { version = "0.1.0", path = "../litebox_common_linux" }
-litebox_platform_linux_userland = { version = "0.1.0", path = "../litebox_platform_linux_userland" }
-litebox_shim_linux = { version = "0.1.0", path = "../litebox_shim_linux" }
-litebox_syscall_rewriter = { version = "0.1.0", path = "../litebox_syscall_rewriter" }
+litebox = { version = "0.2.0", path = "../litebox" }
+litebox_common_linux = { version = "0.2.0", path = "../litebox_common_linux" }
+litebox_platform_linux_userland = { version = "0.2.0", path = "../litebox_platform_linux_userland" }
+litebox_shim_linux = { version = "0.2.0", path = "../litebox_shim_linux" }
+litebox_syscall_rewriter = { version = "0.2.0", path = "../litebox_syscall_rewriter" }
 memmap2 = "0.9.8"
 tracing-subscriber = { version = "0.3.22", features = ["env-filter"] }
-litebox_util_log = { version = "0.1.0", path = "../litebox_util_log", features = ["backend_tracing"] }
+litebox_util_log = { version = "0.2.0", path = "../litebox_util_log", features = ["backend_tracing"] }
 
 [dev-dependencies]
 sha2 = "0.11"
