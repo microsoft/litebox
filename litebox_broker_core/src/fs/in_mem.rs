@@ -890,8 +890,9 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
             }
             Some(Node::File(file)) => {
                 let mut file = file.write();
-                if parent.perms.requires_entry_owner(caller_uid)
-                    && file.perms.userinfo.user != caller_uid
+                if !parent
+                    .perms
+                    .may_remove(caller_uid, file.perms.userinfo.user)
                 {
                     return Err(UnlinkError::NotTheOwner);
                 }
@@ -922,8 +923,9 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
             }
             Some(Node::Dir(child)) => {
                 let mut child = child.write();
-                if parent.perms.requires_entry_owner(caller_uid)
-                    && child.perms.userinfo.user != caller_uid
+                if !parent
+                    .perms
+                    .may_remove(caller_uid, child.perms.userinfo.user)
                 {
                     return Err(RmdirError::NotTheOwner);
                 }
@@ -1359,6 +1361,10 @@ struct Permissions {
 impl Permissions {
     fn requires_entry_owner(&self, caller_uid: u32) -> bool {
         super::backend::requires_entry_owner(caller_uid, self.mode, self.userinfo.user)
+    }
+
+    fn may_remove(&self, caller_uid: u32, entry_uid: u32) -> bool {
+        !self.requires_entry_owner(caller_uid) || entry_uid == caller_uid
     }
 
     fn permission_check(&self) -> PermissionCheck {

@@ -1045,9 +1045,7 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
             })
     }
 
-    // Check the visible entry before copy-up or whiteout creation. Internal marker
-    // cleanup is not a guest removal and runs as the overlay's own root user.
-    fn may_remove(
+    fn may_rename_entry(
         &self,
         caller_uid: u32,
         dir: &ResolvedDir,
@@ -1057,7 +1055,20 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
         let parent = backend
             .status(Caller::default(), HandleRef::Dir(handle))
             .map_err(file_status_to_open_error)?;
-        if !super::backend::requires_entry_owner(caller_uid, parent.mode, parent.owner.user) {
+        self.may_remove(caller_uid, dir, entry, parent.mode, parent.owner.user)
+    }
+
+    // Check the visible entry before copy-up or whiteout creation. Internal marker
+    // cleanup is not a guest removal and runs as the overlay's own root user.
+    fn may_remove(
+        &self,
+        caller_uid: u32,
+        dir: &ResolvedDir,
+        entry: &ResolvedEntry,
+        parent_mode: Mode,
+        parent_uid: u32,
+    ) -> Result<bool, OpenError> {
+        if !super::backend::requires_entry_owner(caller_uid, parent_mode, parent_uid) {
             return Ok(true);
         }
         let (_, backend, parent) = self.entry_layer(dir, entry)?;
@@ -1067,6 +1078,9 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
         else {
             return Err(PathError::NoSuchFileOrDirectory.into());
         };
+        if let Some(permissions) = target.resolver_permissions() {
+            return Ok(permissions.owner.user == caller_uid);
+        }
         let status = backend
             .resolved_status(Caller::default(), &target)
             .map_err(file_status_to_open_error)?;
@@ -2026,6 +2040,9 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         if !valid(name) {
             return Err(PathError::InvalidPathname.into());
         }
+        let PermissionCheck::ByResolver(parent) = dir.permissions.clone() else {
+            return Err(UnlinkError::Io);
+        };
         let OverlayWalkingDir {
             path,
             resolved,
@@ -2037,7 +2054,13 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
             .map_err(open_to_unlink_error)?
             .ok_or(PathError::NoSuchFileOrDirectory)?;
         if !self
-            .may_remove(caller_uid, &resolved, &entry)
+            .may_remove(
+                caller_uid,
+                &resolved,
+                &entry,
+                parent.mode,
+                parent.owner.user,
+            )
             .map_err(open_to_unlink_error)?
         {
             return Err(UnlinkError::NotTheOwner);
@@ -2087,6 +2110,9 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         if !valid(name) {
             return Err(PathError::InvalidPathname.into());
         }
+        let PermissionCheck::ByResolver(parent) = dir.permissions.clone() else {
+            return Err(RmdirError::Io);
+        };
         let OverlayWalkingDir {
             path,
             resolved,
@@ -2098,7 +2124,13 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
             .map_err(open_to_rmdir_error)?
             .ok_or(PathError::NoSuchFileOrDirectory)?;
         if !self
-            .may_remove(caller_uid, &resolved, &entry)
+            .may_remove(
+                caller_uid,
+                &resolved,
+                &entry,
+                parent.mode,
+                parent.owner.user,
+            )
             .map_err(open_to_rmdir_error)?
         {
             return Err(RmdirError::NotTheOwner);
@@ -2229,7 +2261,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
             return Err(RenameError::NotEmpty);
         }
         if !self
-            .may_remove(caller_uid, &old_dir, &source)
+            .may_rename_entry(caller_uid, &old_dir, &source)
             .map_err(open_to_rename_error)?
         {
             return Err(RenameError::NotTheOwner);
@@ -2245,7 +2277,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
             .map_err(open_to_rename_error)?;
         if let Some(destination) = &destination {
             if !self
-                .may_remove(caller_uid, &new_dir, destination)
+                .may_rename_entry(caller_uid, &new_dir, destination)
                 .map_err(open_to_rename_error)?
             {
                 return Err(RenameError::NotTheOwner);

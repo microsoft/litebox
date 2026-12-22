@@ -266,7 +266,8 @@ fn test_sticky_directory() {
     );
     let mut runner = Runner::new(&target, "sticky_directory");
     let tmp = runner.tar_dir().join("tmp");
-    std::fs::create_dir_all(tmp.join("foreign-dir")).unwrap();
+    std::fs::create_dir_all(tmp.join("foreign-dir/child")).unwrap();
+    std::os::unix::fs::symlink("missing", tmp.join("foreign-link")).unwrap();
     let file = tmp.join("foreign-file");
     std::fs::write(&file, b"original").unwrap();
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o660)).unwrap();
@@ -282,6 +283,36 @@ fn test_sticky_directory() {
         .arg("/tmp")
         .output();
     assert!(String::from_utf8_lossy(&output).contains("sticky directory ok"));
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn test_sticky_directory_ownership() {
+    let name = "sticky_directory_ownership";
+    let target = common::compile("./tests/sticky_directory.c", name, true, false);
+    let mut root = Runner::new(&target, name);
+    let socket = unique_test_socket_path(name);
+    let guests = [(1002, "denied"), (1000, "owner"), (1002, "cleared")];
+    let broker = spawn_test_broker(
+        &socket,
+        litebox_broker_core::PolicyEngine::with_host_guaranteed_rights(
+            litebox_broker_core::ObjectRights::all(),
+        ),
+        &[root.tar_dir()],
+        1 + guests.len(),
+    );
+    root.broker_socket(&socket)
+        .guest_uid(0)
+        .args(["/tmp", "root"])
+        .run();
+    for (uid, operation) in guests {
+        Runner::new_with_rootfs(&target, name)
+            .broker_socket(&socket)
+            .guest_uid(uid)
+            .args(["/tmp", operation])
+            .run();
+    }
+    broker.join();
 }
 
 #[test]
