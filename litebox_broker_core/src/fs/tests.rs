@@ -4758,7 +4758,7 @@ mod overlay {
 }
 
 mod devices {
-    use super::{Caller, FileType, Mode, OFlags, Resolver, TestPlatform, USER};
+    use super::{Caller, FileType, Mode, OFlags, Resolver, SeekWhence, TestPlatform, USER};
     use crate::fs::composer::Composer;
     use crate::fs::devices::Devices;
     use crate::fs::errors::{OpenError, PathError};
@@ -4854,6 +4854,33 @@ mod devices {
 
         for file in [&stdin, &stdout, &stderr, &urandom] {
             assert!(fs.terminal(file).is_none());
+        }
+    }
+
+    #[test]
+    fn zero_fills_reads_and_discards_writes() {
+        let fs = devices_fs(Arc::new(TestStdioProvider::default()));
+        assert!(names(&fs, "/dev").iter().any(|name| name == "zero"));
+        let mut zero = fs
+            .open(USER, None, "/dev/zero", OFlags::RDWR, Mode::empty())
+            .unwrap();
+        let status = fs.handle_status(Caller::default(), &zero).unwrap();
+        assert_eq!(status.file_type, FileType::CharacterDevice);
+        assert_eq!(
+            status.node_info.rdev.map(core::num::NonZeroU64::get),
+            Some(0x105)
+        );
+        assert_eq!(fs.write(&mut zero, b"discard", None).unwrap(), 7);
+        assert_eq!(
+            fs.seek(&mut zero, 42, SeekWhence::RelativeToBeginning)
+                .unwrap(),
+            0
+        );
+        assert_eq!(fs.read(&mut zero, &mut [], None).unwrap(), 0);
+        for length in [70_000, 1] {
+            let mut buffer = vec![0xff; length];
+            assert_eq!(fs.read(&mut zero, &mut buffer, None).unwrap(), length);
+            assert!(buffer.iter().all(|&byte| byte == 0));
         }
     }
 
