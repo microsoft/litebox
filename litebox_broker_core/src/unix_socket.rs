@@ -56,7 +56,7 @@ use spin::{Mutex, MutexGuard, rwlock::RwLock};
 use crate::channel::{Channel, ChannelState, Waiter, Wakeups};
 use crate::fd::OpenFile;
 use crate::fs::File;
-use crate::object::{ObjectEntry, ObjectRights, ObjectTransfer, StatusFlags};
+use crate::object::{ObjectEntry, ObjectGrant, ObjectRights, StatusFlags};
 use crate::readiness::{ReadinessRegistration, ReadinessSink, ReadinessWatchers};
 use crate::socket::SocketOptions;
 use crate::transfer::{append_to_queue, copy_from_queue, take_from_queue};
@@ -783,7 +783,7 @@ fn accept(
                 Err(BrokerError::would_block(lease.nonblocking))
             };
         };
-        accepted.unaccepted.store(false, Ordering::SeqCst);
+        accepted.in_listener_backlog.store(false, Ordering::SeqCst);
         listener
             .sockets
             .refund(&listener.quota, CONNECTION_OVERHEAD);
@@ -1141,9 +1141,10 @@ impl SocketHold {
         socket.holders.fetch_add(1, Ordering::SeqCst);
         Self(Arc::clone(socket))
     }
+}
 
-    /// Returns another hold on the same socket.
-    pub(crate) fn duplicate(&self) -> Self {
+impl Clone for SocketHold {
+    fn clone(&self) -> Self {
         Self::of(&self.0)
     }
 }
@@ -1153,7 +1154,7 @@ impl Drop for SocketHold {
         // The last hold on a carried socket leaves it reached only by
         // messages, which may be garbage.
         if self.0.holders.fetch_sub(1, Ordering::SeqCst) == 1
-            && self.0.carried.load(Ordering::SeqCst) != 0
+            && self.0.in_flight_refs.load(Ordering::SeqCst) != 0
         {
             self.0.sockets.collect_possible_garbage();
         }
@@ -1169,10 +1170,9 @@ pub(crate) struct UnixSockets {
     /// received. Every carried socket joins and leaves flight under this
     /// lock, which the collector holds throughout.
     in_flight: Mutex<InFlight>,
-    /// Nonzero while messages queued for carried sockets may carry sockets
-    /// themselves, which garbage needs. Each such queuing changes it, so a
-    /// collection that found none clears it only if none raced it.
-    cyclic: AtomicUsize,
+    /// Queuing a socket increments this generation if it could form a cycle.
+    /// Zero lets the collector skip the scan.
+    cycle_generation: AtomicUsize,
     /// Whether a queuing moved a socket that nothing holds into a carried
     /// socket's queue, after which a sender must collect.
     recheck: AtomicBool,
@@ -1192,7 +1192,7 @@ impl UnixSockets {
         Self {
             names: RwLock::new(HashMap::new()),
             in_flight: Mutex::new(InFlight::default()),
-            cyclic: AtomicUsize::new(0),
+            cycle_generation: AtomicUsize::new(0),
             recheck: AtomicBool::new(false),
             queued: Mutex::new(0),
             max_queued: limits.max_total_unix_socket_bytes,
@@ -1251,10 +1251,10 @@ impl UnixSockets {
     /// either sees the queued messages or ran before the check here.
     fn note_queued(&self, receiver: &Socket, objects: &[InFlightObject]) {
         if objects.iter().any(InFlightObject::is_socket)
-            && (receiver.carried.load(Ordering::SeqCst) != 0
-                || receiver.unaccepted.load(Ordering::SeqCst))
+            && (receiver.in_flight_refs.load(Ordering::SeqCst) != 0
+                || receiver.in_listener_backlog.load(Ordering::SeqCst))
         {
-            self.cyclic.fetch_add(1, Ordering::SeqCst);
+            self.cycle_generation.fetch_add(1, Ordering::SeqCst);
             // A socket whose last hold went while the send carried it was
             // live then only through the send.
             if objects.iter().any(|object| {
@@ -1279,7 +1279,7 @@ impl UnixSockets {
     /// Reclaims garbage even if none was noted since the last collection,
     /// while queued messages may carry sockets in a cycle.
     fn collect_possible_garbage(&self) {
-        if self.cyclic.load(Ordering::SeqCst) != 0 {
+        if self.cycle_generation.load(Ordering::SeqCst) != 0 {
             self.in_flight.lock().maybe_garbage = true;
             self.collect_garbage();
         }
@@ -1308,7 +1308,7 @@ impl UnixSockets {
     }
 
     fn collect_garbage_pass(&self) -> bool {
-        let generation = self.cyclic.load(Ordering::SeqCst);
+        let generation = self.cycle_generation.load(Ordering::SeqCst);
         if generation == 0 {
             return false;
         }
@@ -1334,7 +1334,7 @@ impl UnixSockets {
                 Ok(false) => {
                     // A queuing that raced the search changed the generation,
                     // so it keeps its cycle noted.
-                    let _ = self.cyclic.compare_exchange(
+                    let _ = self.cycle_generation.compare_exchange(
                         generation,
                         0,
                         Ordering::SeqCst,
@@ -1387,14 +1387,13 @@ fn purge_garbage(
     candidates
         .try_reserve(in_flight.sockets.len())
         .map_err(|_| BrokerError::OutOfMemory)?;
-    for (&key, carried) in &in_flight.sockets {
-        let count = carried.socket.carried.load(Ordering::SeqCst);
-        if carried.socket.holders.load(Ordering::SeqCst) == 0 {
+    for (&key, socket) in &in_flight.sockets {
+        if socket.holders.load(Ordering::SeqCst) == 0 {
             candidates.insert(
                 key,
                 Candidate {
-                    socket: Arc::clone(&carried.socket),
-                    carried: count,
+                    socket: Arc::clone(socket),
+                    in_flight_refs: socket.in_flight_refs.load(Ordering::SeqCst),
                     internal: 0,
                     children: Vec::new(),
                     live: false,
@@ -1403,13 +1402,13 @@ fn purge_garbage(
         }
     }
     let mut nested = false;
-    for (key, carried) in &in_flight.sockets {
+    for (key, socket) in &in_flight.sockets {
         let candidate = candidates.contains_key(key);
         if !candidate && nested {
             continue;
         }
         let mut children = Vec::new();
-        carried.socket.carried_socket_keys(&mut children, held)?;
+        socket.carried_socket_keys(&mut children, held)?;
         nested |= !children.is_empty();
         if !candidate {
             continue;
@@ -1430,7 +1429,7 @@ fn purge_garbage(
     live.try_reserve_exact(candidates.len())
         .map_err(|_| BrokerError::OutOfMemory)?;
     for (key, candidate) in candidates.iter_mut() {
-        if candidate.internal < candidate.carried {
+        if candidate.internal < candidate.in_flight_refs {
             candidate.live = true;
             live.push(*key);
         }
@@ -1454,28 +1453,19 @@ fn purge_garbage(
     Ok(nested)
 }
 
-/// The sockets that messages carry, keyed by their objects'
-/// addresses.
+/// Sockets carried by messages. Each `Arc` keeps its address unique while registered.
 #[derive(Default)]
 struct InFlight {
-    sockets: HashMap<usize, CarriedSocket>,
+    sockets: HashMap<usize, Arc<Socket>>,
     /// Whether garbage may have been left since the last collection.
     maybe_garbage: bool,
-}
-
-/// A socket that messages carry, as many times as its
-/// [`Socket::carried`] counts.
-struct CarriedSocket {
-    /// The socket's object, kept allocated so its key stays unique.
-    _object: Weak<RwLock<ObjectEntry>>,
-    socket: Arc<Socket>,
 }
 
 /// A carried socket the collector examines.
 struct Candidate {
     socket: Arc<Socket>,
     /// Number of carried references to it.
-    carried: usize,
+    in_flight_refs: usize,
     /// Number of those that candidates' messages, including its own, hold.
     internal: usize,
     /// Keys of the carried sockets this socket's messages carry.
@@ -1483,9 +1473,9 @@ struct Candidate {
     live: bool,
 }
 
-struct InFlightObject {
-    object: Arc<RwLock<ObjectEntry>>,
-    rights: ObjectRights,
+pub(crate) struct InFlightObject {
+    pub(crate) object: Arc<RwLock<ObjectEntry>>,
+    pub(crate) rights: ObjectRights,
     /// The socket the object is, counted in flight, if it is a Unix socket.
     socket: Option<Arc<Socket>>,
     _charge: InFlightCharge,
@@ -1508,12 +1498,9 @@ impl InFlightObject {
                 .map_err(|_| BrokerError::OutOfMemory)?;
             in_flight
                 .sockets
-                .entry(key_of(&object))
-                .or_insert_with(|| CarriedSocket {
-                    _object: Arc::downgrade(&object),
-                    socket: Arc::clone(socket),
-                });
-            socket.carried.fetch_add(1, Ordering::SeqCst);
+                .entry(key_of(socket))
+                .or_insert_with(|| Arc::clone(socket));
+            socket.in_flight_refs.fetch_add(1, Ordering::SeqCst);
         }
         Ok(Self {
             object,
@@ -1527,64 +1514,42 @@ impl InFlightObject {
         self.socket.is_some()
     }
 
-    fn socket_key(&self) -> Option<usize> {
-        self.is_socket().then(|| key_of(&self.object))
-    }
-
-    /// Returns another reference to the object, which stays in flight.
-    fn duplicate(&self) -> ObjectTransfer {
-        ObjectTransfer {
-            object: Arc::clone(&self.object),
-            unix_hold: self.socket.as_ref().map(SocketHold::of),
-            rights: self.rights,
-        }
-    }
-
-    /// Takes the reference out of flight once its receiver holds its own,
-    /// returning whether that hold went first, leaving possible garbage.
-    fn land(mut self) -> bool {
-        self.stop_counting(false)
+    /// A peek already holds the incoming channel lock, so use the cached
+    /// socket instead of locking the object to look it up again.
+    pub(crate) fn hold_socket(&self) -> Option<SocketHold> {
+        self.socket.as_ref().map(SocketHold::of)
     }
 
     /// Takes the reference out of flight to discard it.
     fn discard(mut self) -> Arc<RwLock<ObjectEntry>> {
-        let _ = self.stop_counting(true);
+        self.stop_counting(true);
         Arc::clone(&self.object)
     }
 
-    /// Stops counting the reference in flight, noting that the carried socket
-    /// may have become garbage if `discarded` or if nothing holds it while
-    /// other messages still carry it, and returns whether it noted that.
-    fn stop_counting(&mut self, discarded: bool) -> bool {
+    /// Discarding a reference rather than handing it to a grant may leave garbage.
+    fn stop_counting(&mut self, discarded: bool) {
         let Some(socket) = self.socket.take() else {
-            return false;
+            return;
         };
         let mut in_flight = socket.sockets.in_flight.lock();
-        let remaining = socket.carried.fetch_sub(1, Ordering::SeqCst) - 1;
-        let removed = (remaining == 0).then(|| {
+        if socket.in_flight_refs.fetch_sub(1, Ordering::SeqCst) == 1 {
             in_flight
                 .sockets
-                .remove(&key_of(&self.object))
-                .expect("a carried socket stays registered while in flight")
-        });
-        let maybe_garbage =
-            discarded || (remaining != 0 && socket.holders.load(Ordering::SeqCst) == 0);
-        in_flight.maybe_garbage |= maybe_garbage;
-        drop(in_flight);
-        drop(removed);
-        maybe_garbage
+                .remove(&key_of(&socket))
+                .expect("a carried socket stays registered while in flight");
+        }
+        in_flight.maybe_garbage |= discarded;
     }
 }
 
 impl Drop for InFlightObject {
     fn drop(&mut self) {
-        let _ = self.stop_counting(true);
+        self.stop_counting(true);
     }
 }
 
-/// Returns the key of the carried socket whose object is `object`.
-fn key_of(object: &Arc<RwLock<ObjectEntry>>) -> usize {
-    Arc::as_ptr(object).addr()
+fn key_of(socket: &Arc<Socket>) -> usize {
+    Arc::as_ptr(socket).addr()
 }
 
 /// One reference in flight, counted against the broker's and its sender's
@@ -1646,9 +1611,8 @@ impl Carrying {
         for &fd in fds {
             // The open file holds a socket until it is counted in flight.
             let file = process.fd_open_file(fd)?;
-            let (object, rights) = (Arc::clone(&file.object), file.rights());
             let socket = {
-                let entry = object.read();
+                let entry = file.object.read();
                 if !entry.is_duplicable() {
                     return Err(BrokerError::UnsupportedOperation);
                 }
@@ -1669,9 +1633,12 @@ impl Carrying {
             let Some(charge) = charge else {
                 return Ok(Err(UnixSocketError::TooManyReferences));
             };
-            carrying
-                .objects
-                .push(InFlightObject::new(object, rights, socket, charge)?);
+            carrying.objects.push(InFlightObject::new(
+                Arc::clone(file.object.as_arc()),
+                file.object.rights,
+                socket,
+                charge,
+            )?);
             drop(file);
         }
         Ok(Ok(carrying))
@@ -1753,7 +1720,7 @@ enum Delivery {
     /// Objects taken from the queue.
     Taken(Vec<InFlightObject>),
     /// Objects left in the queue by a peek.
-    Peeked(Vec<ObjectTransfer>),
+    Peeked(Vec<ObjectGrant>),
 }
 
 impl Delivery {
@@ -1762,7 +1729,7 @@ impl Delivery {
         if objects.is_empty() {
             Self::None
         } else {
-            Self::Peeked(objects.iter().map(InFlightObject::duplicate).collect())
+            Self::Peeked(objects.iter().map(ObjectGrant::from).collect())
         }
     }
 
@@ -1784,14 +1751,14 @@ impl Delivery {
         allowed: ObjectRights,
         readiness: &Arc<dyn ReadinessSink>,
     ) -> (Vec<ReceivedFd>, bool) {
-        let give = |mut transfer: ObjectTransfer| {
-            transfer.rights &= allowed;
-            if transfer.rights.is_empty() {
+        let give = |mut grant: ObjectGrant| {
+            grant.rights &= allowed;
+            if grant.rights.is_empty() {
                 return None;
             }
-            let kind = transfer.object.read().transferred_fd_kind()?;
+            let kind = grant.read().transferred_fd_kind()?;
             let pending = process.reserve_fds::<1>(options.cloexec).ok()?;
-            let handle = process.create_transferred_reference(transfer).ok()?;
+            let handle = process.create_transferred_reference(grant).ok()?;
             let ([fd], installed) = pending
                 .install(process, process, [(handle, kind)], readiness)
                 .ok()?;
@@ -1804,23 +1771,21 @@ impl Delivery {
             Self::Peeked(objects) => objects.len(),
         };
         let taken = matches!(self, Self::Taken(_));
-        let mut landed_garbage = false;
         let max = count.min(options.max_fds as usize);
         if installed.try_reserve_exact(max).is_ok() {
             match self {
                 Self::None => (),
                 Self::Taken(objects) => {
-                    installed.extend(objects.into_iter().take(max).map_while(|entry| {
-                        // `InFlightObject` stops counting a carried socket
-                        // when it drops, so it hands out a duplicate and then
-                        // lands.
-                        let given = give(entry.duplicate())?;
-                        landed_garbage |= entry.land();
-                        Some(given)
+                    installed.extend(objects.into_iter().take(max).map_while(|mut entry| {
+                        // Transfer the hold before publishing the fd, which may
+                        // close immediately. Keep the charge through installation.
+                        let grant = ObjectGrant::from(&entry);
+                        entry.stop_counting(false);
+                        give(grant)
                     }));
                 }
                 Self::Peeked(objects) => {
-                    if objects.iter().any(|object| object.unix_hold.is_some()) {
+                    if objects.iter().any(ObjectGrant::holds_unix_socket) {
                         process.core.unix_sockets.synchronize_with_collector();
                     }
                     installed.extend(objects.into_iter().take(max).map_while(give));
@@ -1830,9 +1795,7 @@ impl Delivery {
             drop(self);
         }
         let truncated = installed.len() < count;
-        if (truncated && taken) || landed_garbage {
-            // The references discarded on the way, or a hold closed before
-            // its reference landed, may have left garbage, as noted.
+        if truncated && taken {
             process.core.unix_sockets.collect_garbage();
         }
         (installed, truncated)
@@ -1900,12 +1863,12 @@ struct Socket {
     /// Number of references to the socket that messages carry, whether
     /// queued, being sent, or being received, which changes only under the
     /// registry lock.
-    carried: AtomicUsize,
+    in_flight_refs: AtomicUsize,
     /// Number of [`SocketHold`]s on the socket.
     holders: AtomicUsize,
     /// Whether the socket is a connection waiting in a listener's backlog,
     /// whose messages only that listener reaches.
-    unaccepted: AtomicBool,
+    in_listener_backlog: AtomicBool,
 }
 
 struct State {
@@ -2067,9 +2030,9 @@ impl Socket {
             }),
             incoming: Channel::new(Queue::default(), CAPACITY),
             watchers: Mutex::new(ReadinessWatchers::default()),
-            carried: AtomicUsize::new(0),
+            in_flight_refs: AtomicUsize::new(0),
             holders: AtomicUsize::new(0),
-            unaccepted: AtomicBool::new(false),
+            in_listener_backlog: AtomicBool::new(false),
         }
     }
 
@@ -2210,7 +2173,7 @@ impl Socket {
                     peer_name: state.name.clone(),
                 },
             ));
-            server.unaccepted.store(true, Ordering::SeqCst);
+            server.in_listener_backlog.store(true, Ordering::SeqCst);
             state.connection = Connection::Connected {
                 peer: Arc::downgrade(&server),
                 peer_name: listener_name,
@@ -2733,12 +2696,12 @@ impl Socket {
         self.for_each_with_backlog(held, |socket| {
             let mut result = Ok(());
             socket.incoming.lock().queue.for_each_object(|object| {
-                if let Some(key) = object.socket_key()
+                if let Some(socket) = &object.socket
                     && result.is_ok()
                 {
                     result = keys
                         .try_reserve(1)
-                        .map(|()| keys.push(key))
+                        .map(|()| keys.push(key_of(socket)))
                         .map_err(|_| BrokerError::OutOfMemory);
                 }
             });

@@ -295,7 +295,7 @@ mod tests {
         f: impl FnOnce(&mut super::TimerObject) -> T,
     ) -> T {
         let reference = process.object_reference(handle).unwrap();
-        let mut object = reference.object.write();
+        let mut object = reference.write();
         let super::ObjectEntry::Timer(timer) = &mut *object else {
             panic!("expected a timer");
         };

@@ -25,7 +25,7 @@ use crate::signal::SignalsObject;
 use crate::signal_file::SignalFileObject;
 use crate::socket::SocketObject;
 use crate::timer::TimerObject;
-use crate::unix_socket::{SocketHold, UnixSocketObject};
+use crate::unix_socket::{InFlightObject, SocketHold, UnixSocketObject};
 use crate::vsock_socket::VsockSocketObject;
 use crate::{BrokerError, ProcessKey, Result};
 
@@ -42,12 +42,8 @@ bitflags::bitflags! {
 
 /// One process's reference to a broker-owned object.
 pub(crate) struct ObjectReference {
-    pub(crate) object: Arc<RwLock<ObjectEntry>>,
-    /// The hold on the object if it is a Unix socket, released after the
-    /// object so the socket's close precedes its release check.
-    pub(crate) unix_hold: Option<SocketHold>,
+    pub(crate) object: ObjectGrant,
     pub(crate) owner: ProcessKey,
-    pub(crate) rights: ObjectRights,
     /// Whether this reference is released by descriptor-table operations, not CloseObject.
     pub(crate) fd_owned: bool,
     /// Additional associations using a shared descriptor, watched only once per sink.
@@ -63,13 +59,17 @@ pub(crate) struct ObjectReference {
     pub(crate) readiness: Option<ReadinessRegistration>,
 }
 
-pub(crate) struct ObjectTransfer {
-    pub(crate) object: Arc<RwLock<ObjectEntry>>,
-    pub(crate) unix_hold: Option<SocketHold>,
+/// An object and the rights to use it. Cloning a grant keeps the object
+/// reachable even if the original descriptor closes during a transfer.
+#[derive(Clone)]
+pub(crate) struct ObjectGrant {
+    object: Arc<RwLock<ObjectEntry>>,
+    // Drop the object first so a socket's close precedes its release check.
+    unix_hold: Option<SocketHold>,
     pub(crate) rights: ObjectRights,
 }
 
-impl ObjectTransfer {
+impl ObjectGrant {
     pub(crate) fn new(object: ObjectEntry, rights: ObjectRights) -> Self {
         Self {
             unix_hold: SocketHold::new(&object),
@@ -77,15 +77,36 @@ impl ObjectTransfer {
             rights,
         }
     }
+
+    pub(crate) fn holds_unix_socket(&self) -> bool {
+        self.unix_hold.is_some()
+    }
+
+    /// Clones of this `Arc` keep the allocation alive, not the socket's queue.
+    pub(crate) fn as_arc(&self) -> &Arc<RwLock<ObjectEntry>> {
+        &self.object
+    }
+
+    pub(crate) fn into_unheld(self) -> (Arc<RwLock<ObjectEntry>>, ObjectRights) {
+        (self.object, self.rights)
+    }
 }
 
-impl ObjectReference {
-    pub(crate) fn for_transfer(&self) -> ObjectTransfer {
-        ObjectTransfer {
-            object: Arc::clone(&self.object),
-            unix_hold: self.unix_hold.as_ref().map(SocketHold::duplicate),
-            rights: self.rights,
+impl From<&InFlightObject> for ObjectGrant {
+    fn from(entry: &InFlightObject) -> Self {
+        Self {
+            object: Arc::clone(&entry.object),
+            unix_hold: entry.hold_socket(),
+            rights: entry.rights,
         }
+    }
+}
+
+impl core::ops::Deref for ObjectGrant {
+    type Target = RwLock<ObjectEntry>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.object
     }
 }
 

@@ -28,9 +28,8 @@ use litebox_broker_protocol::{ObjectHandle, ThreadId};
 use litebox_platform::buffer::{Buffer, ReadBuffer, WriteBuffer};
 use spin::{Mutex, RwLock};
 
-use crate::object::{self, ObjectEntry, ObjectRights};
+use crate::object::{self, ObjectEntry, ObjectGrant, ObjectRights};
 use crate::readiness::{ReadinessRegistration, ReadinessSink};
-use crate::unix_socket::SocketHold;
 use crate::{BrokerCore, BrokerError, BrokerProcess, Result, process::BrokerTask};
 
 /// A fresh `Slot::id`, unique across the broker so that any procfs mount can use it.
@@ -97,9 +96,8 @@ pub(crate) struct FdRetries {
 }
 
 pub(crate) struct OpenFile {
-    pub(crate) object: Arc<RwLock<ObjectEntry>>,
+    pub(crate) object: ObjectGrant,
     pub(crate) identity: ObjectHandle,
-    rights: ObjectRights,
     pub(crate) offset: Option<u64>,
     read_progress: bool,
     // A blocked pipe write must finish its current window before starting a new one.
@@ -108,17 +106,11 @@ pub(crate) struct OpenFile {
     pub(crate) unix_send: Option<crate::unix_socket::Carrying>,
     // Keep readiness live even after the last descriptor has been closed.
     _readiness: Option<ReadinessRegistration>,
-    // Declared after `object`, so a socket's close precedes its release check.
-    _unix_hold: Option<SocketHold>,
 }
 
 impl OpenFile {
-    pub(crate) const fn rights(&self) -> ObjectRights {
-        self.rights
-    }
-
     pub(crate) fn require(&self, rights: ObjectRights) -> Result<()> {
-        if self.rights.intersects(rights) {
+        if self.object.rights.intersects(rights) {
             Ok(())
         } else {
             Err(BrokerError::InvalidRights)
@@ -501,7 +493,7 @@ impl BrokerTask<'_> {
                             let original = references
                                 .get(&reference.handle)
                                 .ok_or(BrokerError::Internal)?;
-                            original.for_transfer()
+                            original.object.clone()
                         };
                         let handle = child.duplicate_open_reference(source)?;
                         let [duplicate] = child.take_fd_handles([handle])?;
@@ -671,15 +663,13 @@ impl BrokerTask<'_> {
             .get(&identity)
             .ok_or(BrokerError::UnknownObject)?;
         Ok(OpenFile {
-            object: Arc::clone(&reference.object),
+            object: reference.object.clone(),
             identity,
-            rights: reference.rights,
             offset: None,
             read_progress: false,
             pipe_write_remaining: None,
             unix_send: None,
             _readiness: readiness.or_else(|| reference.readiness.clone()),
-            _unix_hold: reference.unix_hold.as_ref().map(SocketHold::duplicate),
         })
     }
 
@@ -701,7 +691,7 @@ impl BrokerTask<'_> {
             ObjectEntry::File(file) => Some(file.clone()),
             _ => None,
         };
-        Ok((fs_file, file.rights, file.identity))
+        Ok((fs_file, file.object.rights, file.identity))
     }
 
     pub(crate) fn fd_seek(
@@ -1089,8 +1079,7 @@ impl BrokerTask<'_> {
         &self,
         fd: GuestFd,
     ) -> Result<(Arc<RwLock<ObjectEntry>>, ObjectRights)> {
-        let file = self.fd_open_file(fd)?;
-        Ok((file.object, file.rights))
+        Ok(self.fd_open_file(fd)?.object.into_unheld())
     }
 
     /// Opens the file in a descriptor slot, which holds its object as the slot does.
@@ -1285,10 +1274,11 @@ impl BrokerTask<'_> {
         // XXX: Linux keys registrations by (fd, open file) and removes them when the
         // last descriptor for that file closes. Keep the queue's existing weak entry lifetime.
         let key = u64::from(target.0);
+        let object = file.object.as_arc();
         let result = match control {
-            EpollControl::Add(interest) => queue.add(self, &file.object, key, interest)?,
-            EpollControl::Modify(interest) => queue.modify(&file.object, key, interest),
-            EpollControl::Delete => queue.remove(&file.object, key),
+            EpollControl::Add(interest) => queue.add(self, object, key, interest)?,
+            EpollControl::Modify(interest) => queue.modify(object, key, interest),
+            EpollControl::Delete => queue.remove(object, key),
         };
         Ok(result.map_or_else(FdResponse::EpollCtlFailed, |()| FdResponse::Done))
     }
@@ -1409,7 +1399,7 @@ impl BrokerTask<'_> {
                     let retries = self.fd_retries.lock();
                     let (_, _, file) = &retries.blocked[retries.index(self.thread, retry)?];
                     file.require(ObjectRights::WAIT)?;
-                    Arc::clone(&file.object)
+                    file.object.clone()
                 };
                 Self::signal_file_status(&object)?.0
             }

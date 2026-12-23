@@ -13,9 +13,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use crate::fs::FileService;
 use crate::job::Job;
 use crate::key::SessionKeyring;
-use crate::object::{
-    self, ObjectEntry, ObjectReference, ObjectRights, ObjectTransfer, StatusFlags,
-};
+use crate::object::{self, ObjectEntry, ObjectGrant, ObjectReference, ObjectRights, StatusFlags};
 use crate::pid_namespace::PidNamespace;
 use crate::readiness::{ReadinessRegistration, ReadinessSink, ReadinessWatchers};
 use crate::signal::ProcessSignals;
@@ -3337,13 +3335,10 @@ impl BrokerProcess {
             .core
             .policy
             .principal_object_rights(self.caller_credential)?;
-        self.create_transferred_reference(ObjectTransfer::new(object, rights))
+        self.create_transferred_reference(ObjectGrant::new(object, rights))
     }
 
-    pub(crate) fn create_transferred_reference(
-        &self,
-        transfer: ObjectTransfer,
-    ) -> Result<ObjectHandle> {
+    pub(crate) fn create_transferred_reference(&self, object: ObjectGrant) -> Result<ObjectHandle> {
         let mut process_references = self.references.lock();
         self.prepare_process_references(&mut process_references, 1)?;
         let mut references = self.core.references.write();
@@ -3381,7 +3376,7 @@ impl BrokerProcess {
             &mut references,
             &mut process_references.handles,
             handle,
-            transfer,
+            object,
             None,
         );
 
@@ -3419,8 +3414,8 @@ impl BrokerProcess {
         target.duplicate_open_reference(source)
     }
 
-    pub(crate) fn duplicate_open_reference(&self, source: ObjectTransfer) -> Result<ObjectHandle> {
-        if !source.object.read().is_duplicable() {
+    pub(crate) fn duplicate_open_reference(&self, source: ObjectGrant) -> Result<ObjectHandle> {
+        if !source.read().is_duplicable() {
             return Err(BrokerError::UnsupportedOperation);
         }
 
@@ -3435,13 +3430,13 @@ impl BrokerProcess {
     }
 
     /// Returns the object `handle` refers to, and the reference's rights.
-    pub(crate) fn object_reference(&self, handle: ObjectHandle) -> Result<ObjectTransfer> {
+    pub(crate) fn object_reference(&self, handle: ObjectHandle) -> Result<ObjectGrant> {
         let references = self.core.references.read();
         let reference = references.get(&handle).ok_or(BrokerError::UnknownObject)?;
         if reference.owner != self.key {
             return Err(BrokerError::UnknownObject);
         }
-        Ok(reference.for_transfer())
+        Ok(reference.object.clone())
     }
 
     /// Publishes readiness of all of this process's references through
@@ -3487,8 +3482,8 @@ impl BrokerProcess {
             .core
             .policy
             .principal_object_rights(self.caller_credential)?;
-        let first = ObjectTransfer::new(first, rights);
-        let second = ObjectTransfer::new(second, rights);
+        let first = ObjectGrant::new(first, rights);
+        let second = ObjectGrant::new(second, rights);
         let mut process_references = self.references.lock();
         self.prepare_process_references(&mut process_references, 2)?;
         let mut references = self.core.references.write();
@@ -3526,12 +3521,12 @@ impl BrokerProcess {
                 return Err(error);
             }
         };
-        for (handle, transfer) in [(first_handle, first), (second_handle, second)] {
+        for (handle, object) in [(first_handle, first), (second_handle, second)] {
             self.insert_object_reference(
                 &mut references,
                 &mut process_references.handles,
                 handle,
-                transfer,
+                object,
                 None,
             );
         }
@@ -3609,17 +3604,15 @@ impl BrokerProcess {
         references: &mut HashMap<ObjectHandle, ObjectReference>,
         reference_handles: &mut Vec<ObjectHandle>,
         handle: ObjectHandle,
-        transfer: ObjectTransfer,
+        object: ObjectGrant,
         readiness: Option<ReadinessRegistration>,
     ) {
         let process_reference_index = reference_handles.len();
         references.insert(
             handle,
             ObjectReference {
-                object: transfer.object,
-                unix_hold: transfer.unix_hold,
+                object,
                 owner: self.key,
-                rights: transfer.rights,
                 process_reference_index,
                 readiness,
                 fd_owned: false,
@@ -3646,10 +3639,10 @@ impl BrokerProcess {
         if !self.can_access_reference(reference) {
             return Err(BrokerError::UnknownObject);
         }
-        if !reference.rights.contains(required_rights) {
+        if !reference.object.rights.contains(required_rights) {
             return Err(BrokerError::InvalidRights);
         }
-        Ok(Arc::clone(&reference.object))
+        Ok(Arc::clone(reference.object.as_arc()))
     }
 
     pub(crate) fn authorized_object_with_any_rights(
@@ -3672,10 +3665,13 @@ impl BrokerProcess {
         if !self.can_access_reference(reference) {
             return Err(BrokerError::UnknownObject);
         }
-        if !reference.rights.intersects(allowed_rights) {
+        if !reference.object.rights.intersects(allowed_rights) {
             return Err(BrokerError::InvalidRights);
         }
-        Ok((Arc::clone(&reference.object), reference.rights))
+        Ok((
+            Arc::clone(reference.object.as_arc()),
+            reference.object.rights,
+        ))
     }
 
     fn can_access_reference(&self, reference: &ObjectReference) -> bool {
@@ -4171,7 +4167,7 @@ impl PendingObjectReference<'_> {
         object: ObjectEntry,
         readiness: Option<ReadinessRegistration>,
     ) -> Result<ObjectHandle> {
-        let transfer = ObjectTransfer::new(object, self.rights);
+        let object = ObjectGrant::new(object, self.rights);
         let mut process_references = self.process.references.lock();
         let mut references = self.process.core.references.write();
         if references.contains_key(&self.handle) {
@@ -4193,7 +4189,7 @@ impl PendingObjectReference<'_> {
             &mut references,
             &mut process_references.handles,
             self.handle,
-            transfer,
+            object,
             readiness,
         );
         Ok(self.handle)

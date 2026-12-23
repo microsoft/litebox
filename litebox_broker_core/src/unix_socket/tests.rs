@@ -2047,6 +2047,37 @@ fn receives_that_discard_objects_collect_the_garbage_left() {
 }
 
 #[test]
+fn failed_installation_releases_the_last_reference_to_a_cycle() {
+    let fixture = Fixture::with_limits(BrokerCoreLimits {
+        max_references: 4,
+        ..BrokerCoreLimits::DEFAULT
+    });
+    let (sender, reader) = fixture.pair(SocketType::Datagram);
+    let (channel, channel_reader) = fixture.pair(SocketType::Datagram);
+    queue_cycle_reached_from(&fixture, sender, reader, channel);
+    // Fill the slot freed by closing `reader` so the receiver cannot install it.
+    fixture.create(SocketType::Datagram);
+    let (data, received) = fixture.receive_objects(&fixture.process, channel_reader, 8, 1, false);
+    assert_eq!(data, b"held");
+    assert_eq!(received.objects, []);
+    assert!(received.objects_truncated);
+    assert_eq!(fixture.references(), 0);
+    assert_eq!(fixture.queued(), (0, 0));
+}
+
+#[test]
+fn closing_a_just_received_socket_collects_its_cycle() {
+    let fixture = Fixture::new();
+    let (sender, reader) = fixture.pair(SocketType::Datagram);
+    let (channel, channel_reader) = fixture.pair(SocketType::Datagram);
+    queue_cycle_reached_from(&fixture, sender, reader, channel);
+    let (_, received) = fixture.receive_objects(&fixture.process, channel_reader, 8, 1, false);
+    fixture.close(received.objects[0]);
+    assert_eq!(fixture.references(), 0);
+    assert_eq!(fixture.queued(), (0, 0));
+}
+
+#[test]
 fn sends_out_of_references_collect_garbage_first() {
     let fixture =
         Fixture::with_limits(BrokerCoreLimits::DEFAULT.with_process_quotas(8, usize::MAX));
