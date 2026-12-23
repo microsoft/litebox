@@ -3,7 +3,7 @@
 
 //! Unix-y devices [`super::backend::Backend`].
 //!
-//! Provides `{stdin,stdout,tty,null,urandom,...}` entries, intended to be mounted at `/dev`, and
+//! Provides `{stdin,stdout,tty,null,zero,urandom,...}` entries, intended to be mounted at `/dev`, and
 //! pseudo-terminals: opening `ptmx` creates a pair and opens its manager, and `pts/<index>` names
 //! each pair's subsidiary.
 
@@ -35,10 +35,8 @@ use crate::transfer::bounce_buffer;
 
 /// Block size for stdio devices and /dev/tty
 const STDIO_BLOCK_SIZE: u64 = 1024;
-/// Block size for null device
-const NULL_BLOCK_SIZE: u64 = 0x1000;
-/// Block size for /dev/urandom
-const URANDOM_BLOCK_SIZE: u64 = 0x1000;
+/// Block size for /dev/null, /dev/zero and /dev/urandom.
+const MEMORY_BLOCK_SIZE: u64 = 0x1000;
 
 /// Device number for all 3 stdio devices.
 const STDIO_RDEV: Option<core::num::NonZeroU64> = core::num::NonZeroU64::new(34822);
@@ -46,6 +44,8 @@ const STDIO_RDEV: Option<core::num::NonZeroU64> = core::num::NonZeroU64::new(348
 const TTY_RDEV: Option<core::num::NonZeroU64> = core::num::NonZeroU64::new(0x500);
 /// Device number for /dev/null (major=1, minor=3).
 const NULL_RDEV: Option<core::num::NonZeroU64> = core::num::NonZeroU64::new(0x103);
+/// Device number for /dev/zero (major=1, minor=5).
+const ZERO_RDEV: Option<core::num::NonZeroU64> = core::num::NonZeroU64::new(0x105);
 /// Device number for /dev/urandom (major=1, minor=9).
 const URANDOM_RDEV: Option<core::num::NonZeroU64> = core::num::NonZeroU64::new(0x109);
 /// Device number for /dev/ptmx (major=5, minor=2).
@@ -80,6 +80,7 @@ enum Device {
     Stderr,
     Tty,
     Null,
+    Zero,
     URandom,
     /// Creates a pseudo-terminal pair when opened, other than by path.
     Ptmx,
@@ -92,6 +93,7 @@ impl Device {
         ("stderr", Device::Stderr),
         ("tty", Device::Tty),
         ("null", Device::Null),
+        ("zero", Device::Zero),
         ("urandom", Device::URandom),
         ("ptmx", Device::Ptmx),
     ];
@@ -105,62 +107,35 @@ impl Device {
             Device::Stdin => Some(StdioStream::Stdin),
             Device::Stdout => Some(StdioStream::Stdout),
             Device::Stderr => Some(StdioStream::Stderr),
-            Device::Tty | Device::Null | Device::URandom | Device::Ptmx => None,
+            Device::Tty | Device::Null | Device::Zero | Device::URandom | Device::Ptmx => None,
         }
     }
 
     fn file_status(self, devices: &Devices) -> FileStatus {
-        match self {
-            Device::Stdin | Device::Stdout | Device::Stderr => FileStatus {
-                file_type: FileType::CharacterDevice,
-                mode: Mode::RUSR | Mode::WUSR | Mode::WGRP,
-                size: 0,
-                owner: UserInfo::ROOT,
-                times: None,
-                node_info: devices.stdio_inode,
-                link_count: 1,
-                blksize: STDIO_BLOCK_SIZE,
-            },
-            Device::Tty => FileStatus {
-                file_type: FileType::CharacterDevice,
-                mode: Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::WGRP | Mode::ROTH | Mode::WOTH,
-                size: 0,
-                owner: UserInfo::ROOT,
-                times: None,
-                node_info: devices.tty_inode,
-                link_count: 1,
-                blksize: STDIO_BLOCK_SIZE,
-            },
-            Device::Null => FileStatus {
-                file_type: FileType::CharacterDevice,
-                mode: Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::WGRP | Mode::ROTH | Mode::WOTH,
-                size: 0,
-                owner: UserInfo::ROOT,
-                times: None,
-                node_info: devices.null_inode,
-                link_count: 1,
-                blksize: NULL_BLOCK_SIZE,
-            },
-            Device::URandom => FileStatus {
-                file_type: FileType::CharacterDevice,
-                mode: Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::WGRP | Mode::ROTH | Mode::WOTH,
-                size: 0,
-                owner: UserInfo::ROOT,
-                times: None,
-                node_info: devices.urandom_inode,
-                link_count: 1,
-                blksize: URANDOM_BLOCK_SIZE,
-            },
-            Device::Ptmx => FileStatus {
-                file_type: FileType::CharacterDevice,
-                mode: Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::WGRP | Mode::ROTH | Mode::WOTH,
-                size: 0,
-                owner: UserInfo::ROOT,
-                times: None,
-                node_info: devices.ptmx_inode,
-                link_count: 1,
-                blksize: STDIO_BLOCK_SIZE,
-            },
+        let (node_info, blksize) = match self {
+            Device::Stdin | Device::Stdout | Device::Stderr => {
+                (devices.stdio_inode, STDIO_BLOCK_SIZE)
+            }
+            Device::Tty => (devices.tty_inode, STDIO_BLOCK_SIZE),
+            Device::Null => (devices.null_inode, MEMORY_BLOCK_SIZE),
+            Device::Zero => (devices.zero_inode, MEMORY_BLOCK_SIZE),
+            Device::URandom => (devices.urandom_inode, MEMORY_BLOCK_SIZE),
+            Device::Ptmx => (devices.ptmx_inode, STDIO_BLOCK_SIZE),
+        };
+        let mode = if self.stdio_stream().is_some() {
+            Mode::RUSR | Mode::WUSR | Mode::WGRP
+        } else {
+            Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::WGRP | Mode::ROTH | Mode::WOTH
+        };
+        FileStatus {
+            file_type: FileType::CharacterDevice,
+            mode,
+            size: 0,
+            owner: UserInfo::ROOT,
+            times: None,
+            node_info,
+            link_count: 1,
+            blksize,
         }
     }
 }
@@ -179,6 +154,8 @@ pub struct Devices {
     tty_inode: NodeInfo,
     /// Stable inode info for `null`.
     null_inode: NodeInfo,
+    /// Stable inode info for `zero`.
+    zero_inode: NodeInfo,
     /// Stable inode info for `urandom`.
     urandom_inode: NodeInfo,
     /// Stable inode info for `ptmx`.
@@ -227,6 +204,10 @@ impl Devices {
             ..allocator.next()
         };
         let fd_inode = allocator.next();
+        let zero_inode = NodeInfo {
+            rdev: ZERO_RDEV,
+            ..allocator.next()
+        };
         let first_pts_ino = allocator.next().ino;
         Self {
             root_inode,
@@ -235,6 +216,7 @@ impl Devices {
             stdio_inode,
             tty_inode,
             null_inode,
+            zero_inode,
             urandom_inode,
             ptmx_inode,
             first_pts_ino,
@@ -637,6 +619,15 @@ impl Backend for Devices {
             Device::Ptmx | Device::Tty => Err(ReadError::Io),
             Device::Stdout | Device::Stderr => Err(ReadError::NotForReading),
             Device::Null => Ok(0),
+            Device::Zero => {
+                const ZEROES: &[u8] = &[0; 4096];
+                let len = buf.len();
+                for offset in (0..len).step_by(ZEROES.len()) {
+                    let count = (len - offset).min(ZEROES.len());
+                    buf.copy_from_slice_at(offset, &ZEROES[..count])?;
+                }
+                Ok(len)
+            }
             Device::Stdin if buf.is_empty() => Ok(0),
             Device::Stdin => match self.endpoint(device) {
                 Some(terminal) => terminal.read(buf),
@@ -669,7 +660,7 @@ impl Backend for Devices {
             // See `read`.
             Device::Ptmx | Device::Tty => return Err(WriteError::Io),
             Device::Stdin => return Err(WriteError::NotForWriting),
-            Device::Null | Device::URandom => return Ok(buf.len()),
+            Device::Null | Device::Zero | Device::URandom => return Ok(buf.len()),
             Device::Stdout | Device::Stderr if buf.is_empty() => return Ok(0),
             Device::Stdout | Device::Stderr => {}
         }
@@ -707,7 +698,9 @@ impl Backend for Devices {
 
     fn seek_behavior(&self, h: &FileHandle) -> SeekBehavior {
         match h.get_typed::<Self>().0 {
-            DeviceFile::Device(Device::Null | Device::URandom) => SeekBehavior::ZeroPosition,
+            DeviceFile::Device(Device::Null | Device::Zero | Device::URandom) => {
+                SeekBehavior::ZeroPosition
+            }
             DeviceFile::Device(
                 Device::Stdin | Device::Stdout | Device::Stderr | Device::Tty | Device::Ptmx,
             )
