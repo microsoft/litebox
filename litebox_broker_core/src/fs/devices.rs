@@ -620,7 +620,7 @@ impl Backend for Devices {
             Device::Stdout | Device::Stderr => Err(ReadError::NotForReading),
             Device::Null => Ok(0),
             Device::Zero => {
-                static ZEROES: [u8; 4096] = [0; 4096];
+                const ZEROES: &[u8] = &[0; 4096];
                 let len = buf.len();
                 for offset in (0..len).step_by(ZEROES.len()) {
                     let count = (len - offset).min(ZEROES.len());
