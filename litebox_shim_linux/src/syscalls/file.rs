@@ -1897,7 +1897,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let number = GuestFd::try_from(fd).map_err(|_| Errno::EBADF)?;
         match arg {
             FcntlArg::GETFD => {
-                // XXX: Cache close-on-exec in the fd cache so F_GETFD needs no broker call.
                 return match self.fd_request(FdOperation::GetCloexec(number))? {
                     FdResponse::Cloexec(true) => Ok(FileDescriptorFlags::FD_CLOEXEC.bits()),
                     FdResponse::Cloexec(false) => Ok(0),

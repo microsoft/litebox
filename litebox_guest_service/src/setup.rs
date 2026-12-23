@@ -146,9 +146,6 @@ fn setup(arguments: &Spec) -> Result<Option<(File, CString)>, Failure> {
     .map_err(at(process::PRIVATE))?;
     let root = Path::new(&arguments.root);
     if let Some(image) = &arguments.image {
-        // TODO: on the VM, a tmpfs's files cannot be mapped shared until the VM supports shared
-        // file mappings and its broker registers `ComposerBuilder::runtime_shared_memory`, as the
-        // userland broker does.
         mount::mount("tmpfs", root, "tmpfs", MountFlags::empty(), None)
             .map_err(at(process::MOUNT))?;
         unpack(Path::new(image), root).map_err(|error| (process::UNPACK, error))?;

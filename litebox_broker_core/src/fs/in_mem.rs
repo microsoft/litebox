@@ -59,8 +59,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider> InMem<Platform> {
         contents: FileContents,
         already_exists: E,
     ) -> Result<FileNode<Platform>, E> {
-        // TODO(jayb): Nothing checks write permission on the parent directory before creating;
-        // the resolver should do so before calling this.
         let parent = dir.into_typed::<Self>();
         let mut parent = parent.dir.write();
         parent.ensure_linked()?;
@@ -837,8 +835,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
         name: &str,
         metadata: super::backend::CreationMetadata,
     ) -> Result<super::backend::DirHandle, MkdirError> {
-        // TODO(jayb): Nothing checks write permission on the parent directory before creating;
-        // the resolver should do so before calling this.
         let parent = dir.into_typed::<Self>();
         let parent_node = Arc::downgrade(&parent.dir);
         let mut parent = parent.dir.write();
