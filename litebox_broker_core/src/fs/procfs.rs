@@ -2,6 +2,12 @@
 // Licensed under the MIT license.
 
 //! Read-only process directories, links to process state, and generated files.
+//!
+//! `task` lists the process's threads using their guest-visible IDs.
+
+// XXX: The broker retains parentage per process, not per creating thread. List each
+// child once under the leader so supervisors scanning all tasks find every child
+// without making a multithreaded process appear single-threaded.
 
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
@@ -10,7 +16,11 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 
 use hashbrown::HashMap;
-use litebox_broker_protocol::{ProcessId, fd::GuestFd, fs::FileError};
+use litebox_broker_protocol::{
+    ProcessId, ThreadId,
+    fd::GuestFd,
+    fs::{FileError, MAX_FILE_POSITION},
+};
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 use spin::Mutex;
 
@@ -30,6 +40,8 @@ use super::{
     DEFAULT_DIRECTORY_SIZE, DirEntry, FileStatus, FileType, Mode, NodeInfo, OFlags, SetFileTimes,
     UserInfo,
 };
+use crate::pid_namespace::PidNamespace;
+use crate::process::WorkerKey;
 use crate::{BrokerProcess, ProcessKey};
 
 /// The broker's procfs, intended to be mounted at `/proc` for Linux guests.
@@ -50,14 +62,17 @@ struct ProcessInodes {
     exe: NodeInfo,
     root: NodeInfo,
     fd_dir: NodeInfo,
+    tasks: NodeInfo,
+    leader: NodeInfo,
+    children: NodeInfo,
 }
 
-/// Fd links are numbered by broker-wide slot id in the top half of this mount's inode space, which
-/// the mount's own allocator never reaches.
-fn fd_inode(fd_dir: NodeInfo, slot_id: u64) -> NodeInfo {
+/// Fd links and nonleader tasks use broker-wide IDs in the top half of the inode space,
+/// which the mount's own allocator never reaches.
+fn dynamic_inode(parent: NodeInfo, id: u64) -> NodeInfo {
     NodeInfo {
-        ino: 1 << 63 | slot_id,
-        ..fd_dir
+        ino: 1 << 63 | id,
+        ..parent
     }
 }
 
@@ -116,6 +131,62 @@ pub enum ProcFile {
     Link(Symlink),
     /// A regular file whose contents are generated on read.
     Generated(GeneratedFile),
+    /// `task/<tid>/children`. Reopening through an fd keeps the original PID namespace
+    /// but starts a fresh cursor.
+    Children {
+        task: Task,
+        namespace: Weak<PidNamespace>,
+        /// The task's IDs in the opening namespace, which still name the file after task exit.
+        opened_ids: (ProcessId, ThreadId),
+        /// Only an open, readable leader file needs a cursor.
+        reader: Option<Arc<Mutex<ChildReader>>>,
+    },
+}
+
+/// A sequential read resumes at a child index, not a byte offset into a changing list.
+#[derive(Default)]
+pub struct ChildReader {
+    offset: usize,
+    next_child: usize,
+    // Finish a partially read PID even if the child has since been reaped.
+    pending: String,
+}
+
+impl ChildReader {
+    /// A seek (length zero) or discontinuous read counts bytes in the current list.
+    /// Even past EOF, remember the requested offset and the number of children skipped.
+    fn prepare(
+        &mut self,
+        process: &Weak<BrokerProcess>,
+        namespace: &Weak<PidNamespace>,
+        offset: usize,
+        len: usize,
+    ) {
+        let skip = if offset == self.offset {
+            0
+        } else {
+            self.offset = offset;
+            self.next_child = 0;
+            self.pending.clear();
+            offset
+        };
+        let end = skip.saturating_add(len);
+        if self.pending.len() < end
+            && let Ok(process) = Directory::live_process(process)
+            && let Some(namespace) = namespace.upgrade()
+        {
+            // Each PID and its trailing space contribute at least two bytes.
+            let limit = (end - self.pending.len()).div_ceil(2);
+            for pid in process.child_ids(&namespace, self.next_child, limit) {
+                write!(self.pending, "{} ", pid.0).unwrap();
+                self.next_child += 1;
+                if self.pending.len() >= end {
+                    break;
+                }
+            }
+        }
+        self.pending.drain(..skip.min(self.pending.len()));
+    }
 }
 
 impl ProcFile {
@@ -123,7 +194,7 @@ impl ProcFile {
         match self {
             Self::Link(Symlink::Fd(..)) => (FileType::SymbolicLink, Mode::RWXU),
             Self::Link(_) => (FileType::SymbolicLink, LINK_MODE),
-            Self::Generated(_) => (FileType::RegularFile, GENERATED_MODE),
+            Self::Generated(_) | Self::Children { .. } => (FileType::RegularFile, GENERATED_MODE),
         }
     }
 }
@@ -186,6 +257,36 @@ pub enum Directory {
     Process(Weak<BrokerProcess>),
     /// The process's descriptor directory, without holding the process alive.
     Fds(Weak<BrokerProcess>),
+    /// `<pid>/task`.
+    Tasks(Weak<BrokerProcess>, NodeInfo),
+    /// `<pid>/task/<tid>`.
+    Task(Task),
+}
+
+/// The leader uses the process ID, including while its exit is retained.
+#[derive(Clone)]
+pub struct Task {
+    process: Weak<BrokerProcess>,
+    worker: Option<WorkerKey>,
+    dir: NodeInfo,
+    children: NodeInfo,
+}
+
+impl Task {
+    fn visible_ids(&self, caller: Caller<'_>) -> Result<(ProcessId, ThreadId), PathError> {
+        let (process, pid) = Directory::visible_process(&self.process, caller)?;
+        let tid = match self.worker {
+            None => ThreadId(pid.0),
+            Some(worker) => process
+                .worker_id(worker, requester(caller)?.pid_namespace())
+                .ok_or(PathError::NoSuchFileOrDirectory)?,
+        };
+        Ok((pid, tid))
+    }
+
+    fn path((pid, tid): (ProcessId, ThreadId)) -> Vec<String> {
+        vec![pid.0.to_string(), String::from("task"), tid.0.to_string()]
+    }
 }
 
 impl Directory {
@@ -313,18 +414,28 @@ impl ProcFs {
             exe: self.allocator.next(),
             root: self.allocator.next(),
             fd_dir: self.allocator.next(),
+            tasks: self.allocator.next(),
+            leader: self.allocator.next(),
+            children: self.allocator.next(),
         };
         inodes.insert(key, (Arc::downgrade(process), nodes));
         nodes
     }
 
     fn directory_status(&self, dir: &Directory) -> Result<FileStatus, FileStatusError> {
+        let mut link_count = 1;
         let node_info = match dir {
             Directory::Root => self.root,
             Directory::Process(process) => {
                 let process = Directory::live_process(process)?;
                 self.process_inodes(&process).dir
             }
+            Directory::Tasks(p, inode) => {
+                // Only the two directory links remain after the process is reaped.
+                link_count = Directory::live_process(p).map_or(2, |p| 3 + p.worker_count() as u64);
+                *inode
+            }
+            Directory::Task(task) => task.dir,
             // Like Linux, access is checked when the fd directory is looked up, not on a held handle.
             Directory::Fds(process) => {
                 let process = Directory::live_process(process)?;
@@ -338,7 +449,7 @@ impl ProcFs {
             owner: UserInfo::ROOT,
             node_info,
             times: None,
-            link_count: 1,
+            link_count,
             blksize: DEFAULT_DIRECTORY_SIZE,
         })
     }
@@ -366,9 +477,10 @@ impl ProcFs {
                     .and_then(|task| task.fd_slot_id(*number))
                     .map_err(|_| PathError::NoSuchFileOrDirectory)?;
                 let fd_dir = self.process_inodes(&process).fd_dir;
-                (fd_inode(fd_dir, id), 0)
+                (dynamic_inode(fd_dir, id), 0)
             }
             ProcFile::Generated(file) => (file.inode(self), 0),
+            ProcFile::Children { task, .. } => (task.children, 0),
         };
         Ok(FileStatus {
             file_type,
@@ -429,8 +541,15 @@ impl Backend for ProcFs {
                     GeneratedFile::from_name(name).map(ProcFile::Generated)
                 }
                 Directory::Process(target) => {
-                    Directory::visible_process(target, caller)
+                    let (process, _) = Directory::visible_process(target, caller)
                         .map_err(|error| fail(error.into()))?;
+                    if name == "task" {
+                        current = Self::resolved_dir(Directory::Tasks(
+                            target.clone(),
+                            self.process_inodes(&process).tasks,
+                        ));
+                        continue;
+                    }
                     if name == "fd" {
                         Directory::own_process(target, caller)
                             .map_err(|error| fail(error.into()))?;
@@ -439,6 +558,46 @@ impl Backend for ProcFs {
                     }
                     ProcessLink::from_name(name)
                         .map(|link| ProcFile::Link(Symlink::Process(target.clone(), link)))
+                }
+                Directory::Tasks(target, _) => {
+                    let (process, pid) = Directory::visible_process(target, caller)
+                        .map_err(|error| fail(error.into()))?;
+                    let caller = requester(caller).map_err(|error| fail(error.into()))?;
+                    let nodes = self.process_inodes(&process);
+                    let task = parse_pid(name).and_then(|id| {
+                        if id == pid {
+                            return Some(Task {
+                                process: target.clone(),
+                                worker: None,
+                                dir: nodes.leader,
+                                children: nodes.children,
+                            });
+                        }
+                        let worker = process.worker_key(caller.pid_namespace(), ThreadId(id.0))?;
+                        Some(Task {
+                            process: target.clone(),
+                            worker: Some(worker),
+                            dir: dynamic_inode(nodes.tasks, worker.dir_id()),
+                            children: dynamic_inode(nodes.tasks, worker.children_id()),
+                        })
+                    });
+                    if let Some(task) = task {
+                        current = Self::resolved_dir(Directory::Task(task));
+                        continue;
+                    }
+                    None
+                }
+                Directory::Task(task) => {
+                    let opened_ids = task
+                        .visible_ids(caller)
+                        .map_err(|error| fail(error.into()))?;
+                    let caller = requester(caller).map_err(|error| fail(error.into()))?;
+                    (name == "children").then(|| ProcFile::Children {
+                        task: task.clone(),
+                        namespace: Arc::downgrade(caller.pid_namespace()),
+                        opened_ids,
+                        reader: None,
+                    })
                 }
                 Directory::Fds(target) => {
                     let process = Directory::own_process(target, caller)
@@ -560,7 +719,11 @@ impl Backend for ProcFs {
 
     fn walking_dir_at<'a>(&'a self, dir: &DirHandle) -> Result<ResolvedDir<'a>, WalkError> {
         let dir = dir.get_typed::<Self>();
-        if let Directory::Process(process) | Directory::Fds(process) = dir {
+        if let Directory::Process(process)
+        | Directory::Fds(process)
+        | Directory::Tasks(process, _)
+        | Directory::Task(Task { process, .. }) = dir
+        {
             Directory::live_process(process)?;
         }
         Ok(Self::resolved_dir(dir.clone()))
@@ -571,20 +734,43 @@ impl Backend for ProcFs {
         caller: Caller<'_>,
         dir: &DirHandle,
     ) -> Result<Option<Vec<String>>, WalkError> {
-        let dir = dir.get_typed::<Self>();
-        Ok(match dir {
-            Directory::Root => Some(Vec::new()),
-            Directory::Process(p) if caller.process().is_some() => {
-                let (_, pid) = Directory::visible_process(p, caller)?;
-                Some(vec![pid.0.to_string()])
-            }
-            Directory::Fds(p) if caller.process().is_some() => {
-                let (_, pid) = Directory::visible_process(p, caller)?;
-                Some(vec![pid.0.to_string(), String::from("fd")])
-            }
+        let pid = |p: &Weak<BrokerProcess>| {
+            Directory::visible_process(p, caller).map(|(_, pid)| pid.0.to_string())
+        };
+        Ok(Some(match dir.get_typed::<Self>() {
+            Directory::Root => Vec::new(),
             // A contextless walking snapshot cannot name a PID directory.
-            Directory::Process(_) | Directory::Fds(_) => None,
-        })
+            _ if caller.process().is_none() => return Ok(None),
+            Directory::Process(p) => vec![pid(p)?],
+            Directory::Fds(p) => vec![pid(p)?, String::from("fd")],
+            Directory::Tasks(p, _) => vec![pid(p)?, String::from("task")],
+            Directory::Task(task) => Task::path(task.visible_ids(caller)?),
+        }))
+    }
+
+    fn file_path(
+        &self,
+        caller: Caller<'_>,
+        file: &FileHandle,
+    ) -> Result<Option<Vec<String>>, WalkError> {
+        let ProcFile::Children {
+            task,
+            namespace,
+            opened_ids,
+            ..
+        } = file.get_typed::<Self>()
+        else {
+            return Ok(None);
+        };
+        // The name survives task exit, but the opener's IDs are meaningful only in its namespace.
+        let ids = if namespace.as_ptr() == Arc::as_ptr(requester(caller)?.pid_namespace()) {
+            *opened_ids
+        } else {
+            task.visible_ids(caller)?
+        };
+        let mut path = Task::path(ids);
+        path.push(String::from("children"));
+        Ok(Some(path))
     }
 
     fn parent_dir(
@@ -592,19 +778,26 @@ impl Backend for ProcFs {
         caller: Caller<'_>,
         dir: &DirHandle,
     ) -> Result<Option<DirHandle>, WalkError> {
-        match dir.get_typed::<Self>() {
-            Directory::Root => Ok(None),
+        let parent = match dir.get_typed::<Self>() {
+            Directory::Root => return Ok(None),
             Directory::Process(p) => {
                 Directory::visible_process(p, caller)?;
-                Ok(Some(DirHandle::from_typed::<Self>(Directory::Root)))
+                Directory::Root
+            }
+            Directory::Tasks(p, _) => {
+                Directory::visible_process(p, caller)?;
+                Directory::Process(p.clone())
+            }
+            Directory::Task(task) => {
+                let (process, _) = Directory::visible_process(&task.process, caller)?;
+                Directory::Tasks(task.process.clone(), self.process_inodes(&process).tasks)
             }
             Directory::Fds(p) => {
                 Directory::own_process(p, caller)?;
-                Ok(Some(DirHandle::from_typed::<Self>(Directory::Process(
-                    p.clone(),
-                ))))
+                Directory::Process(p.clone())
             }
-        }
+        };
+        Ok(Some(DirHandle::from_typed::<Self>(parent)))
     }
 
     fn lookup_at(
@@ -622,10 +815,10 @@ impl Backend for ProcFs {
     }
 
     fn open_file(&self, file: ResolvedFile<'_>, flags: OFlags) -> Result<FileHandle, OpenError> {
-        let file = file.into_typed::<Self>();
+        let mut file = file.into_typed::<Self>();
         match file {
             ProcFile::Link(_) => assert!(flags.contains(OFlags::PATH | OFlags::NOFOLLOW)),
-            ProcFile::Generated(_) => {
+            ProcFile::Generated(_) | ProcFile::Children { .. } => {
                 if flags.contains(OFlags::DIRECTORY) {
                     return Err(PathError::ComponentNotADirectory.into());
                 }
@@ -633,6 +826,9 @@ impl Backend for ProcFs {
                     return Err(OpenError::ReadOnlyFileSystem);
                 }
             }
+        }
+        if let ProcFile::Children { task, reader, .. } = &mut file {
+            *reader = (task.worker.is_none() && !flags.contains(OFlags::PATH)).then(Arc::default);
         }
         Ok(FileHandle::from_typed::<Self>(file))
     }
@@ -645,8 +841,8 @@ impl Backend for ProcFs {
                 Err(PathError::TooManySymlinks.into())
             }
             ProcFile::Link(_) => Ok(file),
-            ProcFile::Generated(generated) => {
-                self.open_file(Self::resolved_file(ProcFile::Generated(generated)), flags)
+            ProcFile::Generated(_) | ProcFile::Children { .. } => {
+                self.open_file(Self::resolved_file(file.into_typed::<Self>()), flags)
             }
         }
     }
@@ -656,6 +852,14 @@ impl Backend for ProcFs {
         caller: Caller<'_>,
         handle: DirHandle,
     ) -> Result<Vec<DirEntry>, ReadDirError> {
+        fn directory(name: impl ToString, inode: NodeInfo) -> DirEntry {
+            DirEntry {
+                name: name.to_string(),
+                file_type: FileType::Directory,
+                ino_info: Some(inode),
+            }
+        }
+
         match handle.get_typed::<Self>() {
             Directory::Process(p) => {
                 let (process, _) =
@@ -668,12 +872,34 @@ impl Backend for ProcFs {
                         file_type: FileType::SymbolicLink,
                         ino_info: Some(inodes.link(link)),
                     })
-                    .chain(core::iter::once(DirEntry {
-                        name: String::from("fd"),
-                        file_type: FileType::Directory,
-                        ino_info: Some(inodes.fd_dir),
-                    }))
+                    .chain([
+                        directory("fd", inodes.fd_dir),
+                        directory("task", inodes.tasks),
+                    ])
                     .collect());
+            }
+            Directory::Tasks(p, _) => {
+                let (process, pid) =
+                    Directory::visible_process(p, caller).map_err(|_| ReadDirError::Removed)?;
+                let caller = requester(caller).map_err(|_| ReadDirError::Removed)?;
+                let nodes = self.process_inodes(&process);
+                let mut entries = vec![directory(pid.0, nodes.leader)];
+                for (tid, worker) in process.workers(caller.pid_namespace()) {
+                    entries.push(directory(
+                        tid.0,
+                        dynamic_inode(nodes.tasks, worker.dir_id()),
+                    ));
+                }
+                return Ok(entries);
+            }
+            Directory::Task(task) => {
+                task.visible_ids(caller)
+                    .map_err(|_| ReadDirError::Removed)?;
+                return Ok(vec![DirEntry {
+                    name: String::from("children"),
+                    file_type: FileType::RegularFile,
+                    ino_info: Some(task.children),
+                }]);
             }
             Directory::Fds(p) => {
                 let process = Directory::live_process(p).map_err(|_| ReadDirError::Removed)?;
@@ -686,7 +912,7 @@ impl Backend for ProcFs {
                     .map(|(number, id)| DirEntry {
                         name: number.0.to_string(),
                         file_type: FileType::SymbolicLink,
-                        ino_info: Some(fd_inode(inodes.fd_dir, id)),
+                        ino_info: Some(dynamic_inode(inodes.fd_dir, id)),
                     })
                     .collect());
             }
@@ -701,15 +927,10 @@ impl Backend for ProcFs {
                 ino_info: Some(self.self_link),
             });
             entries.extend(namespace.registered_processes().into_iter().map(|process| {
-                DirEntry {
-                    name: process
-                        .process_id_in_namespace(namespace)
-                        .expect("registered in namespace")
-                        .0
-                        .to_string(),
-                    file_type: FileType::Directory,
-                    ino_info: Some(self.process_inodes(&process).dir),
-                }
+                let pid = process
+                    .process_id_in_namespace(namespace)
+                    .expect("registered in namespace");
+                directory(pid.0, self.process_inodes(&process).dir)
             }));
         }
         entries.extend(GeneratedFile::ALL.iter().map(|(name, file)| DirEntry {
@@ -735,8 +956,13 @@ impl Backend for ProcFs {
         match target {
             ResolvedTarget::Dir(dir) => {
                 let dir = dir.get_typed::<Self>();
-                if let Directory::Process(p) = dir {
-                    Directory::visible_process(p, caller)?;
+                match dir {
+                    Directory::Process(p)
+                    | Directory::Tasks(p, _)
+                    | Directory::Task(Task { process: p, .. }) => {
+                        Directory::visible_process(p, caller)?;
+                    }
+                    Directory::Root | Directory::Fds(_) => {}
                 }
                 self.directory_status(dir)
             }
@@ -750,10 +976,36 @@ impl Backend for ProcFs {
         buf: &mut dyn ReadBuffer,
         offset: usize,
     ) -> Result<usize, ReadError> {
-        let ProcFile::Generated(file) = h.get_typed::<Self>() else {
-            return Err(ReadError::NotForReading);
+        let contents = match h.get_typed::<Self>() {
+            ProcFile::Link(_) => return Err(ReadError::NotForReading),
+            ProcFile::Generated(file) => file.contents(),
+            ProcFile::Children {
+                task,
+                namespace,
+                reader,
+                ..
+            } => {
+                if buf.is_empty() {
+                    return Ok(0);
+                }
+                if offset
+                    .checked_add(buf.len())
+                    .is_none_or(|end| end as u64 > MAX_FILE_POSITION)
+                {
+                    return Err(crate::BrokerError::InvalidArgument.into());
+                }
+                let Some(reader) = reader else { return Ok(0) };
+                let mut reader = reader.lock();
+                reader.prepare(&task.process, namespace, offset, buf.len());
+                let len = reader.pending.len().min(buf.len());
+                if len != 0 {
+                    buf.copy_from_slice_at(0, &reader.pending.as_bytes()[..len])?;
+                    reader.pending.drain(..len);
+                    reader.offset += len;
+                }
+                return Ok(len);
+            }
         };
-        let contents = file.contents();
         let Some(remaining) = contents.as_bytes().get(offset..) else {
             return Ok(0);
         };
@@ -787,10 +1039,23 @@ impl Backend for ProcFs {
         Err(SyncError::NotSyncable)
     }
 
+    fn reposition(&self, h: &FileHandle, offset: usize) {
+        if let ProcFile::Children {
+            task,
+            namespace,
+            reader: Some(reader),
+            ..
+        } = h.get_typed::<Self>()
+        {
+            reader.lock().prepare(&task.process, namespace, offset, 0);
+        }
+    }
+
     fn seek_behavior(&self, h: &FileHandle) -> SeekBehavior {
         match h.get_typed::<Self>() {
             ProcFile::Link(_) => SeekBehavior::NonSeekable,
             ProcFile::Generated(_) => SeekBehavior::PositionBased,
+            ProcFile::Children { .. } => SeekBehavior::PositionBasedNoEnd,
         }
     }
 

@@ -144,6 +144,42 @@ static pid_t vfork_identity_check(unsigned long flags) {
                  CLONE_VM | CLONE_VFORK | flags | SIGCHLD, NULL);
 }
 
+// Run in the worker so both threads stay alive throughout the listing.
+static void *check_tasks(void *arg) {
+    int proc = *(int *)arg;
+    pid_t tid = syscall(SYS_gettid);
+    DIR *tasks = fdopendir(openat(proc, "self/task", O_RDONLY | O_DIRECTORY));
+    CHECK(tasks != NULL);
+    if (!tasks) {
+        return NULL;
+    }
+    int leaders = 0, workers = 0;
+    struct dirent *entry;
+    while ((entry = readdir(tasks))) {
+        if (entry->d_name[0] == '.') {
+            continue;
+        }
+        int id = atoi(entry->d_name);
+        CHECK(id == getpid() || id == tid);
+        leaders += id == getpid();
+        workers += id == tid;
+        struct stat status;
+        CHECK(fstatat(dirfd(tasks), entry->d_name, &status, 0) == 0 &&
+              S_ISDIR(status.st_mode) && status.st_ino == entry->d_ino);
+    }
+    CHECK(leaders == 1 && workers == 1);
+    struct stat listed;
+    CHECK(fstat(dirfd(tasks), &listed) == 0 && listed.st_nlink == 4);
+    // The leader, not this worker, forked the child.
+    char path[32], byte;
+    snprintf(path, sizeof path, "%d/children", tid);
+    int children = openat(dirfd(tasks), path, O_RDONLY);
+    CHECK(children >= 0 && read(children, &byte, 1) == 0);
+    close(children);
+    closedir(tasks);
+    return NULL;
+}
+
 // The inherited root dirfd must use the caller's view, not the opener's view.
 static void check_procfs_in_child(int proc) {
     char path[64] = {0};
@@ -193,9 +229,15 @@ static void check_procfs_in_child(int proc) {
     pid_t peer = fork();
     if (peer == 0) {
         memset(path, 0, sizeof path);
-        _exit(readlinkat(proc, "self", path, sizeof path - 1) > 0 && atoi(path) == getpid() ? 0 : 1);
+        int ok = readlinkat(proc, "self", path, sizeof path - 1) > 0 && atoi(path) == getpid();
+        _exit(ok ? 0 : 1);
     }
-    CHECK(peer > 1 && exited_with(peer, 0));
+    REQUIRE(peer > 1);
+    CHECK(fstatat(proc, "self/task", &status, 0) == 0 && status.st_nlink == 3);
+    pthread_t worker;
+    REQUIRE(pthread_create(&worker, NULL, check_tasks, &proc) == 0);
+    REQUIRE(pthread_join(worker, NULL) == 0);
+    CHECK(exited_with(peer, 0));
 }
 
 // A child created in a new namespace is its first process, 1, and sees no parent; its parent sees
@@ -214,8 +256,24 @@ static void clone_makes_a_first_process(void) {
     snprintf(name, sizeof name, "%d", (int)child);
     int child_dir = openat(proc, name, O_RDONLY | O_DIRECTORY);
     CHECK(child_dir >= 0);
+    int tasks = openat(child_dir, "task", O_RDONLY | O_DIRECTORY);
+    struct stat listed;
+    CHECK(tasks >= 0 && fstat(tasks, &listed) == 0);
+    char path[48];
+    snprintf(path, sizeof path, "task/%d/children", child);
+    int children = openat(child_dir, path, O_RDONLY);
+    struct stat before = {0}, status;
+    CHECK(children >= 0 && fstat(children, &before) == 0);
     CHECK(exited_with(child, 0));
-    struct stat status;
+    CHECK(fstat(tasks, &status) == 0 && status.st_ino == listed.st_ino && status.st_nlink == 2);
+    close(tasks);
+    CHECK(fstat(children, &status) == 0 && status.st_ino == before.st_ino);
+    char link[32], target[64] = {0};
+    snprintf(link, sizeof link, "self/fd/%d", children);
+    snprintf(path, sizeof path, "/proc/%d/task/%d/children", child, child);
+    CHECK(readlinkat(proc, link, target, sizeof target - 1) > 0 && strcmp(target, path) == 0);
+    CHECK(read(children, path, sizeof path) == 0);
+    close(children);
     CHECK(fstatat(proc, name, &status, 0) == -1 && errno == ENOENT);
     CHECK(fstatat(child_dir, ".", &status, 0) == -1 && errno == ENOENT);
     close(child_dir);
@@ -278,9 +336,21 @@ static int unshare_sends_children_to_a_new_namespace(void) {
         if (getpid() != 1 || getppid() != 0 || !read_byte(go[0])) {
             _exit(1);
         }
-        // The second child's orphan is this process's now.
+        // The second child's orphan is this process's now, numbered in this namespace.
+        int fd = open("/proc/self/task/1/children", O_RDONLY);
+        siginfo_t info;
+        if (fd < 0 || waitid(P_ALL, 0, &info, WEXITED | WNOWAIT) || info.si_pid <= 1) {
+            _exit(5);
+        }
+        // The adopted child's PID must agree with waitid in this namespace.
+        char buf[32], expected[32];
+        int len = snprintf(expected, sizeof expected, "%d ", info.si_pid);
         int status = 0;
-        _exit(reap(-1, &status) > 1 && WIFEXITED(status) ? WEXITSTATUS(status) : 2);
+        if (read(fd, buf, sizeof buf) != len || memcmp(buf, expected, len) != 0 ||
+            reap(-1, &status) != info.si_pid || !WIFEXITED(status)) {
+            _exit(2);
+        }
+        _exit(WEXITSTATUS(status));
     }
     pid_t second = fork();
     if (second == 0) {
@@ -582,14 +652,33 @@ static int stop_container(struct container *container) {
 
 // After `setns`, the caller keeps its ID and its children join the namespace, where their parent
 // is outside it, and no thread can be created. Joining its own namespace undoes it.
-static int setns_sends_children_to_a_process_s_namespace(int pidfd) {
+static int setns_sends_children_to_a_process_s_namespace(struct container container) {
     pid_t self = getpid();
     int own = sys_pidfd_open(self);
-    if (own < 0 || sys_setns(pidfd, CLONE_NEWPID) != 0 || getpid() != self) {
+    if (own < 0 || sys_setns(container.pidfd, CLONE_NEWPID) != 0 || getpid() != self) {
         return 10;
     }
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%d", container.pid);
+    int dir = open(path, O_RDONLY | O_DIRECTORY);
+    snprintf(path, sizeof path, "task/%d/children", container.pid);
+    int relative = openat(dir, path, O_RDONLY);
+    close(dir);
+    snprintf(path, sizeof path, "/proc/%d/task/%d/children", container.pid, container.pid);
+    int absolute = open(path, O_RDONLY);
     pid_t joined = fork();
     if (joined == 0) {
+        // Both inherited descriptions must name the same file with the leader now numbered 1.
+        for (int i = 0; i < 2; i++) {
+            int fd = i ? absolute : relative;
+            char target[64] = {0};
+            struct stat held, named;
+            snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+            if (readlink(path, target, sizeof target - 1) < 0 || fstat(fd, &held) ||
+                stat(target, &named) || held.st_dev != named.st_dev || held.st_ino != named.st_ino) {
+                _exit(2);
+            }
+        }
         _exit(getpid() > 1 && getppid() == 0 ? 0 : 1);
     }
     pthread_t thread;
@@ -611,7 +700,7 @@ static void setns_joins_a_process_s_namespace(void) {
     REQUIRE(container.pid > 0);
     pid_t helper = fork();
     if (helper == 0) {
-        _exit(setns_sends_children_to_a_process_s_namespace(container.pidfd));
+        _exit(setns_sends_children_to_a_process_s_namespace(container));
     }
     REQUIRE(helper > 0);
     int status = 0;

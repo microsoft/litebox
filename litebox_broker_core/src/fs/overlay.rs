@@ -1601,6 +1601,16 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         Ok(Some(dir.get_typed::<Self>().linked_path()?))
     }
 
+    fn file_path(
+        &self,
+        caller: Caller<'_>,
+        file: &FileHandle,
+    ) -> Result<Option<Vec<String>>, WalkError> {
+        self.with_file(file.get_typed::<Self>(), |_, backend, handle| {
+            backend.file_path(caller, handle)
+        })
+    }
+
     fn parent_dir(
         &self,
         _caller: Caller<'_>,
@@ -1884,6 +1894,12 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         self.with_file(h.get_typed::<Self>(), |_, backend, handle| {
             backend.seek_behavior(handle)
         })
+    }
+
+    fn reposition(&self, h: &FileHandle, offset: usize) {
+        self.with_file(h.get_typed::<Self>(), |_, backend, handle| {
+            backend.reposition(handle, offset);
+        });
     }
 
     fn terminal(&self, h: &FileHandle) -> Option<super::backend::FileTerminal> {

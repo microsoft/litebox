@@ -1258,7 +1258,6 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             Handle::File(file) => file,
             Handle::Dir(_) => return Err(ReadError::NotAFile),
         };
-        let seek_behavior = entry.seek_behavior;
         if !entry.read_allowed {
             return Err(ReadError::NotForReading);
         }
@@ -1266,11 +1265,10 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             return Ok((controlling.terminal.read(buf)?, 0));
         }
 
-        let read_offset = match seek_behavior {
-            SeekBehavior::NonSeekable | SeekBehavior::ZeroPosition => 0,
-            SeekBehavior::PositionBased | SeekBehavior::PositionBasedNonSeekable => {
-                offset.unwrap_or(entry.position)
-            }
+        let read_offset = if entry.uses_position() {
+            offset.unwrap_or(entry.position)
+        } else {
+            0
         };
         let read = self.backend.read(file, buf, read_offset)?;
         Ok((read, read_offset))
@@ -1312,7 +1310,6 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             Handle::File(file) => file,
             Handle::Dir(_) => return Err(WriteError::NotAFile),
         };
-        let seek_behavior = entry.seek_behavior;
         if !entry.write_allowed {
             return Err(WriteError::NotForWriting);
         }
@@ -1320,32 +1317,22 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             return Ok((controlling.terminal.write(buf)?, 0));
         }
 
-        let write_offset = match seek_behavior {
-            SeekBehavior::NonSeekable | SeekBehavior::ZeroPosition => 0,
-            SeekBehavior::PositionBased | SeekBehavior::PositionBasedNonSeekable
-                if entry.append_mode && offset.is_none() =>
-            {
-                usize::try_from(
-                    self.backend
-                        .status(Caller::default(), HandleRef::File(file))
-                        .map_err(|_| WriteError::Io)?
-                        .size,
-                )
-                .map_err(|_| WriteError::Io)?
-            }
-            SeekBehavior::PositionBased | SeekBehavior::PositionBasedNonSeekable => {
-                offset.unwrap_or(entry.position)
-            }
+        let write_offset = if !entry.uses_position() {
+            0
+        } else if entry.append_mode && offset.is_none() {
+            usize::try_from(
+                self.backend
+                    .status(Caller::default(), HandleRef::File(file))
+                    .map_err(|_| WriteError::Io)?
+                    .size,
+            )
+            .map_err(|_| WriteError::Io)?
+        } else {
+            offset.unwrap_or(entry.position)
         };
         let limited;
         let buf = match size_limit {
-            Some(limit)
-                if !buf.is_empty()
-                    && matches!(
-                        seek_behavior,
-                        SeekBehavior::PositionBased | SeekBehavior::PositionBasedNonSeekable
-                    ) =>
-            {
+            Some(limit) if !buf.is_empty() && entry.uses_position() => {
                 let room = limit.saturating_sub(write_offset as u64);
                 if room == 0 {
                     return Err(WriteError::SizeLimitExceeded);
@@ -1438,11 +1425,14 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                 Err(SeekError::NonSeekable)
             }
             SeekBehavior::ZeroPosition => Ok(0),
-            SeekBehavior::PositionBased => {
+            SeekBehavior::PositionBased | SeekBehavior::PositionBasedNoEnd => {
                 let base = match whence {
                     SeekWhence::RelativeToBeginning => 0,
                     SeekWhence::RelativeToCurrentOffset => entry.position,
                     SeekWhence::RelativeToEnd => {
+                        if entry.seek_behavior == SeekBehavior::PositionBasedNoEnd {
+                            return Err(SeekError::InvalidOffset);
+                        }
                         let file_len = self
                             .backend
                             .status(Caller::default(), HandleRef::File(file))
@@ -1457,6 +1447,9 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                 if u64::try_from(new_position).map_or(true, |position| position > MAX_FILE_POSITION)
                 {
                     return Err(SeekError::InvalidOffset);
+                }
+                if entry.seek_behavior == SeekBehavior::PositionBasedNoEnd {
+                    self.backend.reposition(file, new_position);
                 }
                 entry.position = new_position;
                 Ok(new_position)
@@ -1476,7 +1469,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                 Err(SeekError::NonSeekable)
             }
             SeekBehavior::ZeroPosition => Ok(0),
-            SeekBehavior::PositionBased => {
+            SeekBehavior::PositionBased | SeekBehavior::PositionBasedNoEnd => {
                 unreachable!("position-based seeks require exclusive resolver-entry access")
             }
         }
@@ -2336,8 +2329,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             .map(PathOutcome::Value)
     }
 
-    /// Returns the current physical name of a directory (or, where the backend cannot name it,
-    /// the name it was opened by), or the name a file was opened by.
+    /// Returns the caller-visible name of a handle, falling back to the name it was opened by.
     ///
     /// A file opened relative to a directory is named under that directory's current name in
     /// `anchor_view`, a view containing that directory (see [`Self::shares_anchor`]). An
@@ -2348,12 +2340,13 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         entry: &ResolverEntry<Backend>,
         anchor_view: &Self,
     ) -> Result<String, WalkError> {
-        match &entry.handle {
-            Handle::Dir(dir) => match self.backend.dir_path(caller, dir)? {
-                Some(components) => Ok(ResolvedPath::join(String::new(), &components)),
-                None => anchor_view.name_under_current_anchor(caller, entry),
-            },
-            Handle::File(_) => anchor_view.name_under_current_anchor(caller, entry),
+        let path = match &entry.handle {
+            Handle::Dir(dir) => self.backend.dir_path(caller, dir)?,
+            Handle::File(file) => self.backend.file_path(caller, file)?,
+        };
+        match path {
+            Some(components) => Ok(ResolvedPath::join(String::new(), &components)),
+            None => anchor_view.name_under_current_anchor(caller, entry),
         }
     }
 
@@ -2659,10 +2652,12 @@ impl<Backend: super::backend::Backend> ResolverEntry<Backend> {
     }
 
     pub(crate) const fn uses_position(&self) -> bool {
-        matches!(
-            self.seek_behavior,
-            SeekBehavior::PositionBased | SeekBehavior::PositionBasedNonSeekable
-        )
+        match self.seek_behavior {
+            SeekBehavior::PositionBased
+            | SeekBehavior::PositionBasedNoEnd
+            | SeekBehavior::PositionBasedNonSeekable => true,
+            SeekBehavior::NonSeekable | SeekBehavior::ZeroPosition => false,
+        }
     }
 }
 

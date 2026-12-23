@@ -134,6 +134,14 @@ impl<B: Backend> Backend for ReadOnly<B> {
         self.inner.dir_path(caller, dir)
     }
 
+    fn file_path(
+        &self,
+        caller: Caller<'_>,
+        file: &FileHandle,
+    ) -> Result<Option<Vec<String>>, WalkError> {
+        self.inner.file_path(caller, file)
+    }
+
     fn parent_dir(
         &self,
         caller: Caller<'_>,
@@ -217,6 +225,10 @@ impl<B: Backend> Backend for ReadOnly<B> {
 
     fn seek_behavior(&self, h: &FileHandle) -> SeekBehavior {
         self.inner.seek_behavior(h)
+    }
+
+    fn reposition(&self, h: &FileHandle, offset: usize) {
+        self.inner.reposition(h, offset);
     }
 
     fn status(&self, caller: Caller<'_>, h: HandleRef<'_>) -> Result<FileStatus, FileStatusError> {

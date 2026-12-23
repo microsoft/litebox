@@ -36,7 +36,7 @@ use crate::{BrokerCore, BrokerError, BrokerProcess, Result, process::BrokerTask}
 fn fresh_slot_id(process: &BrokerProcess) -> u64 {
     process
         .core()
-        .next_fd_slot_id
+        .next_procfs_id
         .fetch_add(1, Ordering::Relaxed)
 }
 
