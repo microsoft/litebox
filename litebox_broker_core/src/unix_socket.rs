@@ -14,7 +14,7 @@
 //!
 //! 0. the broker's registry of carried sockets, which also serializes the
 //!    collector;
-//! 1. one socket's readiness watchers, which serialize its publications;
+//! 1. one socket's readiness watchers;
 //! 2. one socket's state, or two in address order while one connects to the
 //!    other;
 //! 3. the broker's registry of names;
@@ -32,7 +32,7 @@
 use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use hashbrown::HashMap;
 use litebox_broker_protocol::ObjectHandle;
@@ -893,9 +893,11 @@ fn receive(
         peek,
         source,
         nonblocking,
+        max_fds,
         ..
     } = options;
     let nonblocking = nonblocking || lease.nonblocking;
+    let peek = peek.then_some(max_fds as usize);
     match socket.kind {
         SocketType::Stream => socket.receive_stream(output, peek, source, nonblocking),
         SocketType::Datagram => socket.receive_datagram(output, peek, source, nonblocking),
@@ -1636,17 +1638,25 @@ enum Delivery {
     None,
     /// Objects taken from the queue.
     Taken(Vec<InFlightObject>),
-    /// Objects left in the queue by a peek.
-    Peeked(Vec<ObjectGrant>),
+    /// Objects left in the queue by a peek: grants for those it can deliver,
+    /// and how many the message carries.
+    Peeked {
+        grants: Vec<ObjectGrant>,
+        carried: usize,
+    },
 }
 
 impl Delivery {
-    /// Delivers references to `objects`, which a peek leaves queued.
-    fn peek(objects: &[InFlightObject]) -> Self {
+    /// Delivers references to at most `max` of `objects`, which a peek
+    /// leaves queued.
+    fn peek(objects: &[InFlightObject], max: usize) -> Self {
         if objects.is_empty() {
             Self::None
         } else {
-            Self::Peeked(objects.iter().map(ObjectGrant::from).collect())
+            Self::Peeked {
+                grants: objects.iter().take(max).map(ObjectGrant::from).collect(),
+                carried: objects.len(),
+            }
         }
     }
 
@@ -1685,7 +1695,7 @@ impl Delivery {
         let count = match &self {
             Self::None => 0,
             Self::Taken(objects) => objects.len(),
-            Self::Peeked(objects) => objects.len(),
+            Self::Peeked { carried, .. } => *carried,
         };
         let taken = matches!(self, Self::Taken(_));
         let max = count.min(options.max_fds as usize);
@@ -1701,11 +1711,11 @@ impl Delivery {
                         give(grant)
                     }));
                 }
-                Self::Peeked(objects) => {
-                    if objects.iter().any(ObjectGrant::holds_unix_socket) {
+                Self::Peeked { grants, .. } => {
+                    if grants.iter().any(ObjectGrant::holds_unix_socket) {
                         process.core.unix_sockets.synchronize_with_collector();
                     }
-                    installed.extend(objects.into_iter().take(max).map_while(give));
+                    installed.extend(grants.into_iter().take(max).map_while(give));
                 }
             }
         } else {
@@ -1774,9 +1784,13 @@ struct Socket {
     /// Data queued for the socket to receive. Its waiters are the sockets
     /// waiting for room in it, or in the socket's backlog.
     incoming: Channel<Queue, Socket>,
-    /// Registrations that receive the socket's readiness. Their lock
-    /// serializes publications, so the last one reflects the latest state.
+    /// Registrations that receive the socket's readiness.
     watchers: Mutex<ReadinessWatchers>,
+    /// Whether a publication is being delivered. Only one is at a time, so
+    /// the last one reflects the latest state.
+    publishing: AtomicBool,
+    /// Whether a publication awaits delivery.
+    publish_pending: AtomicBool,
     /// Number of references to the socket that messages carry, whether
     /// queued, being sent, or being received, which changes only under the
     /// registry lock.
@@ -1944,15 +1958,32 @@ impl Socket {
             }),
             incoming: Channel::new(Queue::default(), CAPACITY),
             watchers: Mutex::new(ReadinessWatchers::default()),
+            publishing: AtomicBool::new(false),
+            publish_pending: AtomicBool::new(false),
             in_flight_refs: AtomicUsize::new(0),
             holders: AtomicUsize::new(0),
         }
     }
 
     /// Publishes the socket's readiness after a change that may affect it.
+    ///
+    /// A sink may release objects whose teardown changes this socket again,
+    /// so a publication requested while another is being delivered, even from
+    /// within it, is left for that delivery to repeat once it ends.
     fn publish(self: &Arc<Self>) {
-        let watchers = self.watchers.lock();
-        watchers.publish(self.readiness());
+        self.publish_pending.store(true, Ordering::SeqCst);
+        while !self.publishing.swap(true, Ordering::SeqCst) {
+            while self.publish_pending.swap(false, Ordering::SeqCst) {
+                let watchers = self.watchers.lock();
+                watchers.publish(self.readiness());
+            }
+            self.publishing.store(false, Ordering::SeqCst);
+            // A request made after the last delivery but before the release
+            // found the delivery still running.
+            if !self.publish_pending.load(Ordering::SeqCst) {
+                break;
+            }
+        }
     }
 
     /// Returns whether the socket must be connected to exchange data, as
@@ -2390,7 +2421,7 @@ impl Socket {
     fn receive_stream(
         &self,
         output: &mut dyn ReadBuffer,
-        peek: bool,
+        peek: Option<usize>,
         source: bool,
         nonblocking: bool,
     ) -> Result<UnixSocketResult<(UnixSocketReceive, Delivery)>> {
@@ -2434,10 +2465,10 @@ impl Socket {
                     length.min(usize::try_from(carried.end - queue.head).unwrap_or(usize::MAX));
             }
             let reaches_objects = carried.is_some();
-            if peek {
+            if let Some(max_fds) = peek {
                 copy_from_queue(&queue.bytes, 0..length, output)?;
                 let delivery = match queue.carried.front().filter(|_| reaches_objects) {
-                    Some(carried) => Delivery::peek(&carried.objects),
+                    Some(carried) => Delivery::peek(&carried.objects, max_fds),
                     None => Delivery::None,
                 };
                 (length, Wakeups::default(), delivery)
@@ -2475,7 +2506,7 @@ impl Socket {
     fn receive_datagram(
         &self,
         output: &mut dyn ReadBuffer,
-        peek: bool,
+        peek: Option<usize>,
         source: bool,
         nonblocking: bool,
     ) -> Result<UnixSocketResult<(UnixSocketReceive, Delivery)>> {
@@ -2501,7 +2532,7 @@ impl Socket {
             let length = datagram.data.len();
             let received = output.len().min(length);
             output.copy_from_slice_at(0, &datagram.data[..received])?;
-            if peek {
+            if let Some(max_fds) = peek {
                 let received = UnixSocketReceive {
                     received,
                     length,
@@ -2510,7 +2541,7 @@ impl Socket {
                 (
                     received,
                     Wakeups::default(),
-                    Delivery::peek(&datagram.objects),
+                    Delivery::peek(&datagram.objects, max_fds),
                 )
             } else {
                 let datagram = channel
@@ -2537,7 +2568,7 @@ impl Socket {
     fn receive_record(
         &self,
         output: &mut dyn ReadBuffer,
-        peek: bool,
+        peek: Option<usize>,
         source: bool,
         nonblocking: bool,
     ) -> Result<UnixSocketResult<(UnixSocketReceive, Delivery)>> {
