@@ -108,10 +108,11 @@ def main() -> int:
 
             changed_path = normalize(raw_path)
 
-            # Workspace-level dependency or manifest changes can affect any
-            # crate's public API, especially if workspace dependencies/features
-            # are introduced in the future.
-            if changed_path in {"Cargo.lock", "Cargo.toml"}:
+            # The root Cargo.toml defines inherited [workspace.dependencies] and
+            # [workspace.metadata.cargo-semver-checks] lint settings.
+            # The repo's Cargo.lock doesn't affect results: cargo-semver-checks
+            # deletes the placeholder's Cargo.lock and runs cargo update.
+            if changed_path == "Cargo.toml":
                 changed_roots.update(packages_by_id)
                 continue
 
