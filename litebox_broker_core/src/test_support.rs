@@ -11,6 +11,8 @@ use core::net::SocketAddrV4;
 use core::time::Duration;
 
 use litebox_broker_protocol::ObjectHandle;
+#[cfg(test)]
+use litebox_broker_protocol::fd::{FdIoMode, FdKind, FdResponse, GuestFd};
 use litebox_broker_protocol::fs::FileError;
 use litebox_broker_protocol::process::HostNames;
 use litebox_broker_protocol::readiness::ReadinessFlags;
@@ -42,6 +44,56 @@ use crate::{
     transfer::take_from_queue,
     vsock_socket::VsockProvider,
 };
+
+#[cfg(test)]
+use crate::{
+    BrokerTask,
+    readiness::{ReadinessSink, tests::TestReadinessSink},
+};
+
+#[cfg(test)]
+pub(crate) fn read_fd(task: &BrokerTask<'_>, fd: GuestFd, data: &mut [u8]) -> Result<FdResponse> {
+    task.fd_io(fd.into(), data, FdIoMode::Read, false)
+}
+
+#[cfg(test)]
+pub(crate) fn write_fd(task: &BrokerTask<'_>, fd: GuestFd, data: &mut [u8]) -> Result<FdResponse> {
+    let valid = data.len().try_into().unwrap();
+    task.fd_io(fd.into(), data, FdIoMode::Write { valid }, false)
+}
+
+#[cfg(test)]
+pub(crate) fn write_event(task: &BrokerTask<'_>, fd: GuestFd, value: u64) {
+    assert_eq!(
+        write_fd(task, fd, &mut value.to_ne_bytes()),
+        Ok(FdResponse::Io(8))
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn install_fds<const N: usize>(
+    process: &BrokerProcess,
+    objects: [(ObjectHandle, FdKind); N],
+) -> [GuestFd; N] {
+    let sink: Arc<dyn ReadinessSink> = Arc::new(TestReadinessSink::default());
+    install_fds_with_sink(process, objects, &sink)
+}
+
+#[cfg(test)]
+pub(crate) fn install_fds_with_sink<const N: usize>(
+    process: &BrokerProcess,
+    objects: [(ObjectHandle, FdKind); N],
+    sink: &Arc<dyn ReadinessSink>,
+) -> [GuestFd; N] {
+    process
+        .initial_task()
+        .unwrap()
+        .reserve_fds::<N>(false)
+        .unwrap()
+        .install(process, process, objects, sink)
+        .unwrap()
+        .0
+}
 
 /// Builder for a [`TestBroker`] with strict providers that reject unexpected
 /// operations.

@@ -19,8 +19,6 @@ use litebox_broker_protocol::readiness::ReadinessFlags;
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 use spin::rwlock::RwLock;
 
-#[cfg(test)]
-use crate::object::ObjectRights;
 use crate::object::{ObjectEntry, StatusFlags};
 use crate::readiness::{ReadinessRegistration, ReadinessSource, ReadinessWatchers};
 use crate::transfer::{append_to_queue, take_from_queue};
@@ -97,42 +95,6 @@ impl Fifo {
         let pipe = PipeObject::attach(&state, &mut inner, flags.access, status, peer_opens)?;
         drop(inner);
         Ok(Ok(Arc::new(pipe)))
-    }
-}
-
-/// Reads bytes from a broker-owned pipe into the start of `output`, and
-/// returns how many it read.
-#[cfg(test)]
-pub(crate) fn read(
-    process: &BrokerProcess,
-    handle: ObjectHandle,
-    output: &mut dyn ReadBuffer,
-) -> Result<usize> {
-    let object = process.authorized_object(handle, ObjectRights::WAIT)?;
-    let object = object.read();
-    object.as_pipe()?.read(output)
-}
-
-/// Writes bytes from the start of `data` to a broker-owned pipe, and returns
-/// how many it wrote.
-#[cfg(test)]
-pub(crate) fn write(
-    process: &BrokerProcess,
-    handle: ObjectHandle,
-    data: &dyn WriteBuffer,
-) -> Result<usize> {
-    let object = process.authorized_object(handle, ObjectRights::WRITE)?;
-    let object = object.read();
-    object.as_pipe()?.write(data)
-}
-
-#[cfg(test)]
-impl ObjectEntry {
-    fn as_pipe(&self) -> Result<&PipeObject> {
-        match self {
-            Self::Pipe(pipe) => Ok(pipe),
-            _ => Err(BrokerError::InvalidRights),
-        }
     }
 }
 
