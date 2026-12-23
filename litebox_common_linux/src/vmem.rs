@@ -560,9 +560,22 @@ where
         vmas: &mut RangeMap<usize, VmArea>,
         range: Range<usize>,
     ) -> Result<(), DeallocationError> {
-        // SAFETY: The caller excludes all users of the released range.
-        unsafe { platform.release_pages(range.clone()) }?;
-        vmas.remove(range);
+        // Holes in the guest's VMA map may contain host memory.
+        // XXX: Track host-grown guest stack pages so munmap can release them safely.
+        let mut extents: Vec<Range<usize>> = Vec::new();
+        for (mapped, _) in vmas.overlapping(&range) {
+            let start = mapped.start.max(range.start);
+            let end = mapped.end.min(range.end);
+            match extents.last_mut() {
+                Some(last) if last.end == start => last.end = end,
+                _ => extents.push(start..end),
+            }
+        }
+        for extent in extents {
+            // SAFETY: The VMAs cover the entire extent, and the caller excludes all users.
+            unsafe { platform.release_pages(extent.clone()) }?;
+            vmas.remove(extent);
+        }
         Ok(())
     }
 
