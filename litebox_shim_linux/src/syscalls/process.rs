@@ -5053,7 +5053,7 @@ mod tests {
                     cloexec: false,
                 })
                 .unwrap();
-            assert!(matches!(response, FdResponse::Installed { .. }));
+            assert!(matches!(response, FdResponse::Duplicated { .. }));
             let fd = event.cast_signed();
             let mut records = [SignalfdSiginfo::default(), SignalfdSiginfo::default()];
             assert_eq!(

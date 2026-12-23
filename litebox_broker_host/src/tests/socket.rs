@@ -387,7 +387,7 @@ fn fd_socket_io_uses_association_shared_buffers() {
             },
             cloexec: false,
         }),
-        BrokerResult::Fd(FdResponse::Installed { .. })
+        BrokerResult::Fd(FdResponse::Duplicated { retired: Some(retired), .. }) if retired == listener_handle
     ));
     let BrokerResult::Fd(FdResponse::InetWouldBlock {
         object,

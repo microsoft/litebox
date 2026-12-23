@@ -52,12 +52,8 @@ fn read_image<P: ShimPlatform>(task: &Task<P>, path: &str) -> Result<Vec<u8>, Ma
             .sys_open(path, OpenFlags::RDONLY, FileMode::empty())?
             .reinterpret_as_signed(),
     };
-    let fd = task.files.typed_fd(file.fd)?;
-    let status = task
-        .files
-        .file(&fd)?
-        .status()
-        .map_err(crate::syscalls::file::file_status_error)?;
+    let fd = task.guest_fd(file.fd)?;
+    let status = task.fd_stat(fd)?;
     let size =
         usize::try_from(status.size).map_err(|_| MachoLoaderError::Unsupported("file size"))?;
     if size > MAX_IMAGE_SIZE {
@@ -67,7 +63,7 @@ fn read_image<P: ShimPlatform>(task: &Task<P>, path: &str) -> Result<Vec<u8>, Ma
     let mut offset = 0;
     while offset < size {
         let end = size.min(offset + crate::MAX_KERNEL_BUF_SIZE);
-        let read = task.do_read(&fd, &mut data[offset..end], Some(offset))?;
+        let read = task.do_read(fd, &mut data[offset..end], Some(offset))?;
         if read == 0 {
             return Err(MachoLoaderError::Invalid("truncated executable"));
         }

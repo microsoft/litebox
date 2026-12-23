@@ -5,7 +5,7 @@
 
 use alloc::{string::String, sync::Arc};
 use core::any::Any;
-use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use litebox_broker_protocol::ObjectHandle;
 use litebox_broker_protocol::fd::{
@@ -44,6 +44,7 @@ type ServiceResult<T> = Result<FileResult<T>>;
 #[derive(Clone)]
 pub struct File {
     state: Arc<dyn OpenFile>,
+    hide_path: bool,
     /// Readiness of a file whose reads or writes can fail with `WouldBlock`.
     readiness: Option<Arc<dyn ReadinessSource>>,
     terminal: Option<Arc<dyn TerminalEndpoint>>,
@@ -84,6 +85,20 @@ impl File {
     /// its own credentials, not the guest's.
     pub(crate) fn permissions_by_backend(&self) -> bool {
         self.state.permissions_by_backend()
+    }
+
+    pub(crate) fn guest_path(
+        &self,
+        process: &BrokerProcess,
+        directory: bool,
+    ) -> ServiceResult<Option<String>> {
+        if directory && !self.state.is_directory() {
+            return Ok(Err(FileError::NotDirectory));
+        }
+        if self.hide_path {
+            return Ok(Ok(None));
+        }
+        Ok(self.state.handle_path(Caller::new(process))?.map(Some))
     }
 
     pub(crate) fn terminal_control(
@@ -374,6 +389,7 @@ impl PathOnlyObject {
         }
         Ok(File {
             state: Arc::new(self),
+            hide_path: false,
             readiness: None,
             terminal: None,
         })
@@ -480,6 +496,7 @@ impl OpenFile for PathOnlyObject {
 struct ResolverFile<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend> {
     // Shared access lets status and other operations proceed during position-independent I/O.
     entry: RwLock<Platform, ResolverEntry<Backend>>,
+    advisory_status: AtomicU32,
     resolver: Arc<Resolver<Platform, Backend>>,
 }
 
@@ -801,6 +818,7 @@ where
         let terminal = self.terminal(&entry);
         let node = Arc::new(ResolverFile {
             entry: RwLock::new(entry),
+            advisory_status: AtomicU32::new(0),
             resolver: self,
         });
         if let Some(fifo) = fifo {
@@ -814,12 +832,14 @@ where
                     node,
                     pipe: Arc::clone(&pipe),
                 }),
+                hide_path: false,
                 readiness: Some(pipe),
                 terminal: None,
             }));
         }
         Ok(Ok(File {
             state: node,
+            hide_path: false,
             readiness,
             terminal,
         }))
@@ -1448,7 +1468,8 @@ where
             (false, true) => FileAccessMode::WriteOnly,
             _ => FileAccessMode::ReadOnly,
         };
-        let mut flags = FileOpenFlags::NONE;
+        let mut flags = FileOpenFlags::from_bits(self.advisory_status.load(Ordering::Relaxed))
+            .expect("only supported advisory status flags are stored");
         for (set, flag) in [
             (entry.is_nonblocking(), FileOpenFlags::NONBLOCKING),
             (entry.is_append(), FileOpenFlags::APPEND),
@@ -1472,6 +1493,11 @@ where
         if mask.contains(FileOpenFlags::APPEND) {
             entry.set_append(flags.contains(FileOpenFlags::APPEND));
         }
+        let mask = mask.bits() & FileOpenFlags::ADVISORY_STATUS.bits();
+        self.advisory_status.store(
+            (self.advisory_status.load(Ordering::Relaxed) & !mask) | (flags.bits() & mask),
+            Ordering::Relaxed,
+        );
         Ok(())
     }
 
@@ -1560,7 +1586,7 @@ pub fn open_for_fd(
     let rights = process.require_object_rights(open_required_rights(access, flags)?)?;
     with_path_anchor(process, directory, path, |caller, directory| {
         let mut reference = process.reserve_object_reference(rights)?;
-        let Opened { object, rights } = match process.file_service()?.open(
+        let Opened { mut object, rights } = match process.file_service()?.open(
             directory,
             path,
             Context::new(user, caller),
@@ -1572,6 +1598,9 @@ pub fn open_for_fd(
             Ok(opened) => opened,
             Err(error) => return Ok(Err(error)),
         };
+        if let ObjectEntry::File(file) = &mut object {
+            file.hide_path = flags.contains(FileOpenFlags::HIDE_PATH);
+        }
         let kind = object.transferred_fd_kind().ok_or(BrokerError::Internal)?;
         let readiness = object.watch(reference.handle(), || readiness_sink.clone())?;
         let terminal = object
@@ -1735,6 +1764,20 @@ pub fn fd_operation(
         }
         FdFileOperation::Sync { data_only } => {
             file.state.sync(data_only)?.map(|()| FdResponse::Done)
+        }
+        FdFileOperation::ReadableBytes => {
+            let status = match file.status(process)? {
+                Ok(status) => status,
+                Err(error) => return Ok(FdResponse::FileFailed(error)),
+            };
+            match status.file_type {
+                super::FileType::RegularFile => file
+                    .seek(0, FileSeekWhence::RelativeToCurrentOffset)?
+                    .map(|offset| FdResponse::ReadableBytes(status.size.saturating_sub(offset)))
+                    .map_err(|_| FileError::Io),
+                super::FileType::Directory => Ok(FdResponse::ReadableBytes(status.size)),
+                _ => Err(FileError::NotSupported),
+            }
         }
         FdFileOperation::Directory { mode, .. } => {
             if !rights.contains(ObjectRights::WAIT) {
@@ -2064,9 +2107,8 @@ fn cwd_or_root(process: &BrokerTask<'_>) -> ServiceResult<HeldFile> {
     .map(|(held, _)| held))
 }
 
-/// Returns the name of an open file; see
-/// [`HandleFilePathRequest`](litebox_broker_protocol::fs::HandleFilePathRequest).
-pub fn handle_path(process: &BrokerProcess, handle: ObjectHandle) -> Result<FileResult<String>> {
+#[cfg(test)]
+fn handle_path(process: &BrokerProcess, handle: ObjectHandle) -> Result<FileResult<String>> {
     let file = file_with_any_rights(process, handle, ObjectRights::WAIT | ObjectRights::WRITE)?;
     file.state.handle_path(Caller::new(process))
 }
@@ -2883,7 +2925,7 @@ mod tests {
 
     #[test]
     fn file_write_continuation_does_not_follow_a_reused_descriptor() {
-        use litebox_broker_protocol::fd::{DupTarget, FdIoMode, FdIoTarget};
+        use litebox_broker_protocol::fd::{DupTarget, FdIoMode, FdIoTarget, MappingTarget};
 
         let resolver = Resolver::<TestPlatform, _>::new(InMem::<TestPlatform>::new(
             InodeAllocators::new().next(),
@@ -2906,7 +2948,9 @@ mod tests {
         let handle = create("/file");
         let process = process.initial_task().unwrap();
         let fd = install_file(&process, handle, &sink);
-        let alias = process.duplicate_fd(fd, DupTarget::Lowest, false).unwrap();
+        let (alias, None) = process.duplicate_fd(fd, DupTarget::Lowest, false).unwrap() else {
+            panic!("a new alias must not retire an open description")
+        };
         let first = FdIoTarget::Number {
             fd,
             offset: Some(1),
@@ -2940,6 +2984,31 @@ mod tests {
             Ok(FdResponse::Io(3))
         );
         assert_eq!(&contents, b"\0ab");
+        let map = |fd, target, bytes: &mut [u8]| {
+            process.fd_io(
+                FdIoTarget::Number {
+                    fd,
+                    offset: Some(1),
+                },
+                bytes,
+                FdIoMode::Map(target),
+                false,
+            )
+        };
+        assert_eq!(
+            map(alias, MappingTarget::InspectRegular, &mut contents),
+            Ok(FdResponse::FileRead {
+                count: 2,
+                object: handle,
+                more: false,
+                size: Some(3)
+            })
+        );
+        assert_eq!(&contents[..2], b"ab");
+        assert_eq!(
+            map(fd, MappingTarget::Expected(handle), &mut contents),
+            Err(BrokerError::UnknownObject)
+        );
         assert!(
             matches!(process.fd_stat(fd, None).unwrap(), FdResponse::Stat(status) if status.size == 0)
         );

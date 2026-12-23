@@ -20,12 +20,13 @@ use litebox_broker_core::{
 use litebox_broker_host::in_process::InProcessBrokerSetup;
 use litebox_broker_local::BrokerLocal;
 use litebox_broker_protocol::{
-    fs::{FileAccessMode, FileMode, FileOpenFlags, FileUser},
+    fs::{FileAccessMode, FileMode, FileUser},
+    process::{ResourceKind, ResourceLimit},
     shared_buffer::SHARED_BUFFER_POOL_SIZE,
 };
 use litebox_broker_transport::shared_memory::HeapSharedMemory;
 use litebox_platform_macos_userland::MacosUserland;
-use litebox_shim_macos::MacosShimBuilder;
+use litebox_shim_macos::{DEFAULT_OPEN_FILE_LIMIT, MacosShimBuilder};
 use std::{
     io::{Read as _, Write as _},
     sync::Arc,
@@ -102,6 +103,16 @@ pub(crate) fn setup(
     let root = broker
         .create_process(CallerCredential::Unauthenticated)
         .map_err(|error| anyhow!("test broker root process: {error:?}"))?;
+    root.set_resource_limit(
+        root.id(),
+        ResourceKind::OpenFiles,
+        ResourceLimit::new(
+            u64::from(DEFAULT_OPEN_FILE_LIMIT),
+            ResourceKind::OpenFiles.default_limit().hard(),
+        )
+        .unwrap(),
+    )
+    .map_err(|error| anyhow!("test broker fd limit: {error:?}"))?;
     let setup = InProcessBrokerSetup::with_shared_memory(
         root,
         Arc::new(HeapSharedMemory::new(SHARED_BUFFER_POOL_SIZE)),
@@ -114,27 +125,14 @@ pub(crate) fn setup(
     .map_err(|error| anyhow!("test broker negotiation: {error:?}"))?;
     let litebox = LiteBox::new_with_broker_local(platform, local);
     readiness.attach(litebox.broker_notification_dispatcher());
-    let mut builder = MacosShimBuilder::new_with_litebox(platform, litebox);
-    let mut context = litebox::fs::Context::new();
-    context.set_acting_user(FileUser::ROOT);
+    let builder = MacosShimBuilder::new_with_litebox(platform, litebox);
     for (path, access) in [
         ("/dev/stdin", FileAccessMode::ReadOnly),
         ("/dev/stdout", FileAccessMode::WriteOnly),
         ("/dev/stderr", FileAccessMode::WriteOnly),
     ] {
-        let fd = builder
-            .litebox()
-            .open_file(
-                &context,
-                None,
-                path,
-                access,
-                FileOpenFlags::NONE,
-                FileMode::empty(),
-            )
-            .with_context(|| format!("opening test stream {path}"))?;
         builder
-            .inherit_file(fd)
+            .inherit_file(path, access)
             .map_err(|error| anyhow!("inheriting {path}: {error}"))?;
     }
     Ok((builder, stdio))

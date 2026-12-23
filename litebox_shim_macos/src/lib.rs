@@ -89,10 +89,12 @@ where
     type VmemReservations = P::Reservations;
 }
 
+/// XNU's default soft `RLIMIT_NOFILE` (`NOFILE`, bsd/sys/param.h).
+pub const DEFAULT_OPEN_FILE_LIMIT: u32 = 256;
+
 pub struct MacosShimBuilder<P: ShimPlatform> {
     platform: &'static P,
-    litebox: Arc<LiteBox<P>>,
-    files: Arc<syscalls::file::FilesState<P>>,
+    litebox: LiteBox<P>,
     host_sysctls: Vec<HostSysctl>,
     random_source: bool,
 }
@@ -105,7 +107,8 @@ impl<P: ShimPlatform> MacosShimBuilder<P> {
     }
 
     /// Build a shim around an existing broker-backed LiteBox instance.
-    /// `platform` must be the same platform used to construct `litebox`.
+    /// `platform` must be the same platform used to construct `litebox`. The runner
+    /// configures the broker process's `OpenFiles` limit and inherited descriptors.
     ///
     /// Loading requests the apple[] entropy keys from the broker's random
     /// source and fails with [`MachoLoaderError::Entropy`] if it cannot supply
@@ -115,10 +118,8 @@ impl<P: ShimPlatform> MacosShimBuilder<P> {
     }
 
     fn with_litebox(platform: &'static P, litebox: LiteBox<P>, random_source: bool) -> Self {
-        let litebox = Arc::new(litebox);
         Self {
             platform,
-            files: Arc::new(syscalls::file::FilesState::new(Arc::clone(&litebox))),
             litebox,
             host_sysctls: Vec::new(),
             random_source,
@@ -146,10 +147,25 @@ impl<P: ShimPlatform> MacosShimBuilder<P> {
         &self.litebox
     }
 
-    /// Transfer a LiteBox file into the guest's descriptor namespace.
-    /// `file` must belong to this builder's LiteBox instance.
-    pub fn inherit_file(&mut self, file: litebox::fs::File<P>) -> Result<u32, Errno> {
-        self.files.insert_file(file)
+    /// Open a runner-provided file directly in the guest's broker fd table, without
+    /// exposing its name to guest path lookups by descriptor.
+    pub fn inherit_file(
+        &self,
+        path: &str,
+        access: litebox_broker_protocol::fs::FileAccessMode,
+    ) -> Result<u32, Errno> {
+        use litebox_broker_protocol::fs::{FileMode, FileOpenFlags};
+        let mut context = litebox::fs::Context::new();
+        context.set_acting_user(litebox_broker_protocol::fs::FileUser::ROOT);
+        syscalls::file::open_fd(
+            &self.litebox,
+            &context,
+            path,
+            access,
+            FileOpenFlags::HIDE_PATH,
+            FileMode::empty(),
+            false,
+        )
     }
 
     pub fn build(self) -> MacosShim<P> {
@@ -159,6 +175,7 @@ impl<P: ShimPlatform> MacosShimBuilder<P> {
                 mm: VmemManager::new(self.platform),
                 litebox: self.litebox,
                 macho_mappings: Mutex::new(BTreeMap::new()),
+                macho_patch_cache: Mutex::new(syscalls::mm::MachoPatchCache::default()),
                 macho_trampolines: Mutex::new(BTreeMap::new()),
                 maximum_protections: Mutex::new(syscalls::mm::MaximumProtections::default()),
                 shared_cache_base: AtomicUsize::new(0),
@@ -176,7 +193,6 @@ impl<P: ShimPlatform> MacosShimBuilder<P> {
                 #[cfg(all(test, target_os = "macos"))]
                 mapping_hook: syscalls::mm::hook::Slot::default(),
             }),
-            files: self.files,
             random_source: self.random_source,
         }
     }
@@ -186,7 +202,6 @@ impl<P: ShimPlatform> MacosShimBuilder<P> {
 /// its shared global state for the guest's lifetime.
 pub struct MacosShim<P: ShimPlatform> {
     global: Arc<GlobalState<P>>,
-    files: Arc<syscalls::file::FilesState<P>>,
     random_source: bool,
 }
 
@@ -263,7 +278,7 @@ impl<P: ShimPlatform> MacosShim<P> {
     ) -> Result<(LoadedProgram<P>, Vec<CacheDependency>), MachoLoaderError> {
         let random_source = self.random_source;
         let process = Process::new();
-        let task = Task::new_main(self.global, self.files, params, process.clone());
+        let task = Task::new_main(self.global, params, process.clone());
         let (initial_ctx, dependencies) =
             loader::load(&task, path, image, dyld, random_source, &argv, &envp)?;
         let program = LoadedProgram {
@@ -374,9 +389,10 @@ pub struct MacosShimEntrypoints<P: ShimPlatform> {
 /// pause copy threads out of the registry and lock each `interrupt` without it.
 struct GlobalState<P: ShimPlatform> {
     platform: &'static P,
-    litebox: Arc<LiteBox<P>>,
+    litebox: LiteBox<P>,
     mm: VmemManager<P, PAGE_SIZE>,
     macho_mappings: Mutex<P, BTreeMap<usize, syscalls::mm::MachoMapping>>,
+    macho_patch_cache: Mutex<P, syscalls::mm::MachoPatchCache>,
     macho_trampolines: Mutex<P, BTreeMap<usize, syscalls::mm::MachoRuntimeTrampoline>>,
     maximum_protections: Mutex<P, syscalls::mm::MaximumProtections>,
     /// Base of the installed shared cache for `shared_region_check_np`; 0 before installation.
@@ -490,7 +506,6 @@ struct ThreadState<P: ShimPlatform> {
 
 struct Task<P: ShimPlatform> {
     global: Arc<GlobalState<P>>,
-    files: Arc<syscalls::file::FilesState<P>>,
     params: TaskParams,
     process: Process<P>,
     thread: ThreadState<P>,
@@ -653,10 +668,10 @@ impl<P: ShimPlatform> Task<P> {
                 Ok(0)
             }
             SyscallRequest::Read { fd, buf, count } => {
-                let fd = self.files.typed_fd(fd)?;
+                let fd = self.guest_fd(fd)?;
                 let length = Self::io_length(count)?;
                 let mut bytes = vec![0; length];
-                let size = self.do_read(&fd, &mut bytes, None)?;
+                let size = self.do_read(fd, &mut bytes, None)?;
                 if size != 0 {
                     buf.copy_from_slice::<P>(0, &bytes[..size])
                         .ok_or(Errno::EFAULT)?;
@@ -664,13 +679,13 @@ impl<P: ShimPlatform> Task<P> {
                 Ok(size)
             }
             SyscallRequest::Write { fd, buf, count } => {
-                let fd = self.files.typed_fd(fd)?;
+                let fd = self.guest_fd(fd)?;
                 let length = Self::io_length(count)?;
                 if length == 0 {
-                    return self.do_write(&fd, &[]);
+                    return self.do_write(fd, &[]);
                 }
                 let bytes = buf.to_owned_slice::<P>(length).ok_or(Errno::EFAULT)?;
-                self.do_write(&fd, &bytes)
+                self.do_write(fd, &bytes)
             }
             SyscallRequest::Open { path, flags, mode } => {
                 let path = Self::read_path(path)?;

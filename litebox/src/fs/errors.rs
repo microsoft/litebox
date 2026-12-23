@@ -417,7 +417,7 @@ pub enum WalkError {
     PathError(#[from] PathError),
 }
 
-/// Possible errors from [`super::File::path`].
+/// Possible errors from [`crate::LiteBox::getcwd`].
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum FilePathError {
@@ -445,19 +445,6 @@ pub enum TerminalControlError {
     WouldBlock,
     #[error("wait error: {0}")]
     WaitError(WaitError),
-    #[error("I/O error")]
-    Io,
-}
-
-/// Possible errors from [`super::File::get_status_flags`] and
-/// [`super::File::set_status_flags`].
-#[non_exhaustive]
-#[derive(Error, Debug)]
-pub enum StatusFlagsError {
-    #[error("fd has been closed already")]
-    ClosedFd,
-    #[error("fd is open only for path-based operations")]
-    PathOnly,
     #[error("I/O error")]
     Io,
 }

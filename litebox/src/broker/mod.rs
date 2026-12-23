@@ -16,8 +16,8 @@ use litebox_broker_protocol::fd::{
 };
 use litebox_broker_protocol::fs::{
     FileAccessMode, FileDirectoryEntry, FileError, FileMode, FileOpenFlags, FileSeekWhence,
-    FileStatus, FileStatusFlags, FileType, FileUser, MAX_FILE_TRANSFER_SIZE, MountOperation,
-    OpenFileRequest, PathAnchor, ReadDirectoryResponse, SetFileTimes,
+    FileStatus, FileType, FileUser, MAX_FILE_TRANSFER_SIZE, MountOperation, OpenFileRequest,
+    PathAnchor, ReadDirectoryResponse, SetFileTimes,
 };
 use litebox_broker_protocol::key::{
     KeyError, KeyFormat, KeyId, KeyInfo, KeyOperation, KeyScope, KeyType,
@@ -313,18 +313,6 @@ pub(crate) trait BrokerControl: SegmentControl + KeyControl {
         handle: ObjectHandle,
     ) -> core::result::Result<ReadinessFlags, BrokerControlError>;
 
-    fn get_status_flags(
-        &self,
-        handle: ObjectHandle,
-    ) -> core::result::Result<FileStatusFlags, BrokerControlError>;
-
-    fn set_status_flags(
-        &self,
-        handle: ObjectHandle,
-        mask: FileOpenFlags,
-        flags: FileOpenFlags,
-    ) -> core::result::Result<(), BrokerControlError>;
-
     fn read_clocks(
         &self,
     ) -> core::result::Result<(core::time::Duration, core::time::Duration), BrokerControlError>;
@@ -396,10 +384,11 @@ pub(crate) trait BrokerControl: SegmentControl + KeyControl {
         follow: bool,
     ) -> Result<Result<(), FileError>, BrokerControlError>;
 
-    fn handle_file_path(
+    fn fd_path(
         &self,
-        handle: ObjectHandle,
-    ) -> core::result::Result<core::result::Result<String, FileError>, BrokerControlError>;
+        fd: GuestFd,
+        directory: bool,
+    ) -> Result<Result<Option<String>, FileError>, BrokerControlError>;
 
     fn chdir(
         &self,
@@ -1258,22 +1247,6 @@ where
         self.request(|local| local.check_readiness(handle))
     }
 
-    fn get_status_flags(
-        &self,
-        handle: ObjectHandle,
-    ) -> core::result::Result<FileStatusFlags, BrokerControlError> {
-        self.request(|local| local.get_status_flags(handle))
-    }
-
-    fn set_status_flags(
-        &self,
-        handle: ObjectHandle,
-        mask: FileOpenFlags,
-        flags: FileOpenFlags,
-    ) -> core::result::Result<(), BrokerControlError> {
-        self.request(|local| local.set_status_flags(handle, mask, flags))
-    }
-
     fn read_clocks(
         &self,
     ) -> core::result::Result<(core::time::Duration, core::time::Duration), BrokerControlError>
@@ -1382,12 +1355,13 @@ where
         self.request(|local| local.set_path_times(lease.sequence(), dir, &payload, user, follow))
     }
 
-    fn handle_file_path(
+    fn fd_path(
         &self,
-        handle: ObjectHandle,
-    ) -> core::result::Result<core::result::Result<String, FileError>, BrokerControlError> {
+        fd: GuestFd,
+        directory: bool,
+    ) -> Result<Result<Option<String>, FileError>, BrokerControlError> {
         let lease = self.acquire_shared_buffer(SHARED_BUFFER_SLOT_SIZE as usize)?;
-        self.request(|local| local.handle_file_path(handle, lease.sequence()))
+        self.request(|local| local.fd_path(fd, directory, lease.sequence()))
     }
 
     fn chdir(

@@ -100,9 +100,9 @@ fn descriptor_tables_copy_and_commit_exec() {
                 cloexec: true,
             }
         ),
-        Ok(FdResponse::Installed {
-            first: GuestFd(1000),
-            ..
+        Ok(FdResponse::Duplicated {
+            fd: GuestFd(1000),
+            retired: None
         })
     ));
 
@@ -187,7 +187,7 @@ fn descriptor_tables_copy_and_commit_exec() {
                 cloexec: false
             }
         ),
-        Ok(FdResponse::Installed { .. })
+        Ok(FdResponse::Duplicated { retired: None, .. })
     ));
     // A failed copyout from the original pipe cannot close a reused fd, even when
     // the replacement points to the same open file description.
@@ -202,8 +202,16 @@ fn descriptor_tables_copy_and_commit_exec() {
         ),
         Ok(FdResponse::Done)
     );
-    request(None, FdOperation::Close(write)).unwrap();
-    request(None, FdOperation::Close(GuestFd(1000))).unwrap();
+    assert_eq!(
+        request(None, FdOperation::Close(write)),
+        Ok(FdResponse::Closed { retired: None })
+    );
+    assert_eq!(
+        request(None, FdOperation::Close(GuestFd(1000))),
+        Ok(FdResponse::Closed {
+            retired: Some(write_handle)
+        })
+    );
     assert!(
         parent
             .check_readiness(read_handle)
@@ -373,7 +381,7 @@ fn association_shared_buffer_sequences_stage_pipe_data() {
             io: IoTarget::Caller,
             operation: FdOperation::Close(writer),
         })),
-        BrokerResult::Fd(FdResponse::Done)
+        BrokerResult::Fd(FdResponse::Closed { retired: Some(_) })
     ));
     let BrokerResult::Fd(FdResponse::Installed {
         first: replacement, ..

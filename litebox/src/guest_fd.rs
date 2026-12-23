@@ -48,6 +48,12 @@ pub enum FdReadResult {
     SignalMask(SignalMaskReader),
 }
 
+/// Open-file identity and optional size snapshot from the first mapping window.
+pub struct FdMappingInfo {
+    pub object: ObjectHandle,
+    pub size: Option<u64>,
+}
+
 /// A signal mask sampled at the start of a read. Blocking reads retain the original
 /// open file across descriptor replacement until the reader is dropped.
 pub struct SignalMaskReader {
@@ -356,7 +362,7 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
     }
 
     /// Reads from `fd`, waiting on the same open file even if the fd number is closed.
-    /// If requested, records the open file's identity for later mapping probes.
+    /// If requested, records the open file's identity and any size snapshot from the first window.
     #[expect(
         clippy::too_many_arguments,
         reason = "private file mappings capture the identity returned with their data"
@@ -369,10 +375,10 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
         mut buffer: impl ReadBuffer,
         offset: Option<usize>,
         mode: FdIoMode,
-        mut mapping_key: Option<&mut Option<ObjectHandle>>,
+        mut mapping_info: Option<&mut Option<FdMappingInfo>>,
     ) -> Result<FdReadResult, FdIoError> {
         let broker = self.broker_control().ok_or(ErrorCode::Internal)?;
-        let mapping = matches!(mode, FdIoMode::Map { .. });
+        let mapping = matches!(mode, FdIoMode::Map(_));
         let mut mode = mode;
         with_staging(
             buffer.len().min(MAX_FILE_TRANSFER_SIZE as usize),
@@ -406,9 +412,12 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
                             count,
                             object,
                             more,
+                            size,
                         }) => {
-                            if let Some(key) = mapping_key.as_deref_mut() {
-                                *key = Some(object);
+                            if copied == 0
+                                && let Some(info) = mapping_info.as_deref_mut()
+                            {
+                                *info = Some(FdMappingInfo { object, size });
                             }
                             Ok((count as usize, more.then_some(object)))
                         }

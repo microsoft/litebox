@@ -1,22 +1,22 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! Guest descriptor namespace and LiteBox file operations.
+//! Guest filesystem and broker descriptor operations.
 
 use crate::{ShimPlatform, Task};
-use alloc::{borrow::Cow, string::String, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicU32, Ordering};
+use alloc::{borrow::Cow, string::String, vec::Vec};
 use litebox::{
     LiteBox,
-    fd::{FdEnabledSubsystem, FdEnabledSubsystemEntry, RawDescriptorStorage, TypedFd},
-    fs::errors::{
-        FilePathError, FileStatusError, OpenError, PathError, ReadError, StatusFlagsError,
-        TruncateError, WriteError,
-    },
-    sync::RwLock,
+    fs::errors::{FileStatusError, OpenError, PathError, TruncateError},
+    guest_fd::{FdIoError, FdReadResult},
 };
-use litebox_broker_protocol::fs::{
-    FileAccessMode, FileMode, FileOpenFlags, FileSeekWhence, FileType, FileUser,
+use litebox_broker_protocol::{
+    error::ErrorCode,
+    fd::{
+        DupTarget, FdFileOperation, FdIoMode, FdOperation, FdRequest, FdResponse, FileTarget,
+        GuestFd, IoTarget,
+    },
+    fs::{FileAccessMode, FileError, FileMode, FileOpenFlags, FileStatus, FileType, FileUser},
 };
 use litebox_common_macos::{
     FileDescriptorFlags, OpenFlags, PAGE_SIZE, PATH_MAX, Stat64,
@@ -25,41 +25,6 @@ use litebox_common_macos::{
     user_pointers::{UserPtr, UserPtrMut},
 };
 
-/// XNU's default soft `RLIMIT_NOFILE` (`NOFILE`, bsd/sys/param.h; launchd's maxfiles 256). It also
-/// keeps every `fd_into_specific_raw_integer` target within that function's 256-slot growth bound.
-const MAX_FDS: usize = 256;
-
-pub(crate) struct FileSubsystem<P: ShimPlatform>(core::marker::PhantomData<P>);
-impl<P: ShimPlatform> FdEnabledSubsystem for FileSubsystem<P> {
-    type Entry = File<P>;
-}
-
-impl<P: ShimPlatform> FdEnabledSubsystemEntry for File<P> {}
-
-pub(crate) type FileFd<P> = TypedFd<FileSubsystem<P>>;
-
-/// A file descriptor's open file description.
-pub(crate) struct File<P: ShimPlatform> {
-    description: Arc<litebox::fs::File<P>>,
-    /// Whether the guest opened it by path. Inherited descriptors (such as
-    /// stdio) were not: they have no path in the guest's namespace, so
-    /// `openat` and `F_GETPATH` refuse them.
-    opened_by_path: bool,
-    /// XNU file status flags LiteBox files have no behavior for
-    /// ([`XNU_ONLY_STATUS_FLAGS`]): recorded for `F_GETFL` only.
-    xnu_status: Arc<AtomicU32>,
-}
-
-impl<P: ShimPlatform> From<litebox::fs::File<P>> for File<P> {
-    fn from(file: litebox::fs::File<P>) -> Self {
-        Self {
-            description: Arc::new(file),
-            opened_by_path: false,
-            xnu_status: Arc::new(AtomicU32::new(0)),
-        }
-    }
-}
-
 /// Darwin `fcntl.h` file status flags (`O_*` / `F*`).
 const O_NONBLOCK: u32 = 0x4;
 const O_APPEND: u32 = 0x8;
@@ -67,12 +32,14 @@ const O_ASYNC: u32 = 0x40;
 const O_FSYNC: u32 = 0x80;
 const O_DSYNC: u32 = 0x40_0000;
 const FNOCACHE: u32 = 0x4_0000;
-/// `FCNTLFLAGS`: what `F_SETFL` can change.
-const FCNTL_FLAGS: u32 = O_APPEND | O_ASYNC | O_FSYNC | O_DSYNC | O_NONBLOCK;
-/// Status flags XNU records that have no LiteBox behavior: no SIGIO, every
-/// write is as durable as the broker makes it, and there is no unified
-/// buffer cache to bypass.
-const XNU_ONLY_STATUS_FLAGS: u32 = O_ASYNC | O_FSYNC | O_DSYNC | FNOCACHE;
+const STATUS_FLAGS: [(u32, FileOpenFlags); 6] = [
+    (O_NONBLOCK, FileOpenFlags::NONBLOCKING),
+    (O_APPEND, FileOpenFlags::APPEND),
+    (O_ASYNC, FileOpenFlags::ASYNC),
+    (O_FSYNC, FileOpenFlags::SYNC),
+    (O_DSYNC, FileOpenFlags::DATA_SYNC),
+    (FNOCACHE, FileOpenFlags::NO_CACHE),
+];
 
 /// The path before each `..` component of `path` that follows another
 /// component, which namei must reach as a directory. Consecutive slashes
@@ -103,162 +70,46 @@ pub(super) fn rooted_at_cwd(path: &str) -> Cow<'_, str> {
     }
 }
 
-pub(crate) struct FilesState<P: ShimPlatform> {
-    litebox: Arc<LiteBox<P>>,
-    raw: RwLock<P, RawDescriptorStorage>,
-}
-
-impl<P: ShimPlatform> FilesState<P> {
-    pub(crate) fn new(litebox: Arc<LiteBox<P>>) -> Self {
-        Self {
-            litebox,
-            raw: RwLock::new(RawDescriptorStorage::new()),
-        }
-    }
-
-    pub(crate) fn insert_file(&self, file: litebox::fs::File<P>) -> Result<u32, Errno> {
-        let fd = self
-            .litebox
-            .descriptor_table_mut()
-            .insert::<FileSubsystem<P>>(file);
-        self.insert_fd(fd)
-    }
-
-    fn insert_fd(&self, fd: FileFd<P>) -> Result<u32, Errno> {
-        let mut raw = self.raw.write();
-        if raw.iter_alive().count() >= MAX_FDS {
-            drop(raw);
-            self.remove(&fd);
-            return Err(Errno::EMFILE);
-        }
-        Ok(u32::try_from(raw.fd_into_raw_integer(fd)).expect("fd bounded by MAX_FDS"))
-    }
-
-    pub(crate) fn typed_fd(&self, fd: i32) -> Result<Arc<FileFd<P>>, Errno> {
-        self.raw
-            .read()
-            .fd_from_raw_integer::<FileSubsystem<P>>(usize::try_from(fd).map_err(|_| Errno::EBADF)?)
-            .map_err(|_| Errno::EBADF)
-    }
-
-    fn opened_by_path(&self, fd: &FileFd<P>) -> Result<bool, Errno> {
-        self.litebox
-            .descriptor_table()
-            .with_entry(fd, |file| file.opened_by_path)
-            .ok_or(Errno::EBADF)
-    }
-
-    fn xnu_status(&self, fd: &FileFd<P>) -> Result<Arc<AtomicU32>, Errno> {
-        self.litebox
-            .descriptor_table()
-            .with_entry(fd, |file| Arc::clone(&file.xnu_status))
-            .ok_or(Errno::EBADF)
-    }
-
-    /// Returns the file at `fd`, without holding the descriptor table.
-    pub(crate) fn file(&self, fd: &FileFd<P>) -> Result<Arc<litebox::fs::File<P>>, Errno> {
-        self.litebox
-            .descriptor_table()
-            .with_entry(fd, |file| Arc::clone(&file.description))
-            .ok_or(Errno::EBADF)
-    }
-
-    fn consume(&self, fd: usize) -> Result<Arc<FileFd<P>>, Errno> {
-        self.raw
-            .write()
-            .fd_consume_raw_integer::<FileSubsystem<P>>(fd)
-            .map_err(|_| Errno::EBADF)
-    }
-
-    /// Removes `fd` from the descriptor table, dropping its file once no duplicate refers to it.
-    fn remove(&self, fd: &FileFd<P>) {
-        let entry = self.litebox.descriptor_table_mut().remove(fd);
-        // Drop the file without holding the descriptor table.
-        drop(entry);
-    }
-
-    pub(crate) fn close(&self, fd: i32) -> Result<(), Errno> {
-        let fd = self.consume(usize::try_from(fd).map_err(|_| Errno::EBADF)?)?;
-        self.remove(&fd);
-        Ok(())
-    }
-
-    /// XNU's `dup2`: `old` must be open, `new` must be below the descriptor
-    /// limit, `old == new` is a no-op, and an open `new` is closed first.
-    pub(crate) fn dup2(&self, old: i32, new: i32) -> Result<u32, Errno> {
-        let old_fd = self.typed_fd(old)?;
-        let new_raw = usize::try_from(new)
-            .ok()
-            .filter(|new| *new < MAX_FDS)
-            .ok_or(Errno::EBADF)?;
-        if old == new {
-            return Ok(new.cast_unsigned());
-        }
-        let duplicate = self
-            .litebox
-            .descriptor_table_mut()
-            .duplicate(&old_fd)
-            .ok_or(Errno::EBADF)?;
-        let replaced = {
-            let mut raw = self.raw.write();
-            let replaced = raw.fd_consume_raw_integer::<FileSubsystem<P>>(new_raw).ok();
-            let stored = raw.fd_into_specific_raw_integer(duplicate, new_raw);
-            assert!(stored, "dup2 target was just vacated");
-            replaced
-        };
-        if let Some(replaced) = replaced {
-            self.remove(&replaced);
-        }
-        Ok(new.cast_unsigned())
-    }
-
-    pub(crate) fn dup(&self, fd: i32) -> Result<u32, Errno> {
-        let fd = self.typed_fd(fd)?;
-        let duplicate = self
-            .litebox
-            .descriptor_table_mut()
-            .duplicate(&fd)
-            .ok_or(Errno::EBADF)?;
-        self.insert_fd(duplicate)
-    }
-
-    /// `F_DUPFD`: duplicate `fd` onto the lowest free descriptor at or above
-    /// `minimum`, which must be below the descriptor limit (`fdalloc`).
-    pub(crate) fn dup_from(&self, fd: i32, minimum: i32) -> Result<u32, Errno> {
-        let fd = self.typed_fd(fd)?;
-        let minimum = usize::try_from(minimum)
-            .ok()
-            .filter(|minimum| *minimum < MAX_FDS)
-            .ok_or(Errno::EINVAL)?;
-        let duplicate = self
-            .litebox
-            .descriptor_table_mut()
-            .duplicate(&fd)
-            .ok_or(Errno::EBADF)?;
-        let mut raw = self.raw.write();
-        let Some(free) = (minimum..MAX_FDS).find(|candidate| !raw.is_alive(*candidate)) else {
-            drop(raw);
-            self.remove(&duplicate);
-            return Err(Errno::EMFILE);
-        };
-        let stored = raw.fd_into_specific_raw_integer(duplicate, free);
-        assert!(stored, "descriptor {free} was free");
-        Ok(u32::try_from(free).expect("fd bounded by MAX_FDS"))
-    }
-}
-
-impl<P: ShimPlatform> Drop for FilesState<P> {
-    fn drop(&mut self) {
-        let alive: Vec<_> = self.raw.read().iter_alive().collect();
-        for raw in alive {
-            if let Ok(fd) = self.consume(raw) {
-                self.remove(&fd);
-            }
-        }
+pub(crate) fn open_fd<P: ShimPlatform>(
+    litebox: &LiteBox<P>,
+    context: &litebox::fs::Context,
+    path: &str,
+    access: FileAccessMode,
+    flags: FileOpenFlags,
+    mode: FileMode,
+    cloexec: bool,
+) -> Result<u32, Errno> {
+    match litebox
+        .open_fd(
+            IoTarget::Caller,
+            context,
+            litebox::fs::DirectoryAnchor::None,
+            path,
+            access,
+            flags,
+            mode,
+            cloexec,
+        )
+        .map_err(broker_error)?
+        .map_err(open_error)?
+    {
+        FdResponse::Installed {
+            first,
+            second: None,
+            ..
+        } => Ok(first.0),
+        _ => Err(Errno::EIO),
     }
 }
 
 impl<P: ShimPlatform> Task<P> {
+    pub(crate) fn guest_fd(&self, fd: i32) -> Result<GuestFd, Errno> {
+        if !self.global.litebox.has_broker() {
+            return Err(Errno::EBADF);
+        }
+        GuestFd::try_from(fd).map_err(|_| Errno::EBADF)
+    }
+
     pub(crate) fn sys_open(
         &self,
         path: &str,
@@ -339,30 +190,15 @@ impl<P: ShimPlatform> Task<P> {
         }
         // Until chdir/umask are supported, use cwd "/" and the Linux shim's default umask.
         let mode = mode & !(FileMode::WGRP | FileMode::WOTH);
-        // Keep the free slot exclusive until open succeeds and the FD is published.
-        // TODO: reserve a slot without holding the FD-table lock across broker IPC.
-        let mut raw = self.files.raw.write();
-        if raw.iter_alive().count() >= MAX_FDS {
-            return Err(Errno::EMFILE);
-        }
-        let file = self
-            .global
-            .litebox
-            .open_file(&context, None, path, access, open_flags, mode)
-            .map_err(open_error)?;
-        let mut descriptors = self.global.litebox.descriptor_table_mut();
-        let fd = descriptors.insert::<FileSubsystem<P>>(File {
-            description: Arc::new(file),
-            opened_by_path: true,
-            xnu_status: Arc::new(AtomicU32::new(0)),
-        });
-        if flags.contains(OpenFlags::CLOEXEC) {
-            // TODO: honor FD_CLOEXEC when macOS exec is implemented.
-            let old = descriptors.set_fd_metadata(&fd, FileDescriptorFlags::FD_CLOEXEC);
-            assert!(old.is_none());
-        }
-        drop(descriptors);
-        Ok(u32::try_from(raw.fd_into_raw_integer(fd)).expect("fd bounded by MAX_FDS"))
+        open_fd(
+            &self.global.litebox,
+            &context,
+            path,
+            access,
+            open_flags,
+            mode,
+            flags.contains(OpenFlags::CLOEXEC),
+        )
     }
 
     /// namei resolves `..` against the directory it reached, so a `..`
@@ -469,41 +305,82 @@ impl<P: ShimPlatform> Task<P> {
     /// and advance the shared offset when `offset` is `None`.
     pub(crate) fn do_read(
         &self,
-        fd: &FileFd<P>,
+        fd: GuestFd,
         buf: &mut [u8],
         offset: Option<usize>,
     ) -> Result<usize, Errno> {
-        let size = self
-            .files
-            .file(fd)?
-            .read(&mut *buf, offset, Some(&self.wait_cx()))
-            .map_err(read_error)?;
-        if size > buf.len() {
-            return Err(Errno::EIO);
+        match self
+            .global
+            .litebox
+            .fd_read(
+                IoTarget::Caller,
+                fd,
+                &self.wait_cx(),
+                buf,
+                offset,
+                FdIoMode::Read,
+                None,
+            )
+            .map_err(io_error)?
+        {
+            FdReadResult::Bytes(size) => Ok(size),
+            FdReadResult::SignalMask(_) => Err(Errno::EBADF),
         }
-        Ok(size)
     }
 
-    pub(crate) fn do_write(&self, fd: &FileFd<P>, buf: &[u8]) -> Result<usize, Errno> {
-        let size = self
-            .files
-            .file(fd)?
-            .write(buf, None, Some(&self.wait_cx()))
-            .map_err(write_error)?;
-        if size > buf.len() {
-            return Err(Errno::EIO);
-        }
-        Ok(size)
+    pub(crate) fn do_write(&self, fd: GuestFd, buf: &[u8]) -> Result<usize, Errno> {
+        self.global
+            .litebox
+            .fd_write(IoTarget::Caller, fd, &self.wait_cx(), buf, None, None)
+            .map_err(io_error)
+    }
+
+    fn fd_request(&self, operation: FdOperation) -> Result<FdResponse, Errno> {
+        self.global
+            .litebox
+            .fd_request(FdRequest {
+                io: IoTarget::Caller,
+                operation,
+            })
+            .map_err(broker_error)
     }
 
     pub(crate) fn sys_close(&self, fd: i32) -> Result<(), Errno> {
-        self.files.close(fd)
+        let FdResponse::Closed { retired } =
+            self.fd_request(FdOperation::Close(self.guest_fd(fd)?))?
+        else {
+            return Err(Errno::EIO);
+        };
+        self.retire_macho_patch_info(retired);
+        Ok(())
     }
+
+    fn duplicate_fd(&self, fd: GuestFd, target: DupTarget, cloexec: bool) -> Result<u32, Errno> {
+        let FdResponse::Duplicated { fd, retired } = self.fd_request(FdOperation::Duplicate {
+            fd,
+            target,
+            cloexec,
+        })?
+        else {
+            return Err(Errno::EIO);
+        };
+        self.retire_macho_patch_info(retired);
+        Ok(fd.0)
+    }
+
     pub(crate) fn sys_dup(&self, fd: i32) -> Result<u32, Errno> {
-        self.files.dup(fd)
+        self.duplicate_fd(self.guest_fd(fd)?, DupTarget::Lowest, false)
     }
+
     pub(crate) fn sys_dup2(&self, old: i32, new: i32) -> Result<u32, Errno> {
-        self.files.dup2(old, new)
+        self.duplicate_fd(
+            self.guest_fd(old)?,
+            DupTarget::Exact {
+                number: self.guest_fd(new)?,
+                distinct: false,
+            },
+            false,
+        )
     }
 
     /// The filesystem context of guest path lookups, acting as `user`/`group`.
@@ -536,12 +413,64 @@ impl<P: ShimPlatform> Task<P> {
             .ok_or(Errno::EFAULT)
     }
 
+    pub(crate) fn fd_stat(&self, fd: GuestFd) -> Result<FileStatus, Errno> {
+        match self.fd_request(FdOperation::Stat {
+            target: FileTarget::Fd(fd),
+            expected: None,
+        })? {
+            FdResponse::Stat(status) => Ok(status),
+            FdResponse::FileFailed(error) => Err(file_status_error(error.into())),
+            _ => Err(Errno::EIO),
+        }
+    }
+
     pub(crate) fn sys_fstat64(&self, fd: i32, buffer: UserPtrMut<Stat64>) -> Result<(), Errno> {
-        let fd = self.files.typed_fd(fd)?;
-        let status = self.files.file(&fd)?.status().map_err(file_status_error)?;
+        let status = self.fd_stat(self.guest_fd(fd)?)?;
         buffer
             .write_at_offset::<P>(0, Stat64::try_from(&status)?)
             .ok_or(Errno::EFAULT)
+    }
+
+    // XXX: Sweep the broker's close-on-exec descriptors when macOS exec is implemented.
+    fn fd_cloexec(&self, fd: GuestFd, set: Option<bool>) -> Result<bool, Errno> {
+        match self.fd_request(set.map_or(FdOperation::GetCloexec(fd), |cloexec| {
+            FdOperation::SetCloexec { fd, cloexec }
+        }))? {
+            FdResponse::Cloexec(cloexec) => Ok(cloexec),
+            _ => Err(Errno::EIO),
+        }
+    }
+
+    fn set_fd_status(
+        &self,
+        fd: GuestFd,
+        mask: FileOpenFlags,
+        flags: FileOpenFlags,
+        vnode_only: bool,
+    ) -> Result<(), Errno> {
+        match self.fd_request(FdOperation::SetStatus {
+            fd,
+            mask,
+            flags,
+            vnode_only,
+        })? {
+            FdResponse::Done => Ok(()),
+            FdResponse::FileFailed(FileError::NotSupported) if vnode_only => Err(Errno::ENOTTY),
+            FdResponse::FileFailed(error) => Err(file_status_error(error.into())),
+            _ => Err(Errno::EIO),
+        }
+    }
+
+    fn fd_path(&self, fd: GuestFd, directory: bool) -> Result<Option<String>, Errno> {
+        self.global
+            .litebox
+            .fd_path(fd, directory)
+            .map_err(broker_error)?
+            .map_err(|error| match error {
+                FileError::NotDirectory => Errno::ENOTDIR,
+                FileError::NoSuchFileOrDirectory => Errno::ENOENT,
+                _ => Errno::EIO,
+            })
     }
 
     /// XNU's `fcntl` for the commands LiteBox files support. Unsupported
@@ -549,98 +478,79 @@ impl<P: ShimPlatform> Task<P> {
     /// registration (`F_ADDFILESIGS*`): guest files carry no kernel-validated
     /// signature.
     pub(crate) fn sys_fcntl(&self, fd: i32, arg: FcntlArg) -> Result<usize, Errno> {
-        let typed = self.files.typed_fd(fd)?;
+        let fd = self.guest_fd(fd)?;
         let unsupported = |command: i32| {
+            self.fd_cloexec(fd, None)?;
             self.log_unsupported_once(
                 "fcntl command",
                 command.into(),
-                format_args!("fd {fd}, command {command}"),
+                format_args!("fd {}, command {command}", fd.0),
             );
             Err(Errno::EINVAL)
         };
         match arg {
-            FcntlArg::DupFd { cloexec, min_fd } => {
-                let duplicate = self.files.dup_from(fd, min_fd)?;
-                if cloexec {
-                    let duplicate_fd = self.files.typed_fd(duplicate.cast_signed())?;
-                    self.global
-                        .litebox
-                        .descriptor_table_mut()
-                        .set_fd_metadata(&duplicate_fd, FileDescriptorFlags::FD_CLOEXEC);
-                }
-                Ok(duplicate as usize)
-            }
-            FcntlArg::GetFd => {
-                let flags = self
-                    .global
-                    .litebox
-                    .descriptor_table()
-                    .with_metadata(&typed, |flags: &FileDescriptorFlags| *flags)
-                    .unwrap_or_default();
-                Ok(flags.bits() as usize)
-            }
+            FcntlArg::DupFd { cloexec, min_fd } => Ok(self.duplicate_fd(
+                fd,
+                DupTarget::AtLeast(GuestFd(min_fd.cast_unsigned())),
+                cloexec,
+            )? as usize),
+            FcntlArg::GetFd => Ok(if self.fd_cloexec(fd, None)? {
+                FileDescriptorFlags::FD_CLOEXEC.bits() as usize
+            } else {
+                0
+            }),
             FcntlArg::SetFd(flags) => {
-                self.global
-                    .litebox
-                    .descriptor_table_mut()
-                    .set_fd_metadata(&typed, flags);
+                self.fd_cloexec(fd, Some(flags.contains(FileDescriptorFlags::FD_CLOEXEC)))?;
                 Ok(0)
             }
             FcntlArg::GetFl => {
-                let status = self
-                    .files
-                    .file(&typed)?
-                    .get_status_flags()
-                    .map_err(status_flags_error)?;
+                let FdResponse::Status(status) = self.fd_request(FdOperation::GetStatus(fd))?
+                else {
+                    return Err(Errno::EIO);
+                };
                 let mut flags = match status.access {
                     FileAccessMode::ReadOnly => 0,
                     FileAccessMode::WriteOnly => 1,
                     FileAccessMode::ReadWrite => 2,
                     _ => return Err(Errno::EIO),
                 };
-                if status.flags.contains(FileOpenFlags::NONBLOCKING) {
-                    flags |= O_NONBLOCK;
+                for (guest, broker) in STATUS_FLAGS {
+                    if status.flags.contains(broker) {
+                        flags |= guest;
+                    }
                 }
-                if status.flags.contains(FileOpenFlags::APPEND) {
-                    flags |= O_APPEND;
-                }
-                flags |= self.files.xnu_status(&typed)?.load(Ordering::Relaxed);
                 Ok(flags as usize)
             }
             FcntlArg::SetFl(flags) => {
-                let requested = flags.bits().cast_unsigned() & FCNTL_FLAGS;
-                let mut broker = FileOpenFlags::NONE;
-                if requested & O_NONBLOCK != 0 {
-                    broker = broker.union(FileOpenFlags::NONBLOCKING);
+                let requested = flags.bits().cast_unsigned();
+                let mut mask = FileOpenFlags::NONE;
+                let mut values = FileOpenFlags::NONE;
+                for (guest, broker) in STATUS_FLAGS {
+                    if guest != FNOCACHE {
+                        mask = mask | broker;
+                        if requested & guest != 0 {
+                            values = values | broker;
+                        }
+                    }
                 }
-                if requested & O_APPEND != 0 {
-                    broker = broker.union(FileOpenFlags::APPEND);
-                }
-                self.files
-                    .file(&typed)?
-                    .set_status_flags(FileOpenFlags::STATUS, broker)
-                    .map_err(status_flags_error)?;
-                let xnu_only = XNU_ONLY_STATUS_FLAGS & FCNTL_FLAGS;
-                let xnu_status = self.files.xnu_status(&typed)?;
-                xnu_status.update(Ordering::Relaxed, Ordering::Relaxed, |old| {
-                    (old & !xnu_only) | (requested & xnu_only)
-                });
+                self.set_fd_status(fd, mask, values, false)?;
                 Ok(0)
             }
             FcntlArg::NoCache(enable) => {
-                // Only recorded: LiteBox files have no buffer cache to bypass.
-                let xnu_status = self.files.xnu_status(&typed)?;
-                if enable {
-                    xnu_status.fetch_or(FNOCACHE, Ordering::Relaxed);
-                } else {
-                    xnu_status.fetch_and(!FNOCACHE, Ordering::Relaxed);
-                }
+                let flag = FileOpenFlags::NO_CACHE;
+                self.set_fd_status(
+                    fd,
+                    flag,
+                    if enable { flag } else { FileOpenFlags::NONE },
+                    false,
+                )?;
                 Ok(0)
             }
             FcntlArg::CheckLv(check) => {
                 // `fchecklv_t`: copied in, then judged by the MAC policies.
                 // The guest is unsigned and does not opt into library
                 // validation, so AMFI's check allows every file.
+                self.fd_cloexec(fd, None)?;
                 check.to_owned_slice::<P>(24).ok_or(Errno::EFAULT)?;
                 Ok(0)
             }
@@ -651,10 +561,7 @@ impl<P: ShimPlatform> Task<P> {
                 // (vn_getpath_ext), with symbolic links resolved. LiteBox
                 // matches this for a directory but reports a file by the
                 // name it was opened by, under its directory's current path.
-                if !self.files.opened_by_path(&typed)? {
-                    return Err(Errno::EBADF);
-                }
-                let path = self.files.file(&typed)?.path().map_err(file_path_error)?;
+                let path = self.fd_path(fd, false)?.ok_or(Errno::EBADF)?;
                 // The caller's buffer holds MAXPATHLEN bytes; vn_getpath_ext
                 // fails with ENOSPC rather than copy out more
                 // (bsd/vfs/vfs_cache.c build_path_with_parent).
@@ -678,12 +585,8 @@ impl<P: ShimPlatform> Task<P> {
     /// absolute paths open like `open`; other relative paths resolve against
     /// the directory's current path (as `F_GETPATH` reports it), since this
     /// shim emulates namei on paths.
-    // XXX: the directory's path is read before the lookup, so a concurrent
-    // rename of it can still race; anchoring to its handle would not. This is
-    // the missing backport of the Linux shim's anchored lookups (passing the
-    // directory as `dir` to the LiteBox path APIs), which would also save the
-    // extra `path()` round trip per call; `open_path`'s namei emulation would
-    // need to walk from the handle instead of a joined path.
+    // XXX: Anchor namei emulation to the directory fd instead of its path so a concurrent
+    // rename cannot race the lookup.
     pub(crate) fn sys_openat(
         &self,
         dirfd: i32,
@@ -695,13 +598,8 @@ impl<P: ShimPlatform> Task<P> {
         if dirfd == AT_FDCWD || path.starts_with('/') {
             return self.sys_open(path, flags, mode);
         }
-        // nameiat: the descriptor must be an open directory.
-        let fd = self.files.typed_fd(dirfd)?;
-        let status = self.files.file(&fd)?.status().map_err(file_status_error)?;
-        if status.file_type != litebox_broker_protocol::fs::FileType::Directory {
-            return Err(Errno::ENOTDIR);
-        }
-        if !self.files.opened_by_path(&fd)? {
+        // nameiat validates the directory before checking the relative path.
+        let Some(mut joined) = self.fd_path(self.guest_fd(dirfd)?, true)? else {
             // An inherited directory descriptor with no path in the guest's namespace.
             self.log_unsupported_once(
                 "openat relative to an inherited directory",
@@ -709,7 +607,7 @@ impl<P: ShimPlatform> Task<P> {
                 format_args!(""),
             );
             return Err(Errno::ENOTSUP);
-        }
+        };
         if path.is_empty() {
             return Err(Errno::ENOENT);
         }
@@ -724,7 +622,6 @@ impl<P: ShimPlatform> Task<P> {
         // from that vnode, so it starts from the directory's current path
         // with links resolved, so a `..` reaches its real parent, and
         // NOFOLLOW_ANY has no link in that prefix to refuse.
-        let mut joined = self.files.file(&fd)?.path().map_err(file_path_error)?;
         joined.push('/');
         joined.push_str(path);
         self.open_path(&joined, flags, mode)
@@ -762,68 +659,44 @@ impl<P: ShimPlatform> Task<P> {
                 false
             }
         };
-        let typed = self.files.typed_fd(fd)?;
-        let set_fd_flags = |flags| {
-            self.global
-                .litebox
-                .descriptor_table_mut()
-                .set_fd_metadata(&typed, flags);
-            Ok(())
-        };
-        // `vn_ioctl` serves these on regular files and directories only.
-        let vnode_file = || {
-            let file = self.files.file(&typed)?;
-            let status = file.status().map_err(file_status_error)?;
-            if !matches!(
-                status.file_type,
-                FileType::RegularFile | FileType::Directory
-            ) {
-                return Err(Errno::ENOTTY);
-            }
-            Ok((file, status))
-        };
+        let fd = self.guest_fd(fd)?;
         match arg {
-            IoctlArg::SetCloseOnExec => set_fd_flags(FileDescriptorFlags::FD_CLOEXEC),
-            IoctlArg::ClearCloseOnExec => set_fd_flags(FileDescriptorFlags::empty()),
-            IoctlArg::SetNonBlocking(_) => {
-                let (file, _) = vnode_file()?;
-                let flags = if enable {
-                    FileOpenFlags::NONBLOCKING
-                } else {
-                    FileOpenFlags::NONE
-                };
-                file.set_status_flags(FileOpenFlags::NONBLOCKING, flags)
-                    .map_err(status_flags_error)
-            }
-            IoctlArg::SetAsync(_) => {
-                vnode_file()?;
-                let xnu_status = self.files.xnu_status(&typed)?;
-                if enable {
-                    xnu_status.fetch_or(O_ASYNC, Ordering::Relaxed);
-                } else {
-                    xnu_status.fetch_and(!O_ASYNC, Ordering::Relaxed);
-                }
+            IoctlArg::SetCloseOnExec | IoctlArg::ClearCloseOnExec => {
+                self.fd_cloexec(fd, Some(matches!(arg, IoctlArg::SetCloseOnExec)))?;
                 Ok(())
             }
-            IoctlArg::ReadableBytes(count) => {
-                let (file, status) = vnode_file()?;
-                // Bytes from the shared offset to the end, within [0, INT_MAX].
-                let offset = if status.file_type == FileType::Directory {
-                    0
+            IoctlArg::SetNonBlocking(_) | IoctlArg::SetAsync(_) => {
+                let flag = if matches!(arg, IoctlArg::SetAsync(_)) {
+                    FileOpenFlags::ASYNC
                 } else {
-                    file.seek(0, FileSeekWhence::RelativeToCurrentOffset)
-                        .map_err(|_| Errno::EIO)?
+                    FileOpenFlags::NONBLOCKING
                 };
-                let remaining = status
-                    .size
-                    .saturating_sub(offset as u64)
-                    .min(i32::MAX as u64);
-                let remaining = i32::try_from(remaining).expect("clamped to INT_MAX");
+                self.set_fd_status(
+                    fd,
+                    flag,
+                    if enable { flag } else { FileOpenFlags::NONE },
+                    true,
+                )
+            }
+            IoctlArg::ReadableBytes(count) => {
+                let remaining = match self.fd_request(FdOperation::File {
+                    fd,
+                    operation: FdFileOperation::ReadableBytes,
+                })? {
+                    FdResponse::ReadableBytes(remaining) => remaining,
+                    FdResponse::FileFailed(FileError::NotSupported) => return Err(Errno::ENOTTY),
+                    FdResponse::FileFailed(error) => return Err(file_status_error(error.into())),
+                    _ => return Err(Errno::EIO),
+                };
+                let remaining = i32::try_from(remaining).unwrap_or(i32::MAX);
                 count
                     .write_at_offset::<P>(0, remaining)
                     .ok_or(Errno::EFAULT)
             }
-            IoctlArg::Raw { .. } => Err(Errno::ENOTTY),
+            IoctlArg::Raw { .. } => {
+                self.fd_cloexec(fd, None)?;
+                Err(Errno::ENOTTY)
+            }
         }
     }
 
@@ -915,14 +788,6 @@ fn open_error(error: OpenError) -> Errno {
     }
 }
 
-fn file_path_error(error: FilePathError) -> Errno {
-    match error {
-        FilePathError::ClosedFd => Errno::EBADF,
-        FilePathError::NoSuchFileOrDirectory => Errno::ENOENT,
-        _ => Errno::EIO,
-    }
-}
-
 fn path_error(error: PathError) -> Errno {
     match error {
         PathError::NoSuchFileOrDirectory | PathError::MissingComponent => Errno::ENOENT,
@@ -943,30 +808,27 @@ pub(crate) fn file_status_error(error: FileStatusError) -> Errno {
     }
 }
 
-fn status_flags_error(error: StatusFlagsError) -> Errno {
+fn broker_error(error: ErrorCode) -> Errno {
     match error {
-        StatusFlagsError::ClosedFd | StatusFlagsError::PathOnly => Errno::EBADF,
+        ErrorCode::UnknownObject | ErrorCode::InvalidRights => Errno::EBADF,
+        ErrorCode::InvalidArgument => Errno::EINVAL,
+        ErrorCode::TooManyOpenFiles => Errno::EMFILE,
+        ErrorCode::OutOfMemory => Errno::ENOMEM,
+        ErrorCode::WouldBlock | ErrorCode::NonBlockingWouldBlock => Errno::EAGAIN,
+        ErrorCode::DescriptorBusy => Errno::EBUSY,
         _ => Errno::EIO,
     }
 }
 
-fn read_error(error: ReadError) -> Errno {
+pub(super) fn io_error(error: FdIoError) -> Errno {
     match error {
-        ReadError::ClosedFd | ReadError::NotForReading => Errno::EBADF,
-        ReadError::NotAFile => Errno::EISDIR,
-        ReadError::WouldBlock => Errno::EAGAIN,
-        ReadError::WaitError(_) => Errno::EINTR,
-        _ => Errno::EIO,
-    }
-}
-
-fn write_error(error: WriteError) -> Errno {
-    match error {
-        WriteError::ClosedFd | WriteError::NotForWriting => Errno::EBADF,
-        WriteError::NotAFile => Errno::EISDIR,
-        WriteError::WouldBlock => Errno::EAGAIN,
-        WriteError::WaitError(_) => Errno::EINTR,
-        WriteError::NoSpace => Errno::ENOSPC,
+        FdIoError::Broker(error) => broker_error(error),
+        FdIoError::File(
+            FileError::AccessNotAllowed | FileError::NotForReading | FileError::NotForWriting,
+        ) => Errno::EBADF,
+        FdIoError::File(FileError::NotFile | FileError::IsDirectory) => Errno::EISDIR,
+        FdIoError::File(FileError::NoSpace) => Errno::ENOSPC,
+        FdIoError::Wait(_) => Errno::EINTR,
         _ => Errno::EIO,
     }
 }
@@ -976,7 +838,7 @@ mod tests {
     extern crate std;
     use super::*;
     use crate::{MAX_KERNEL_BUF_SIZE, MacosShimBuilder, Process};
-    use alloc::vec;
+    use alloc::{sync::Arc, vec};
     use litebox::mm::page::{NonZeroAddress, NonZeroPageSize};
     use litebox::platform::{
         PageManagementProvider as _, RawConstPointer as _, RawMutPointer as _,
@@ -993,11 +855,12 @@ mod tests {
     };
     use litebox_broker_host::in_process::InProcessBrokerSetup;
     use litebox_broker_local::BrokerLocal;
-    use litebox_broker_protocol::fs::{
-        FileAccessMode, FileMode, FileOpenFlags, FileSeekWhence, FileTimeUpdate, FileTimestamp,
-        FileUser, SetFileTimes,
+    use litebox_broker_protocol::fs::{FileTimeUpdate, FileTimestamp, SetFileTimes};
+    use litebox_broker_protocol::{
+        fd::FileAttributeOperation,
+        process::{ResourceKind, ResourceLimit},
+        shared_buffer::SHARED_BUFFER_POOL_SIZE,
     };
-    use litebox_broker_protocol::shared_buffer::SHARED_BUFFER_POOL_SIZE;
     use litebox_broker_transport::shared_memory::HeapSharedMemory;
     use litebox_common_linux::{PtRegs, vmem::CreatePagesFlags};
     use litebox_common_macos::{
@@ -1005,6 +868,8 @@ mod tests {
         syscall::{AccessFlags, nr},
     };
     use litebox_platform_macos_userland::MacosUserland as Platform;
+
+    const MAX_FDS: usize = crate::DEFAULT_OPEN_FILE_LIMIT as usize;
 
     /// A shim whose LiteBox has `nodes` in memory and the stdio devices at `/dev`.
     fn builder_with_files(nodes: Vec<(&'static str, InitialNode)>) -> MacosShimBuilder<Platform> {
@@ -1028,10 +893,21 @@ mod tests {
         .with_file_service(Arc::new(Resolver::<Platform, _>::new(fs)))
         .build()
         .unwrap();
+        let root = broker
+            .create_process(CallerCredential::Unauthenticated)
+            .unwrap();
+        root.set_resource_limit(
+            root.id(),
+            ResourceKind::OpenFiles,
+            ResourceLimit::new(
+                u64::from(crate::DEFAULT_OPEN_FILE_LIMIT),
+                ResourceKind::OpenFiles.default_limit().hard(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
         let setup = InProcessBrokerSetup::with_shared_memory(
-            broker
-                .create_process(CallerCredential::Unauthenticated)
-                .unwrap(),
+            root,
             Arc::new(HeapSharedMemory::new(SHARED_BUFFER_POOL_SIZE)),
         );
         let readiness = setup.readiness_sink();
@@ -1047,13 +923,13 @@ mod tests {
 
     fn task_with(builder: MacosShimBuilder<Platform>, params: TaskParams) -> Task<Platform> {
         let shim = builder.build();
-        Task::new_main(shim.global, shim.files, params, Process::new())
+        Task::new_main(shim.global, params, Process::new())
     }
 
     #[test]
     fn inherited_descriptions_use_the_syscall_dispatcher() {
         let mode = FileMode::RWXU | FileMode::RWXG | FileMode::RWXO;
-        let mut builder = builder_with_files(vec![
+        let builder = builder_with_files(vec![
             (
                 "/",
                 InitialNode::Directory {
@@ -1070,31 +946,24 @@ mod tests {
                 },
             ),
         ]);
-        let context = litebox::fs::Context::new();
-        let rw = builder
-            .litebox()
-            .open_file(
-                &context,
-                None,
-                "/data",
-                FileAccessMode::ReadWrite,
-                FileOpenFlags::NONE,
-                FileMode::empty(),
-            )
-            .unwrap();
-        let ro = builder
-            .litebox()
-            .open_file(
-                &context,
-                None,
+        assert_eq!(
+            builder.inherit_file("/data", FileAccessMode::ReadWrite),
+            Ok(0)
+        );
+        // Install through the broker client, without involving the shim. The guest sees
+        // that very number, and the broker operation on its duplicate shares the cursor.
+        assert_eq!(
+            open_fd(
+                builder.litebox(),
+                &litebox::fs::Context::new(),
                 "/data",
                 FileAccessMode::ReadOnly,
                 FileOpenFlags::NONE,
                 FileMode::empty(),
-            )
-            .unwrap();
-        assert_eq!(builder.inherit_file(rw), Ok(0));
-        assert_eq!(builder.inherit_file(ro), Ok(1));
+                false
+            ),
+            Ok(1)
+        );
         let task = task_with(builder, TaskParams::default());
         // SAFETY: a fresh, non-fixed mapping owned by this task.
         let buf = unsafe {
@@ -1115,7 +984,7 @@ mod tests {
             task.do_syscall(&ctx)
         };
         let max_count = core::ffi::c_int::MAX.cast_unsigned() as usize;
-        let source = task.files.typed_fd(0).unwrap();
+        let source = GuestFd(0);
         let untouched = [0xa5; 16];
         buf.copy_from_slice(0, &untouched).unwrap();
         // The FD and 64 KiB buffer are valid: rejection must precede clamping
@@ -1123,13 +992,14 @@ mod tests {
         for number in [nr::READ, nr::READ_NOCANCEL, nr::WRITE, nr::WRITE_NOCANCEL] {
             for count in [max_count + 1, usize::MAX] {
                 assert_eq!(invoke(number, 0, count), Err(Errno::EINVAL));
-                let file = task.files.file(&source).unwrap();
                 assert_eq!(
-                    file.seek(0, FileSeekWhence::RelativeToCurrentOffset)
-                        .unwrap(),
-                    0
+                    task.fd_request(FdOperation::File {
+                        fd: source,
+                        operation: FdFileOperation::ReadableBytes
+                    }),
+                    Ok(FdResponse::ReadableBytes(6))
                 );
-                assert_eq!(file.status().unwrap().size, 6);
+                assert_eq!(task.fd_stat(source).unwrap().size, 6);
                 assert_eq!(&*buf.to_owned_slice(untouched.len()).unwrap(), &untouched);
             }
         }
@@ -1138,8 +1008,7 @@ mod tests {
         assert_eq!(invoke(nr::DUP, 0, 0), Ok(2));
         assert_eq!(invoke(nr::CLOSE, 0, 0), Ok(0));
         assert_eq!(invoke(nr::READ, 0, 2), Err(Errno::EBADF));
-        assert_eq!(task.do_read(&source, &mut [0; 2], None), Err(Errno::EBADF));
-        assert_eq!(task.files.file(&source).err(), Some(Errno::EBADF));
+        assert_eq!(task.do_read(source, &mut [0; 2], None), Err(Errno::EBADF));
         assert_eq!(invoke(nr::READ, 2, 2), Ok(2));
         assert_eq!(&*buf.to_owned_slice(2).unwrap(), b"cd");
         buf.copy_from_slice(0, b"XY").unwrap();
@@ -1220,33 +1089,13 @@ mod tests {
         let path = buf.as_usize() + path_offset;
         let flags = OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::EXCL | OpenFlags::CLOEXEC;
         let created = open(nr::OPEN, path, flags, 0o666).unwrap();
-        let descriptor_flags = |fd| {
-            let fd = task.files.typed_fd(i32::try_from(fd).unwrap()).unwrap();
-            task.global
-                .litebox
-                .descriptor_table()
-                .with_metadata(&fd, |flags: &FileDescriptorFlags| *flags)
-        };
+        let cloexec = |fd| task.fd_cloexec(GuestFd(u32::try_from(fd).unwrap()), None);
         let duplicate = invoke(nr::DUP, created, 0).unwrap();
-        assert!(matches!(
-            descriptor_flags(duplicate),
-            Err(litebox::fd::MetadataError::NoSuchMetadata)
-        ));
-        assert_eq!(
-            descriptor_flags(created).unwrap(),
-            FileDescriptorFlags::FD_CLOEXEC
-        );
+        assert_eq!(cloexec(duplicate), Ok(false));
+        assert_eq!(cloexec(created), Ok(true));
         assert_eq!(invoke(nr::CLOSE, duplicate, 0), Ok(0));
         let status = task
-            .files
-            .file(
-                &task
-                    .files
-                    .typed_fd(i32::try_from(created).unwrap())
-                    .unwrap(),
-            )
-            .unwrap()
-            .status()
+            .fd_stat(GuestFd(u32::try_from(created).unwrap()))
             .unwrap();
         assert_eq!(status.mode, FileMode::from_u32_bits_truncate(0o644));
         assert_eq!(
@@ -1264,10 +1113,7 @@ mod tests {
         assert_eq!(invoke(nr::WRITE, created, 3), Ok(3));
         assert_eq!(invoke(nr::CLOSE, created, 0), Ok(0));
         let reopened = open(nr::OPEN_NOCANCEL, path, OpenFlags::RDONLY, 0).unwrap();
-        assert!(matches!(
-            descriptor_flags(reopened),
-            Err(litebox::fd::MetadataError::NoSuchMetadata)
-        ));
+        assert_eq!(cloexec(reopened), Ok(false));
         assert_eq!(invoke(nr::READ, reopened, 3), Ok(3));
         assert_eq!(&*buf.to_owned_slice(3).unwrap(), b"new");
         assert_eq!(invoke(nr::CLOSE_NOCANCEL, reopened, 0), Ok(0));
@@ -1318,11 +1164,11 @@ mod tests {
         // Publishing a duplicate is atomic with the descriptor limit check.
         std::thread::scope(|scope| {
             for _ in 0..4 {
-                let files = &task.files;
+                let task = task.new_sibling(0);
                 scope.spawn(move || {
                     for _ in 0..100 {
-                        let duplicate = i32::try_from(files.dup(1).unwrap()).unwrap();
-                        files.close(duplicate).unwrap();
+                        let duplicate = i32::try_from(task.sys_dup(1).unwrap()).unwrap();
+                        task.sys_close(duplicate).unwrap();
                     }
                 });
             }
@@ -1342,14 +1188,7 @@ mod tests {
             Err(Errno::EMFILE),
         );
         let mut contents = [0; 6];
-        assert_eq!(
-            task.files
-                .file(&task.files.typed_fd(1).unwrap())
-                .unwrap()
-                .read(&mut contents, Some(0), None)
-                .unwrap(),
-            6
-        );
+        assert_eq!(task.do_read(GuestFd(1), &mut contents, Some(0)).unwrap(), 6);
         assert_eq!(&contents, b"abcdXY");
         buf.copy_from_slice(0, b"/not-created\0").unwrap();
         assert_eq!(
@@ -1529,7 +1368,7 @@ mod tests {
             owner: FileUser::ROOT,
             target: target.into(),
         };
-        let mut builder = builder_with_files(vec![
+        let builder = builder_with_files(vec![
             ("/", directory(0o755)),
             ("/lib", directory(0o755)),
             (
@@ -1546,17 +1385,8 @@ mod tests {
             ("/usr/libfoo.dylib", link("lib/libfoo.dylib")),
         ]);
         let inherited = builder
-            .litebox()
-            .open_file(
-                &litebox::fs::Context::new(),
-                None,
-                "/lib/libfoo.A.dylib",
-                FileAccessMode::ReadOnly,
-                FileOpenFlags::NONE,
-                FileMode::empty(),
-            )
-            .unwrap();
-        let inherited = builder.inherit_file(inherited).unwrap() as usize;
+            .inherit_file("/lib/libfoo.A.dylib", FileAccessMode::ReadOnly)
+            .unwrap() as usize;
         let task = task_with(builder, TaskParams::default());
         let call = |number: usize, args: &[usize]| {
             let mut ctx = PtRegs::default();
@@ -1916,23 +1746,26 @@ mod tests {
         let dir = openat(AT_FDCWD, c"/dir", OpenFlags::RDONLY).unwrap();
         let data = openat(dir, c"data", OpenFlags::RDWR).unwrap();
         assert_eq!(get_path(data, &mut path_buffer).as_deref(), Ok("/dir/data"));
-        task.files
-            .file(&task.files.typed_fd(i32::try_from(data).unwrap()).unwrap())
-            .unwrap()
-            .set_times(
-                user,
-                &SetFileTimes {
-                    access: FileTimeUpdate::Set(FileTimestamp {
-                        seconds: -123,
-                        nanoseconds: 999_999_999,
-                    }),
-                    modify: FileTimeUpdate::Set(FileTimestamp {
-                        seconds: 456,
-                        nanoseconds: 123_456_789,
-                    }),
+        let data_fd = GuestFd(u32::try_from(data).unwrap());
+        assert_eq!(
+            task.fd_request(FdOperation::FileAttribute {
+                target: FileTarget::Fd(data_fd),
+                operation: FileAttributeOperation::SetTimes {
+                    user,
+                    times: SetFileTimes {
+                        access: FileTimeUpdate::Set(FileTimestamp {
+                            seconds: -123,
+                            nanoseconds: 999_999_999,
+                        }),
+                        modify: FileTimeUpdate::Set(FileTimestamp {
+                            seconds: 456,
+                            nanoseconds: 123_456_789,
+                        }),
+                    },
                 },
-            )
-            .unwrap();
+            }),
+            Ok(FdResponse::Done)
+        );
         let expected_times = [[-123, 999_999_999], [456, 123_456_789], [0, 0], [0, 0]];
         for number in [nr::STAT64, nr::LSTAT64] {
             assert_eq!(call(number, &[ptr(c"/dir/data"), stat_ptr]), Ok(0));
@@ -2018,11 +1851,10 @@ mod tests {
         // O_NONBLOCK | O_APPEND | O_ASYNC; O_CREAT is not a status flag.
         assert_eq!(call(nr::FCNTL, &[data, 4, 0x4 | 0x8 | 0x40 | 0x200]), Ok(0));
         assert_eq!(call(nr::FCNTL, &[data, 3, 0]), Ok(2 | 0x4 | 0x8 | 0x40));
-        let file = task
-            .files
-            .file(&task.files.typed_fd(i32::try_from(data).unwrap()).unwrap())
-            .unwrap();
-        let status = file.get_status_flags().unwrap();
+        let FdResponse::Status(status) = task.fd_request(FdOperation::GetStatus(data_fd)).unwrap()
+        else {
+            panic!("expected status flags")
+        };
         assert!(
             status
                 .flags
@@ -2189,7 +2021,6 @@ mod tests {
         // Root: everything except executing a regular file with no x bit.
         let root = Task::new_main(
             Arc::clone(&task.global),
-            Arc::clone(&task.files),
             TaskParams {
                 uid: 0,
                 euid: 0,

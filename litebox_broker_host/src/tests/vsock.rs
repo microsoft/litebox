@@ -229,19 +229,21 @@ fn association_shared_buffer_sequences_stage_vsock_data() {
         panic!("expected a retained vsock receive");
     };
     assert_eq!(Ok(object), process.fd_handle(fd));
-    let Ok(BrokerResult::Fd(FdResponse::Installed { first: alias, .. })) =
-        request(FdOperation::Duplicate {
-            fd,
-            target: DupTarget::Lowest,
-            cloexec: false,
-        })
+    let Ok(BrokerResult::Fd(FdResponse::Duplicated {
+        fd: alias,
+        retired: None,
+    })) = request(FdOperation::Duplicate {
+        fd,
+        target: DupTarget::Lowest,
+        cloexec: false,
+    })
     else {
         panic!("expected successful vsock duplication");
     };
     assert_eq!(Ok(object), process.fd_handle(alias));
     assert_eq!(
         request(FdOperation::Close(fd)),
-        Ok(BrokerResult::Fd(FdResponse::Done))
+        Ok(BrokerResult::Fd(FdResponse::Closed { retired: None }))
     );
     let replacement = create();
     assert_eq!(fd, replacement);
@@ -256,7 +258,9 @@ fn association_shared_buffer_sequences_stage_vsock_data() {
     );
     assert_eq!(
         request(FdOperation::Close(alias)),
-        Ok(BrokerResult::Fd(FdResponse::Done))
+        Ok(BrokerResult::Fd(FdResponse::Closed {
+            retired: Some(object)
+        }))
     );
     assert_eq!(
         vsock(SocketTarget::Retry(retry), receive),

@@ -28,12 +28,7 @@ mod ulock;
 pub(crate) const BOUND: core::time::Duration = core::time::Duration::from_secs(10);
 
 pub(crate) fn task(shim: MacosShim<Platform>) -> Task<Platform> {
-    Task::new_main(
-        shim.global,
-        shim.files,
-        TaskParams::default(),
-        Process::new(),
-    )
+    Task::new_main(shim.global, TaskParams::default(), Process::new())
 }
 
 #[test]

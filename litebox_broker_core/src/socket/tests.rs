@@ -8,7 +8,6 @@ use crate::test_support::{
 };
 use crate::{BrokerCore, CallerCredential};
 use core::sync::atomic::{AtomicUsize, Ordering};
-use litebox_broker_protocol::fs::SetStatusFlagsRequest;
 use litebox_broker_protocol::socket::{AddressFamily, IpProtocol, SocketType};
 use litebox_platform::buffer::Fault;
 use std::net::Ipv4Addr;
@@ -3559,11 +3558,11 @@ fn sockets_store_options_and_status_flags() {
             })
         );
         assert_eq!(
-            process.set_status_flags(SetStatusFlagsRequest {
+            process.set_status_flags(
                 handle,
-                mask: FileOpenFlags::STATUS,
-                flags: FileOpenFlags::NONBLOCKING | FileOpenFlags::APPEND,
-            }),
+                FileOpenFlags::STATUS,
+                FileOpenFlags::NONBLOCKING | FileOpenFlags::APPEND
+            ),
             Ok(())
         );
         assert_eq!(
