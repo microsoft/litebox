@@ -190,8 +190,11 @@ impl<P: ShimPlatform> MacosShimBuilder<P> {
                 next_thread_id: AtomicU64::new(FIRST_THREAD_ID),
                 pthread_registration: Mutex::new(None),
                 ulocks: Mutex::new(syscalls::ulock::UlockTable::default()),
+                psynch: Mutex::new(syscalls::psynch::PsynchTable::default()),
                 #[cfg(all(test, target_os = "macos"))]
                 mapping_hook: syscalls::mm::hook::Slot::default(),
+                #[cfg(all(test, target_os = "macos"))]
+                waited_deadlines: Mutex::new(Vec::new()),
             }),
             random_source: self.random_source,
         }
@@ -377,7 +380,7 @@ pub struct MacosShimEntrypoints<P: ShimPlatform> {
 /// 1. a pause of the other threads ([`Task::pause_other_threads`]), begun holding no lock: a
 ///    sibling may hold any lock until its pause point, where it holds none;
 /// 2. `macho_mappings`, XNU's map lock: held across a whole address-space change;
-/// 3. `ulocks`;
+/// 3. `ulocks`, then `psynch`;
 /// 4. `macho_trampolines`, then `shared_cache`, then `shared_cache_reservation`;
 ///    `maximum_protections`, only under `macho_mappings`;
 /// 5. the page manager's vmem lock (`mm`), released before a mapping's initializer runs;
@@ -411,9 +414,13 @@ struct GlobalState<P: ShimPlatform> {
     next_thread_id: AtomicU64,
     pthread_registration: Mutex<P, Option<syscalls::thread::PthreadRegistration>>,
     ulocks: Mutex<P, syscalls::ulock::UlockTable<P>>,
+    psynch: Mutex<P, syscalls::psynch::PsynchTable<P>>,
     /// Test hook run at each [`syscalls::mm::hook::Point`] on the thread that set it.
     #[cfg(all(test, target_os = "macos"))]
     mapping_hook: syscalls::mm::hook::Slot,
+    /// The deadline each guest wait past [`syscalls::mm::hook::Point::GuestWaiting`] was given.
+    #[cfg(all(test, target_os = "macos"))]
+    waited_deadlines: Mutex<P, Vec<Option<P::Instant>>>,
 }
 
 /// `thread_tid`: a system-wide unique 64-bit thread ID.
@@ -502,6 +509,8 @@ struct ThreadState<P: ShimPlatform> {
     terminated: core::cell::Cell<bool>,
     /// `uus_bsdthread_terminate`: the join ulock's address and the thread's port name.
     join_ulock: core::cell::Cell<Option<(usize, litebox_common_macos::syscall::MachPortName)>>,
+    /// Bits a failing syscall returns above its errno in x0 (`ECVCLEARED`, `ECVPREPOST`).
+    error_bits: core::cell::Cell<u32>,
 }
 
 struct Task<P: ShimPlatform> {
@@ -576,6 +585,7 @@ impl<P: ShimPlatform> Task<P> {
         }
         let is_mach = litebox_common_macos::syscall::is_mach_trap_selector(ctx.regs[16]);
         let result = self.do_syscall(ctx);
+        let error_bits = self.thread.error_bits.take();
         litebox_util_log::trace!(
             number:? = ctx.regs[16].cast_signed(),
             args:? = format_args!("{:x?}", &ctx.regs[..6]),
@@ -602,7 +612,7 @@ impl<P: ShimPlatform> Task<P> {
                     }
                     .into();
                 } else {
-                    ctx.regs[0] = error.raw();
+                    ctx.regs[0] = error.raw() | error_bits as usize;
                     ctx.pstate |= CARRY;
                 }
             }
@@ -802,6 +812,58 @@ impl<P: ShimPlatform> Task<P> {
                 address,
                 wake_value,
             } => self.sys_ulock_wake(opcode, flags, address, wake_value),
+            SyscallRequest::PsynchMutex {
+                drop,
+                mutex,
+                mgen,
+                ugen,
+                flags,
+            } => self.sys_psynch_mutex(drop, mutex, mgen, ugen, flags),
+            SyscallRequest::PsynchCvsignal {
+                cv,
+                cvlsgen,
+                cvudgen,
+                thread_port,
+                flags,
+            } => self.sys_psynch_cvsignal(
+                cv,
+                cvlsgen,
+                cvudgen,
+                thread_port.map(|port| port.0),
+                flags,
+            ),
+            SyscallRequest::PsynchCvwait {
+                cv,
+                cvlsgen,
+                cvugen,
+                mutex,
+                mugen,
+                flags,
+                seconds,
+                nanoseconds,
+            } => self
+                .sys_psynch_cvwait(
+                    cv,
+                    cvlsgen,
+                    cvugen,
+                    mutex,
+                    mugen,
+                    flags,
+                    seconds,
+                    nanoseconds,
+                )
+                .map_err(|(error, bits)| {
+                    self.thread.error_bits.set(bits);
+                    error
+                }),
+            SyscallRequest::PsynchCvclrprepost {
+                cv,
+                cvgen,
+                cvugen,
+                cvsgen,
+                preposeq,
+                flags,
+            } => self.sys_psynch_cvclrprepost(cv, cvgen, cvugen, cvsgen, preposeq, flags),
             SyscallRequest::Csops {
                 pid,
                 operation,
@@ -864,6 +926,13 @@ impl<P: ShimPlatform> Task<P> {
             SyscallRequest::ThreadSelfid => {
                 Ok(usize::try_from(self.thread.guest.id).expect("AArch64 thread IDs fit in usize"))
             }
+            SyscallRequest::Gettimeofday {
+                time,
+                zone,
+                mach_absolute_time,
+            } => self
+                .sys_gettimeofday(time, zone, mach_absolute_time)
+                .to_syscall_result(),
             SyscallRequest::Getentropy { buffer, count } => self.sys_getentropy(buffer, count),
             SyscallRequest::MachVmAllocate {
                 target,

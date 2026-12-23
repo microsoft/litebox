@@ -70,6 +70,9 @@ pub trait MachClock: litebox_platform::time::TimeProvider {
     /// `mach_absolute_time` reads `mach_time`, computed without reading either clock. `None`
     /// if the instant type cannot hold it.
     fn instant_at_mach_time(&self, mach_time: u64) -> Option<Self::Instant>;
+    /// `mach_get_times`: the `mach_absolute_time` and the calendar time derived from that same
+    /// reading.
+    fn mach_get_times(&self) -> (u64, core::time::Duration);
 }
 
 impl From<KernReturn> for litebox::platform::page_mgmt::AllocationError {
@@ -121,6 +124,23 @@ bitflags::bitflags! {
     }
 }
 
+/// Darwin's 64-bit `struct timeval` (`user64_timeval`), padded to 16 bytes.
+#[derive(Clone, Copy, Debug, Default, zerocopy::FromBytes, zerocopy::IntoBytes)]
+#[repr(C)]
+pub struct Timeval {
+    pub seconds: i64,
+    pub microseconds: i32,
+    pub pad: u32,
+}
+
+/// Darwin `struct timezone`.
+#[derive(Clone, Copy, Debug, Default, zerocopy::FromBytes, zerocopy::IntoBytes)]
+#[repr(C)]
+pub struct Timezone {
+    pub minutes_west: i32,
+    pub dst_time: i32,
+}
+
 /// Darwin `struct stat64` (`struct stat` with 64-bit inodes).
 #[derive(Clone, Copy, Debug, Default, zerocopy::FromBytes, zerocopy::IntoBytes)]
 #[repr(C)]
@@ -143,6 +163,13 @@ pub struct Stat64 {
     pub lspare: i32,
     pub qspare: [i64; 2],
 }
+
+// The ABI libSystem reads (<sys/time.h>, 64-bit).
+const _: () = {
+    assert!(size_of::<Timeval>() == 16);
+    assert!(core::mem::offset_of!(Timeval, microseconds) == 8);
+    assert!(size_of::<Timezone>() == 8);
+};
 
 // The ABI dyld and libSystem read: `struct stat64` from <sys/stat.h>.
 const _: () = {

@@ -113,6 +113,38 @@ impl<P: ShimPlatform> Task<P> {
         }
     }
 
+    /// `gettimeofday` (`kern_time.c`): seconds are cast through `uint32_t` as the arm64
+    /// commpage does; the time zone is zero (nothing on macOS sets it); the first failing
+    /// copyout ends the call with EFAULT.
+    pub(crate) fn sys_gettimeofday(
+        &self,
+        time: Option<UserPtrMut<litebox_common_macos::Timeval>>,
+        zone: Option<UserPtrMut<litebox_common_macos::Timezone>>,
+        mach_absolute_time: Option<UserPtrMut<u64>>,
+    ) -> Result<(), Errno> {
+        let (ticks, since_epoch) = self.global.platform.mach_get_times();
+        if let Some(time) = time {
+            let seconds: u32 = litebox::utils::TruncateExt::trunc(since_epoch.as_secs());
+            let timeval = litebox_common_macos::Timeval {
+                seconds: i64::from(seconds),
+                microseconds: i32::try_from(since_epoch.subsec_micros())
+                    .expect("microseconds fit in i32"),
+                pad: 0,
+            };
+            time.write_at_offset::<P>(0, timeval).ok_or(Errno::EFAULT)?;
+        }
+        if let Some(zone) = zone {
+            zone.write_at_offset::<P>(0, litebox_common_macos::Timezone::default())
+                .ok_or(Errno::EFAULT)?;
+        }
+        if let Some(mach_absolute_time) = mach_absolute_time {
+            mach_absolute_time
+                .write_at_offset::<P>(0, ticks)
+                .ok_or(Errno::EFAULT)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn sys_getentropy(
         &self,
         buffer: UserPtrMut<u8>,

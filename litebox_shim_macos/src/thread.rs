@@ -97,6 +97,7 @@ impl<P: ShimPlatform> Task<P> {
             started: core::cell::Cell::new(false),
             terminated: core::cell::Cell::new(false),
             join_ulock: core::cell::Cell::new(None),
+            error_bits: core::cell::Cell::new(0),
         };
         Some(Self {
             global,
