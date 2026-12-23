@@ -7,27 +7,12 @@ use crate::fs::inode_allocator::InodeAllocators;
 use crate::fs::resolver::Resolver;
 use crate::readiness::tests::TestReadinessSink;
 use crate::test_platform::TestPlatform;
-use crate::test_support::TestBrokerBuilder;
+use crate::test_support::{TestBrokerBuilder, install_fds_with_sink as install, read_fd, write_fd};
 use crate::{CallerCredential, PolicyEngine};
 use litebox_broker_protocol::unix_socket::MAX_UNIX_SOCKET_TRANSFER_SIZE;
 use std::vec;
 
 const USER: FileUser = FileUser::ROOT;
-
-fn install<const N: usize>(
-    process: &BrokerProcess,
-    objects: [(ObjectHandle, FdKind); N],
-    sink: &Arc<dyn ReadinessSink>,
-) -> [GuestFd; N] {
-    process
-        .initial_task()
-        .unwrap()
-        .reserve_fds::<N>(false)
-        .unwrap()
-        .install(process, process, objects, sink)
-        .unwrap()
-        .0
-}
 
 fn handle_of(process: &BrokerProcess, fd: GuestFd) -> ObjectHandle {
     process.fd_handle(fd).unwrap()
@@ -1466,19 +1451,15 @@ fn messages_carry_references_to_other_processes() {
     let [object] = received.objects[..] else {
         panic!("expected one object, got {:?}", received.objects);
     };
-    let ping: &[u8] = b"ping";
+    let mut ping = *b"ping";
     assert_eq!(
-        crate::pipe::write(&fixture.other, handle_of(&fixture.other, object), &ping),
-        Ok(4)
+        write_fd(&fixture.other.initial_task().unwrap(), object, &mut ping),
+        Ok(FdResponse::Io(4))
     );
-    let mut data = vec![0; 8];
+    let mut data = [0; 8];
     assert_eq!(
-        crate::pipe::read(
-            &fixture.process,
-            handle_of(&fixture.process, reader),
-            &mut data
-        ),
-        Ok(4)
+        read_fd(&fixture.process.initial_task().unwrap(), reader, &mut data),
+        Ok(FdResponse::Io(4))
     );
     assert_eq!(&data[..4], b"ping");
     assert_eq!(fixture.in_flight(), 0);
@@ -1666,14 +1647,14 @@ fn received_references_publish_changes_the_sender_makes() {
     sink.published.lock().unwrap().clear();
     sink.republished.lock().unwrap().clear();
 
-    let byte: &[u8] = b"w";
+    let mut byte = *b"w";
     assert_eq!(
-        crate::pipe::write(
-            &fixture.process,
-            handle_of(&fixture.process, write_end),
-            &byte
+        write_fd(
+            &fixture.process.initial_task().unwrap(),
+            write_end,
+            &mut byte
         ),
-        Ok(1)
+        Ok(FdResponse::Io(1))
     );
     let publications: Vec<_> = sink
         .published

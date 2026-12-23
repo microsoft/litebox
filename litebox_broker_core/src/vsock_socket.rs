@@ -1149,7 +1149,7 @@ mod tests {
         );
 
         // Another kind of object, or another process's handle.
-        let event = crate::event::create(&owner, 0, FileOpenFlags::NONE).unwrap();
+        let event = crate::event::create_with_mode(&owner, 0, FileOpenFlags::NONE, false).unwrap();
         assert_eq!(
             connect(&owner, event, HOST),
             Err(BrokerError::InvalidRights)

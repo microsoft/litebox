@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 use litebox_broker_protocol::ObjectHandle;
+use litebox_broker_protocol::fd::{FdKind, FdResponse};
 use litebox_broker_protocol::fs::{FileAccessMode, FileOpenFlags, FileStatusFlags};
 use litebox_broker_protocol::readiness::ReadinessFlags;
 use litebox_broker_protocol::readiness_queue::{
@@ -14,7 +15,7 @@ use litebox_broker_protocol::readiness_queue::{
 
 use crate::readiness::ReadinessSink;
 use crate::readiness::tests::TestReadinessSink;
-use crate::test_support::TestBrokerBuilder;
+use crate::test_support::{TestBrokerBuilder, install_fds, read_fd, write_event, write_fd};
 use crate::{
     BrokerCoreLimits, BrokerError, BrokerProcess, CallerCredential, ObjectRights, PolicyEngine,
 };
@@ -66,7 +67,7 @@ fn take(process: &BrokerProcess, queue: ObjectHandle) -> Vec<ReadyEvent> {
 }
 
 fn event_counter(process: &BrokerProcess, count: u64) -> ObjectHandle {
-    crate::event::create(process, count, FileOpenFlags::NONE).unwrap()
+    crate::event::create_with_mode(process, count, FileOpenFlags::NONE, false).unwrap()
 }
 
 fn entries(process: &BrokerProcess) -> usize {
@@ -79,6 +80,11 @@ fn level_triggered_entries_report_while_their_targets_stay_ready() {
     let sink = Arc::new(TestReadinessSink::default());
     let queue = create(&process, &sink);
     let (read, write) = crate::pipe::create(&process, 16, 1, FileOpenFlags::NONE).unwrap();
+    let [reader_fd, writer_fd] = install_fds(
+        &process,
+        [(read, FdKind::PipeRead), (write, FdKind::PipeWrite)],
+    );
+    let task = process.initial_task().unwrap();
     let woken = || sink.republished.lock().unwrap().len();
 
     super::add(&process, queue, read, 3, read_interest(7))
@@ -91,7 +97,11 @@ fn level_triggered_entries_report_while_their_targets_stay_ready() {
     );
     assert_eq!(woken(), 0);
 
-    crate::pipe::write(&process, write, b"ab").unwrap();
+    let mut bytes = *b"ab";
+    assert_eq!(
+        write_fd(&task, writer_fd, &mut bytes),
+        Ok(FdResponse::Io(2))
+    );
     assert_eq!(
         *sink.republished.lock().unwrap(),
         [(queue, ReadinessFlags::READ)]
@@ -102,7 +112,7 @@ fn level_triggered_entries_report_while_their_targets_stay_ready() {
     assert_eq!(woken(), 1);
     assert_eq!(take(&process, queue), [event(7, ReadinessFlags::READ)]);
 
-    crate::pipe::read(&process, read, &mut [0; 2]).unwrap();
+    assert_eq!(read_fd(&task, reader_fd, &mut bytes), Ok(FdResponse::Io(2)));
     assert_eq!(take(&process, queue), []);
     assert_eq!(
         process.check_readiness(queue),
@@ -123,7 +133,7 @@ fn level_triggered_entries_report_while_their_targets_stay_ready() {
     )
     .unwrap()
     .unwrap();
-    process.close_object_reference(write).unwrap();
+    task.close_fd(writer_fd).unwrap();
     assert_eq!(take(&process, queue), [event(8, ReadinessFlags::CLOSED)]);
 }
 
@@ -133,6 +143,8 @@ fn edge_triggered_entries_report_once_per_publication() {
     let sink = Arc::new(TestReadinessSink::default());
     let queue = create(&process, &sink);
     let counter = event_counter(&process, 1);
+    let [fd] = install_fds(&process, [(counter, FdKind::Event)]);
+    let task = process.initial_task().unwrap();
     let edge = interest(
         ReadinessFlags::READ,
         ReadinessQueueEntryFlags::EDGE_TRIGGERED,
@@ -146,13 +158,13 @@ fn edge_triggered_entries_report_once_per_publication() {
     assert_eq!(take(&process, queue), []);
 
     // Each change queues the entry again, even if it stays readable.
-    crate::event::add(&process, counter, 1).unwrap();
+    write_event(&task, fd, 1);
     assert_eq!(take(&process, queue), [event(1, ReadinessFlags::READ)]);
     assert_eq!(take(&process, queue), []);
 
     // A publication the target no longer matches by the take reports nothing.
-    crate::event::add(&process, counter, 1).unwrap();
-    crate::event::consume(&process, counter).unwrap();
+    write_event(&task, fd, 1);
+    assert_eq!(read_fd(&task, fd, &mut [0; 8]), Ok(FdResponse::Io(8)));
     assert_eq!(take(&process, queue), []);
 }
 
@@ -162,6 +174,8 @@ fn one_shot_entries_are_disabled_until_modified() {
     let sink = Arc::new(TestReadinessSink::default());
     let queue = create(&process, &sink);
     let counter = event_counter(&process, 1);
+    let [fd] = install_fds(&process, [(counter, FdKind::Event)]);
+    let task = process.initial_task().unwrap();
     let one_shot = |token| {
         interest(
             ReadinessFlags::READ,
@@ -175,7 +189,7 @@ fn one_shot_entries_are_disabled_until_modified() {
         .unwrap();
     assert_eq!(take(&process, queue), [event(4, ReadinessFlags::READ)]);
     assert_eq!(take(&process, queue), []);
-    crate::event::add(&process, counter, 1).unwrap();
+    write_event(&task, fd, 1);
     assert_eq!(take(&process, queue), []);
 
     super::modify(&process, queue, counter, 0, one_shot(5))
@@ -359,7 +373,9 @@ fn queues_are_shared_by_every_process_holding_them() {
         super::add(&parent, queue, counter, 5, read_interest(6)),
         Ok(Err(ReadinessQueueError::AlreadyRegistered))
     );
-    crate::event::add(&parent, counter, 1).unwrap();
+    let [fd] = install_fds(&parent, [(counter, FdKind::Event)]);
+    let task = parent.initial_task().unwrap();
+    write_event(&task, fd, 1);
     assert_eq!(
         *parent_sink.republished.lock().unwrap(),
         [(queue, ReadinessFlags::READ)]
@@ -376,7 +392,7 @@ fn queues_are_shared_by_every_process_holding_them() {
 
     // The entry outlives the parent's references to the queue and target.
     parent.close_object_reference(queue).unwrap();
-    parent.close_object_reference(counter).unwrap();
+    task.close_fd(fd).unwrap();
     assert_eq!(take(&child, child_queue), [event(6, ReadinessFlags::READ)]);
     super::remove(&child, child_queue, child_counter, 5)
         .unwrap()

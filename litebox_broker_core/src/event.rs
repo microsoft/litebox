@@ -3,8 +3,6 @@
 
 //! Broker-owned event object operations.
 
-#[cfg(test)]
-use crate::object::ObjectRights;
 use crate::object::{ObjectEntry, StatusFlags};
 use crate::readiness::{ReadinessRegistration, ReadinessWatchers};
 use crate::{BrokerError, BrokerProcess, Result};
@@ -14,15 +12,6 @@ use litebox_broker_protocol::readiness::ReadinessFlags;
 use spin::Mutex;
 
 pub(crate) const MAX_EVENT_COUNT: u64 = u64::MAX - 1;
-
-#[cfg(test)]
-pub(crate) fn create(
-    process: &BrokerProcess,
-    initial_count: u64,
-    flags: FileOpenFlags,
-) -> Result<ObjectHandle> {
-    create_with_mode(process, initial_count, flags, false)
-}
 
 /// Creates a broker-owned event with initial readiness credits and a shared semaphore mode.
 ///
@@ -44,36 +33,6 @@ pub fn create_with_mode(
         status,
         semaphore,
     )))
-}
-
-#[cfg(test)]
-pub(crate) fn add(
-    process: &BrokerProcess,
-    handle: ObjectHandle,
-    value: u64,
-) -> Result<ReadinessFlags> {
-    let object = process.authorized_object(handle, ObjectRights::WRITE)?;
-    let mut object = object.write();
-    let event = object.as_event_mut()?;
-    event.add(value)?;
-    Ok(event.readiness())
-}
-
-#[cfg(test)]
-pub(crate) fn consume(process: &BrokerProcess, handle: ObjectHandle) -> Result<u64> {
-    let object = process.authorized_object(handle, ObjectRights::WAIT)?;
-    let mut object = object.write();
-    object.as_event_mut()?.consume()
-}
-
-#[cfg(test)]
-impl ObjectEntry {
-    fn as_event_mut(&mut self) -> Result<&mut EventObject> {
-        match self {
-            Self::Event(event) => Ok(event),
-            _ => Err(BrokerError::InvalidRights),
-        }
-    }
 }
 
 /// An event counter, whose references share its count, status flags, and semaphore mode.

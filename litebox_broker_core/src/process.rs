@@ -4263,19 +4263,23 @@ mod tests {
     use litebox_broker_protocol::process::AllocateChildRequest;
 
     use super::{
-        BrokerProcess, PidNamespace, ProcessImage, ProcessLifecycleSink, ProcessReferences,
-        ProcessStatus, Result, release_pending_reference,
+        BrokerProcess, BrokerTask, PidNamespace, ProcessImage, ProcessLifecycleSink,
+        ProcessReferences, ProcessStatus, Result, release_pending_reference,
     };
+    use crate::event::create_with_mode as create_event;
     use crate::readiness::ReadinessSink;
     use crate::stdio::StdioOutputStream;
     use crate::test_platform::TestPlatform;
-    use crate::test_support::{TestBroker, TestBrokerBuilder, TestStdioProvider};
+    use crate::test_support::{
+        TestBroker, TestBrokerBuilder, TestStdioProvider, install_fds, install_fds_with_sink,
+        read_fd, write_event, write_fd,
+    };
     use crate::{
         BrokerCoreLimits, BrokerError, CallerCredential, ObjectRights, PolicyEngine, SocketPolicy,
     };
     use litebox_broker_protocol::fd::{
-        DirectoryReadMode, FdFileOperation, FdIoMode, FdIoTarget, FdKind, FdPollState, FdResponse,
-        GuestFd, PidfdWaitTarget,
+        DirectoryReadMode, FdFileOperation, FdIoMode, FdKind, FdPollState, FdResponse, GuestFd,
+        PidfdWaitTarget,
     };
     use litebox_broker_protocol::fs::{
         FileAccessMode, FileError, FileMode, FileOpenFlags, FileSeekWhence, FileStatusFlags,
@@ -4334,12 +4338,35 @@ mod tests {
             .unwrap();
     }
 
-    /// Reads up to `length` bytes from the pipe `handle` into a new vector.
-    fn read_pipe(process: &BrokerProcess, handle: ObjectHandle, length: usize) -> Result<Vec<u8>> {
+    fn read_pipe(task: &BrokerTask<'_>, fd: GuestFd, length: usize) -> Vec<u8> {
         let mut data = vec![0; length];
-        let read = crate::pipe::read(process, handle, &mut data)?;
-        data.truncate(read);
-        Ok(data)
+        let response = read_fd(task, fd, &mut data);
+        let Ok(FdResponse::Io(read)) = response else {
+            panic!("expected a completed pipe read, got {response:?}");
+        };
+        data.truncate(read as usize);
+        data
+    }
+
+    fn cancel_blocked_io(
+        task: &BrokerTask<'_>,
+        response: Result<FdResponse>,
+        expected_object: ObjectHandle,
+        expected_transferred: u32,
+    ) {
+        let Ok(FdResponse::WouldBlock {
+            object,
+            retry,
+            transferred,
+        }) = response
+        else {
+            panic!("expected blocked fd I/O, got {response:?}");
+        };
+        assert_eq!(
+            (object, transferred),
+            (expected_object, expected_transferred)
+        );
+        task.cancel_fd_io(retry).unwrap();
     }
 
     /// Opens `process`'s signals, through which it learns of child exits.
@@ -4428,16 +4455,8 @@ mod tests {
 
     #[test]
     fn pipe_readiness_reaches_every_process_holding_an_endpoint() {
-        let broker = TestBrokerBuilder::new(
-            PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
-                .with_process_duplication_enabled(true),
-        )
-        .build()
-        .unwrap();
-        let parent = broker
-            .create_process(CallerCredential::Unauthenticated)
-            .unwrap();
-        parent.complete_start().unwrap();
+        let broker = process_handle_broker();
+        let parent = started_root(&broker);
         let parent_sink = readiness_sink();
         let child_sink = readiness_sink();
         let (reader, writer) = crate::pipe::create(&parent, 4, 2, FileOpenFlags::NONE).unwrap();
@@ -4459,8 +4478,19 @@ mod tests {
                 .unwrap();
         }
         child.complete_start().unwrap();
+        // Installing the fds must not mask missing registrations on the tested sinks.
+        let [reader_fd, writer_fd] = install_fds(
+            &parent,
+            [(reader, FdKind::PipeRead), (writer, FdKind::PipeWrite)],
+        );
+        let [child_fd] = install_fds(&child, [(child_writer, FdKind::PipeWrite)]);
+        let parent = parent.initial_task().unwrap();
+        let child = child.initial_task().unwrap();
 
-        assert_eq!(crate::pipe::write(&child, child_writer, &[1, 2, 3]), Ok(3));
+        assert_eq!(
+            write_fd(&child, child_fd, &mut [1, 2, 3]),
+            Ok(FdResponse::Io(3))
+        );
         assert_eq!(
             take_republished(&parent_sink),
             [(reader, ReadinessFlags::READ)]
@@ -4469,11 +4499,13 @@ mod tests {
 
         // Freeing space that an atomic write still cannot use leaves `WRITE`
         // unchanged but must still wake writers.
-        assert_eq!(
-            crate::pipe::write(&parent, writer, &[4, 5]),
-            Err(BrokerError::WouldBlock)
+        cancel_blocked_io(
+            &parent,
+            write_fd(&parent, writer_fd, &mut [4, 5]),
+            writer,
+            0,
         );
-        assert_eq!(read_pipe(&parent, reader, 1), Ok(std::vec::Vec::from([1])));
+        assert_eq!(read_pipe(&parent, reader_fd, 1), [1]);
         assert_eq!(
             take_republished(&parent_sink),
             [(writer, ReadinessFlags::WRITE)]
@@ -4483,18 +4515,18 @@ mod tests {
             [(child_writer, ReadinessFlags::WRITE)]
         );
 
-        assert_eq!(parent.close_object_reference(writer), Ok(()));
+        assert_eq!(parent.close_fd(writer_fd), Ok(Some(writer)));
         assert_eq!(*parent_sink.retired.lock().unwrap(), [writer]);
         assert_eq!(take_republished(&parent_sink), []);
         assert_eq!(take_republished(&child_sink), []);
 
-        assert_eq!(child.close_object_reference(child_writer), Ok(()));
+        assert_eq!(child.close_fd(child_fd), Ok(Some(child_writer)));
         let hangup = ReadinessFlags::READ | ReadinessFlags::CLOSED;
         assert_eq!(take_republished(&parent_sink), [(reader, hangup)]);
         assert_eq!(take_republished(&child_sink), []);
         assert_eq!(*child_sink.retired.lock().unwrap(), [child_writer]);
 
-        assert_eq!(parent.close_object_reference(reader), Ok(()));
+        assert_eq!(parent.close_fd(reader_fd), Ok(Some(reader)));
         assert_eq!(*parent_sink.retired.lock().unwrap(), [writer, reader]);
         assert_eq!(take_republished(&parent_sink), []);
         assert_eq!(take_republished(&child_sink), []);
@@ -4502,19 +4534,11 @@ mod tests {
 
     #[test]
     fn event_readiness_and_status_flags_reach_every_process_holding_it() {
-        let broker = TestBrokerBuilder::new(
-            PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
-                .with_process_duplication_enabled(true),
-        )
-        .build()
-        .unwrap();
-        let parent = broker
-            .create_process(CallerCredential::Unauthenticated)
-            .unwrap();
-        parent.complete_start().unwrap();
+        let broker = process_handle_broker();
+        let parent = started_root(&broker);
         let parent_sink = readiness_sink();
         let child_sink = readiness_sink();
-        let event = crate::event::create(&parent, 0, FileOpenFlags::NONE).unwrap();
+        let event = create_event(&parent, 0, FileOpenFlags::NONE, false).unwrap();
         let identity = parent
             .allocate_child_process(AllocateChildRequest::default())
             .unwrap();
@@ -4530,15 +4554,25 @@ mod tests {
             .register_readiness(&(child_sink.clone() as Arc<dyn ReadinessSink>))
             .unwrap();
         child.complete_start().unwrap();
+        let [parent_fd] = install_fds(&parent, [(event, FdKind::Event)]);
+        let [child_fd] = install_fds(&child, [(child_event, FdKind::Event)]);
+        let parent = parent.initial_task().unwrap();
+        let child = child.initial_task().unwrap();
 
         let ready = ReadinessFlags::READ | ReadinessFlags::WRITE;
-        assert_eq!(crate::event::add(&child, child_event, 2), Ok(ready));
+        write_event(&child, child_fd, 2);
         assert_eq!(take_republished(&parent_sink), [(event, ready)]);
         assert_eq!(take_republished(&child_sink), [(child_event, ready)]);
         // Adding nothing changes nothing, so it wakes no one.
-        assert_eq!(crate::event::add(&parent, event, 0), Ok(ready));
+        write_event(&parent, parent_fd, 0);
+        assert_eq!(parent.check_readiness(event), Ok(ready));
         assert_eq!(take_republished(&parent_sink), []);
-        assert_eq!(crate::event::consume(&parent, event), Ok(2));
+        let mut bytes = [0; 8];
+        assert_eq!(
+            read_fd(&parent, parent_fd, &mut bytes),
+            Ok(FdResponse::Io(8))
+        );
+        assert_eq!(u64::from_ne_bytes(bytes), 2);
         assert_eq!(
             take_republished(&parent_sink),
             [(event, ReadinessFlags::WRITE)]
@@ -4549,37 +4583,30 @@ mod tests {
         );
 
         // Status flags belong to the event, so the parent sees the child's change.
+        cancel_blocked_io(&parent, read_fd(&parent, parent_fd, &mut bytes), event, 0);
+        let nonblocking = FileOpenFlags::NONBLOCKING;
         assert_eq!(
-            crate::event::consume(&parent, event),
-            Err(BrokerError::WouldBlock)
+            child.fd_status(child_fd, Some((nonblocking, nonblocking, false))),
+            Ok(FdResponse::Done)
         );
-        child
-            .set_status_flags(
-                child_event,
-                FileOpenFlags::NONBLOCKING,
-                FileOpenFlags::NONBLOCKING,
-            )
-            .unwrap();
         assert_eq!(
-            parent.get_status_flags(event),
-            Ok(FileStatusFlags {
+            parent.fd_status(parent_fd, None),
+            Ok(FdResponse::Status(FileStatusFlags {
                 access: FileAccessMode::ReadWrite,
-                flags: FileOpenFlags::NONBLOCKING,
-            })
+                flags: nonblocking,
+            }))
         );
         assert_eq!(
-            crate::event::consume(&parent, event),
+            read_fd(&parent, parent_fd, &mut bytes),
             Err(BrokerError::NonBlockingWouldBlock)
         );
 
-        assert_eq!(parent.close_object_reference(event), Ok(()));
+        assert_eq!(parent.close_fd(parent_fd), Ok(Some(event)));
         assert_eq!(*parent_sink.retired.lock().unwrap(), [event]);
-        assert_eq!(
-            crate::event::add(&child, child_event, 1),
-            Ok(ReadinessFlags::READ | ReadinessFlags::WRITE)
-        );
+        write_event(&child, child_fd, 1);
+        assert_eq!(child.check_readiness(child_event), Ok(ready));
         assert_eq!(take_republished(&parent_sink), []);
-        assert_eq!(child.close_object_reference(child_event), Ok(()));
+        assert_eq!(child.close_fd(child_fd), Ok(Some(child_event)));
         assert_eq!(*child_sink.retired.lock().unwrap(), [child_event]);
     }
 
@@ -6368,8 +6395,8 @@ mod tests {
             .and_then(alloc::sync::Weak::upgrade)
             .unwrap();
         let sink: Arc<dyn ReadinessSink> = readiness_sink();
-        let first = crate::event::create(&parent, 1, FileOpenFlags::NONE).unwrap();
-        let second = crate::event::create(&parent, 0, FileOpenFlags::NONE).unwrap();
+        let first = create_event(&parent, 1, FileOpenFlags::NONE, false).unwrap();
+        let second = create_event(&parent, 0, FileOpenFlags::NONE, false).unwrap();
 
         assert_eq!(
             parent.duplicate_object_references_to_child(ProcessId(child_id.0 + 1), &[first], &sink),
@@ -6579,7 +6606,7 @@ mod tests {
             .create_process(CallerCredential::Unauthenticated)
             .unwrap();
         let target = broker.create_process(source.caller_credential()).unwrap();
-        let source_handle = crate::event::create(&source, 1, FileOpenFlags::NONE).unwrap();
+        let source_handle = create_event(&source, 1, FileOpenFlags::NONE, false).unwrap();
 
         assert_eq!(
             source
@@ -6930,7 +6957,7 @@ mod tests {
             .create_process(CallerCredential::Unauthenticated)
             .unwrap();
         let process_id = process.id();
-        crate::event::create(&process, 1, FileOpenFlags::NONE).unwrap();
+        create_event(&process, 1, FileOpenFlags::NONE, false).unwrap();
         process.references.lock().handles.clear();
 
         drop(process);
@@ -6975,7 +7002,7 @@ mod tests {
             .create_process(CallerCredential::HostGuaranteed)
             .unwrap();
 
-        let event = crate::event::create_with_mode(&source, 2, FileOpenFlags::NONE, true).unwrap();
+        let event = create_event(&source, 2, FileOpenFlags::NONE, true).unwrap();
         let duplicated_event = source
             .duplicate_object_reference_to(event, &target, ObjectRights::WAIT)
             .unwrap();
@@ -6988,46 +7015,25 @@ mod tests {
             .duplicate_object_reference_to(event, &target, ObjectRights::WRITE)
             .unwrap();
         assert_eq!(source.close_object_reference(event), Ok(()));
-        let readiness: Arc<dyn ReadinessSink> = readiness_sink();
+        let [reader, writer] = install_fds(
+            &target,
+            [
+                (duplicated_event, FdKind::Event),
+                (write_only_event, FdKind::Event),
+            ],
+        );
         let target = target.initial_task().unwrap();
-        let ([reader, writer], _) = target
-            .reserve_fds::<2>(false)
-            .unwrap()
-            .install(
-                &target,
-                &target,
-                [
-                    (duplicated_event, FdKind::Event),
-                    (write_only_event, FdKind::Event),
-                ],
-                &readiness,
-            )
-            .unwrap();
-        let read_fd = FdIoTarget::from(reader);
-        let write_fd = FdIoTarget::from(writer);
-        let mut bytes = 1u64.to_ne_bytes();
+        let mut bytes = [0; 8];
         assert_eq!(
-            target.fd_io(read_fd, &mut bytes[..], FdIoMode::Write { valid: 8 }, false),
+            write_fd(&target, reader, &mut 1u64.to_ne_bytes()),
             Err(BrokerError::InvalidRights)
         );
         assert_eq!(
-            target.fd_io(write_fd, &mut bytes[..], FdIoMode::Read, false),
+            read_fd(&target, writer, &mut bytes),
             Err(BrokerError::InvalidRights)
         );
-        assert_eq!(
-            target.fd_io(
-                write_fd,
-                &mut bytes[..],
-                FdIoMode::Write { valid: 8 },
-                false
-            ),
-            Ok(FdResponse::Io(8))
-        );
-        bytes.fill(0);
-        assert_eq!(
-            target.fd_io(read_fd, &mut bytes[..], FdIoMode::Read, false),
-            Ok(FdResponse::Io(8))
-        );
+        write_event(&target, writer, 1);
+        assert_eq!(read_fd(&target, reader, &mut bytes), Ok(FdResponse::Io(8)));
         assert_eq!(u64::from_ne_bytes(bytes), 1);
         assert_eq!(
             target.check_readiness(duplicated_event),
@@ -7045,10 +7051,16 @@ mod tests {
             .duplicate_object_reference_to(writer, &target, ObjectRights::WRITE)
             .unwrap();
         assert_eq!(source.close_object_reference(writer), Ok(()));
-        assert_eq!(crate::pipe::write(&target, duplicated_writer, &[1]), Ok(1));
-        assert_eq!(read_pipe(&source, reader, 1), Ok(std::vec::Vec::from([1])));
+        let [reader_fd] = install_fds(&source, [(reader, FdKind::PipeRead)]);
+        let [writer_fd] = install_fds(&target, [(duplicated_writer, FdKind::PipeWrite)]);
+        let source = source.initial_task().unwrap();
+        assert_eq!(
+            write_fd(&target, writer_fd, &mut [1]),
+            Ok(FdResponse::Io(1))
+        );
+        assert_eq!(read_pipe(&source, reader_fd, 1), [1]);
 
-        let event = crate::event::create(&target, 0, FileOpenFlags::NONE).unwrap();
+        let event = create_event(&target, 0, FileOpenFlags::NONE, false).unwrap();
         assert_eq!(
             source.duplicate_object_reference_to(reader, &target, ObjectRights::WAIT),
             Err(BrokerError::ResourceExhausted)
@@ -7056,8 +7068,8 @@ mod tests {
         assert_eq!(broker.core.references.read().len(), 3);
 
         assert_eq!(target.close_object_reference(event), Ok(()));
-        assert_eq!(target.close_object_reference(duplicated_writer), Ok(()));
-        assert_eq!(source.close_object_reference(reader), Ok(()));
+        assert_eq!(target.close_fd(writer_fd), Ok(Some(duplicated_writer)));
+        assert_eq!(source.close_fd(reader_fd), Ok(Some(reader)));
         assert!(broker.core.references.read().is_empty());
         assert_eq!(
             broker.core.reserved_pipe_capacity.load(Ordering::Relaxed),
@@ -7161,15 +7173,24 @@ mod tests {
             Ok(Ok(0))
         );
 
-        let event = crate::event::create(&source, 0, FileOpenFlags::NONE).unwrap();
+        let event = create_event(&source, 0, FileOpenFlags::NONE, false).unwrap();
         let mut byte = [0];
         assert_eq!(
             crate::fs::read(&source, event, &mut byte, None),
             Err(BrokerError::InvalidRights)
         );
+        let [file_fd] = install_fds_with_sink(&source, [(file, FdKind::File)], &readiness);
+        let source = source.initial_task().unwrap();
+        // Plain fd reads accept regular files, so use the eventfd-only word mode to
+        // check that the wrong fd kind is rejected.
         assert_eq!(
-            crate::event::consume(&source, file),
-            Err(BrokerError::InvalidRights)
+            source.fd_io(
+                file_fd.into(),
+                &mut [0; 8][..],
+                FdIoMode::EventWords { fault: false },
+                false
+            ),
+            Err(BrokerError::InvalidArgument)
         );
         assert_eq!(
             source.check_readiness(file),
@@ -7226,7 +7247,7 @@ mod tests {
             .unwrap();
         assert_eq!(status.file_type, FileType::RegularFile);
         assert_eq!(status.size, 6);
-        assert_eq!(source.close_object_reference(file), Ok(()));
+        assert_eq!(source.close_fd(file_fd), Ok(Some(file)));
         assert_eq!(
             crate::fs::seek(&target, duplicate, 0, FileSeekWhence::RelativeToBeginning),
             Ok(Ok(0))
@@ -7509,7 +7530,7 @@ mod tests {
         let other = broker
             .create_process(CallerCredential::Unauthenticated)
             .unwrap();
-        let handle = crate::event::create(&process, 0, FileOpenFlags::NONE).unwrap();
+        let handle = create_event(&process, 0, FileOpenFlags::NONE, false).unwrap();
         let unknown_handle = ObjectHandle(handle.0.checked_add(1).unwrap());
 
         assert_ne!(unknown_handle, handle);
@@ -7523,16 +7544,26 @@ mod tests {
             Err(BrokerError::UnknownObject)
         );
 
+        // Keep the original handle in the raw reference table to test its removal below.
+        let duplicate = process
+            .duplicate_object_reference_to(handle, &other, ObjectRights::WAIT | ObjectRights::WRITE)
+            .unwrap();
+        let [fd] = install_fds(&other, [(duplicate, FdKind::Event)]);
+        let other = other.initial_task().unwrap();
         assert_eq!(process.check_readiness(handle), Ok(ReadinessFlags::WRITE));
+        write_event(&other, fd, 1);
         assert_eq!(
-            crate::event::add(&process, handle, 1),
+            process.check_readiness(handle),
             Ok(ReadinessFlags::READ | ReadinessFlags::WRITE)
         );
-        assert_eq!(crate::event::consume(&process, handle), Ok(1));
+        let mut bytes = [0; 8];
+        assert_eq!(read_fd(&other, fd, &mut bytes), Ok(FdResponse::Io(8)));
+        assert_eq!(u64::from_ne_bytes(bytes), 1);
         assert_eq!(process.check_readiness(handle), Ok(ReadinessFlags::WRITE));
-        let second_handle = crate::event::create(&process, 0, FileOpenFlags::NONE).unwrap();
+        assert_eq!(other.close_fd(fd), Ok(Some(duplicate)));
+        let second_handle = create_event(&process, 0, FileOpenFlags::NONE, false).unwrap();
         assert_eq!(
-            crate::event::create(&process, 0, FileOpenFlags::NONE),
+            create_event(&process, 0, FileOpenFlags::NONE, false),
             Err(BrokerError::ResourceExhausted)
         );
         assert_eq!(
@@ -7558,8 +7589,8 @@ mod tests {
         let process = broker
             .create_process(CallerCredential::Unauthenticated)
             .unwrap();
-        let first = crate::event::create(&process, 0, FileOpenFlags::NONE).unwrap();
-        let second = crate::event::create(&process, 0, FileOpenFlags::NONE).unwrap();
+        let first = create_event(&process, 0, FileOpenFlags::NONE, false).unwrap();
+        let second = create_event(&process, 0, FileOpenFlags::NONE, false).unwrap();
         assert_ne!(first, second);
         {
             let references = broker.core.references.read();
@@ -7587,6 +7618,11 @@ mod tests {
             0
         );
         let (reader, writer) = crate::pipe::create(&process, 4, 2, FileOpenFlags::NONE).unwrap();
+        let [reader_fd, writer_fd] = install_fds(
+            &process,
+            [(reader, FdKind::PipeRead), (writer, FdKind::PipeWrite)],
+        );
+        let process = process.initial_task().unwrap();
         assert_eq!(
             broker.core.reserved_pipe_capacity.load(Ordering::Relaxed),
             4
@@ -7595,19 +7631,24 @@ mod tests {
             process.check_readiness(reader),
             Ok(ReadinessFlags::default())
         );
-        assert_eq!(read_pipe(&process, reader, 1), Err(BrokerError::WouldBlock));
-        assert_eq!(crate::pipe::write(&process, writer, &[1, 2]), Ok(2));
-        assert_eq!(crate::pipe::write(&process, writer, &[3, 4, 5]), Ok(2));
+        cancel_blocked_io(&process, read_fd(&process, reader_fd, &mut [0]), reader, 0);
         assert_eq!(
-            crate::pipe::write(&process, writer, &[5]),
-            Err(BrokerError::WouldBlock)
+            write_fd(&process, writer_fd, &mut [1, 2]),
+            Ok(FdResponse::Io(2))
         );
+        cancel_blocked_io(
+            &process,
+            write_fd(&process, writer_fd, &mut [3, 4, 5]),
+            writer,
+            2,
+        );
+        cancel_blocked_io(&process, write_fd(&process, writer_fd, &mut [5]), writer, 0);
+        assert_eq!(read_pipe(&process, reader_fd, 3), [1, 2, 3]);
         assert_eq!(
-            read_pipe(&process, reader, 3),
-            Ok(std::vec::Vec::from([1, 2, 3]))
+            write_fd(&process, writer_fd, &mut [5, 6]),
+            Ok(FdResponse::Io(2))
         );
-        assert_eq!(crate::pipe::write(&process, writer, &[5, 6]), Ok(2));
-        assert_eq!(process.close_object_reference(writer), Ok(()));
+        assert_eq!(process.close_fd(writer_fd), Ok(Some(writer)));
         assert_eq!(
             broker.core.reserved_pipe_capacity.load(Ordering::Relaxed),
             4
@@ -7616,12 +7657,9 @@ mod tests {
             process.check_readiness(reader),
             Ok(ReadinessFlags::READ | ReadinessFlags::CLOSED)
         );
-        assert_eq!(
-            read_pipe(&process, reader, 4),
-            Ok(std::vec::Vec::from([4, 5, 6]))
-        );
-        assert_eq!(read_pipe(&process, reader, 1), Ok(std::vec::Vec::new()));
-        assert_eq!(process.close_object_reference(reader), Ok(()));
+        assert_eq!(read_pipe(&process, reader_fd, 4), [4, 5, 6]);
+        assert_eq!(read_pipe(&process, reader_fd, 1), []);
+        assert_eq!(process.close_fd(reader_fd), Ok(Some(reader)));
         assert_eq!(
             broker.core.reserved_pipe_capacity.load(Ordering::Relaxed),
             0
@@ -7633,21 +7671,29 @@ mod tests {
             .create_process(CallerCredential::Unauthenticated)
             .unwrap();
         let (reader, writer) = crate::pipe::create(&process, 4, 2, FileOpenFlags::NONE).unwrap();
+        let [reader_fd, writer_fd] = install_fds(
+            &process,
+            [(reader, FdKind::PipeRead), (writer, FdKind::PipeWrite)],
+        );
+        let process = process.initial_task().unwrap();
         assert_eq!(
             broker.core.reserved_pipe_capacity.load(Ordering::Relaxed),
             4
         );
-        assert_eq!(process.close_object_reference(reader), Ok(()));
-        assert_eq!(crate::pipe::write(&process, writer, &[]), Ok(0));
+        assert_eq!(process.close_fd(reader_fd), Ok(Some(reader)));
         assert_eq!(
-            crate::pipe::write(&process, writer, &[1]),
-            Err(BrokerError::PeerClosed)
+            write_fd(&process, writer_fd, &mut []),
+            Ok(FdResponse::Io(0))
+        );
+        assert_eq!(
+            write_fd(&process, writer_fd, &mut [1]),
+            Ok(FdResponse::WriteClosed)
         );
         assert_eq!(
             process.check_readiness(writer),
             Ok(ReadinessFlags::WRITE | ReadinessFlags::ERROR)
         );
-        assert_eq!(process.close_object_reference(writer), Ok(()));
+        assert_eq!(process.close_fd(writer_fd), Ok(Some(writer)));
         assert_eq!(
             broker.core.reserved_pipe_capacity.load(Ordering::Relaxed),
             0
@@ -7658,8 +7704,8 @@ mod tests {
         let process = broker
             .create_process(CallerCredential::Unauthenticated)
             .unwrap();
-        let older = crate::event::create(&process, 0, FileOpenFlags::NONE).unwrap();
-        let newer = crate::event::create(&process, 0, FileOpenFlags::NONE).unwrap();
+        let older = create_event(&process, 0, FileOpenFlags::NONE, false).unwrap();
+        let newer = create_event(&process, 0, FileOpenFlags::NONE, false).unwrap();
         {
             let mut references = broker.core.references.write();
             references.get_mut(&older).unwrap().process_reference_index = usize::MAX;
@@ -7681,8 +7727,8 @@ mod tests {
         let process = broker
             .create_process(CallerCredential::Unauthenticated)
             .unwrap();
-        let _older = crate::event::create(&process, 0, FileOpenFlags::NONE).unwrap();
-        let newer = crate::event::create(&process, 0, FileOpenFlags::NONE).unwrap();
+        let _older = create_event(&process, 0, FileOpenFlags::NONE, false).unwrap();
+        let newer = create_event(&process, 0, FileOpenFlags::NONE, false).unwrap();
         broker
             .core
             .references
@@ -7704,27 +7750,27 @@ mod tests {
             .create_process(CallerCredential::Unauthenticated)
             .unwrap();
 
-        let greedy_first = crate::event::create(&greedy, 0, FileOpenFlags::NONE).unwrap();
-        let greedy_second = crate::event::create(&greedy, 0, FileOpenFlags::NONE).unwrap();
+        let greedy_first = create_event(&greedy, 0, FileOpenFlags::NONE, false).unwrap();
+        let greedy_second = create_event(&greedy, 0, FileOpenFlags::NONE, false).unwrap();
         assert_eq!(
-            crate::event::create(&greedy, 0, FileOpenFlags::NONE),
+            create_event(&greedy, 0, FileOpenFlags::NONE, false),
             Err(BrokerError::ResourceExhausted)
         );
 
-        let neighbor_first = crate::event::create(&neighbor, 0, FileOpenFlags::NONE).unwrap();
-        let neighbor_second = crate::event::create(&neighbor, 0, FileOpenFlags::NONE).unwrap();
+        let neighbor_first = create_event(&neighbor, 0, FileOpenFlags::NONE, false).unwrap();
+        let neighbor_second = create_event(&neighbor, 0, FileOpenFlags::NONE, false).unwrap();
         assert_eq!(broker.core.references.read().len(), TEST_MAX_REFERENCES);
 
         let latecomer = broker
             .create_process(CallerCredential::Unauthenticated)
             .unwrap();
         assert_eq!(
-            crate::event::create(&latecomer, 0, FileOpenFlags::NONE),
+            create_event(&latecomer, 0, FileOpenFlags::NONE, false),
             Err(BrokerError::ResourceExhausted)
         );
 
         assert_eq!(greedy.close_object_reference(greedy_first), Ok(()));
-        let latecomer_handle = crate::event::create(&latecomer, 0, FileOpenFlags::NONE).unwrap();
+        let latecomer_handle = create_event(&latecomer, 0, FileOpenFlags::NONE, false).unwrap();
 
         assert_eq!(greedy.close_object_reference(greedy_second), Ok(()));
         assert_eq!(neighbor.close_object_reference(neighbor_first), Ok(()));
@@ -7752,7 +7798,7 @@ mod tests {
             Err(BrokerError::ResourceExhausted)
         ));
 
-        let neighbor_handle = crate::event::create(&neighbor, 0, FileOpenFlags::NONE).unwrap();
+        let neighbor_handle = create_event(&neighbor, 0, FileOpenFlags::NONE, false).unwrap();
         drop(first);
         drop(second);
         assert_eq!(neighbor.close_object_reference(neighbor_handle), Ok(()));
@@ -7872,11 +7918,11 @@ mod tests {
             broker.core.reserved_pipe_capacity.load(Ordering::Relaxed),
             0
         );
-        let handle = crate::event::create(&process, 0, FileOpenFlags::NONE).unwrap();
+        let handle = create_event(&process, 0, FileOpenFlags::NONE, false).unwrap();
         assert_eq!(handle, ObjectHandle(u64::MAX - 1));
         assert_eq!(process.close_object_reference(handle), Ok(()));
         assert_eq!(
-            crate::event::create(&process, 0, FileOpenFlags::NONE),
+            create_event(&process, 0, FileOpenFlags::NONE, false),
             Err(BrokerError::ResourceExhausted)
         );
     }
