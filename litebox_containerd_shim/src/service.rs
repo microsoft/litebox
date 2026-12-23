@@ -218,15 +218,27 @@ fn delete(namespace: &str, id: &str, bundle: &str) -> std::result::Result<(), St
     let dead = state_dir.try_lock();
     // Read first: should this outlast the action, the next action finds the state locked, and
     // containerd then removes the bundle.
-    let spec = dead.then(|| Spec::load(Path::new(bundle).join("config.json")));
+    let spec = dead.then(|| spec::load(Path::new(bundle).join("config.json")));
     remove_leftovers(&state_dir, Path::new(bundle))?;
     if let Some(spec) = spec {
+        // Keep the application's state and bundle as the retry path to a deleted sandbox.
+        if let Ok(spec) = &spec
+            && let Some(pod) = spec::sandbox_id(spec)
+                .filter(|pod| *pod != id)
+                .and_then(ContainerId::new)
+        {
+            let mut sandbox = StateDir::new(namespace, pod);
+            if sandbox.try_lock() && sandbox.sandbox_deleted() {
+                remove_leftovers(&sandbox, Path::new(bundle))?;
+                sandbox.remove();
+                sandbox.remove_daemon_dir();
+            }
+        }
         state_dir.remove();
         state_dir.remove_daemon_dir();
         match spec {
             Ok(spec) => {
                 Hooks::new(&spec, id, bundle, 0).poststop(|error| crate::report(error));
-                reclaim_pod(namespace, &spec, id, bundle);
             }
             Err(error) => crate::report(format!(
                 "cannot run the poststop hooks: {:?}",
@@ -235,23 +247,6 @@ fn delete(namespace: &str, id: &str, bundle: &str) -> std::result::Result<(), St
         }
     }
     Ok(())
-}
-
-/// Reclaims the state of the pod of `spec`'s container, `id`, if its sandbox was deleted first (see
-/// `StateDir::mark_sandbox_deleted`) and its daemon is dead.
-fn reclaim_pod(namespace: &str, spec: &Spec, id: &str, bundle: &str) {
-    let pod = spec::sandbox_id(spec).filter(|pod| *pod != id);
-    let Some(pod) = pod.and_then(ContainerId::new) else {
-        return;
-    };
-    let mut state_dir = StateDir::new(namespace, pod);
-    if state_dir.try_lock() && state_dir.sandbox_deleted() {
-        if let Err(error) = remove_leftovers(&state_dir, Path::new(bundle)) {
-            crate::report(error);
-        }
-        state_dir.remove();
-        state_dir.remove_daemon_dir();
-    }
 }
 
 pub struct Shim {
@@ -305,7 +300,7 @@ impl containerd_shim::Shim for Shim {
     /// A CRI pod's containers share one daemon, as runc's shim's do, and its broker.
     fn start_shim(&mut self, opts: StartOpts) -> containerd_shim::Result<String> {
         // The bundle is the working directory.
-        let spec = Spec::load("config.json").ok();
+        let spec = spec::load("config.json").ok();
         let grouping = spec.as_ref().and_then(pod).unwrap_or(&opts.id).to_owned();
         let (_, address) = containerd_shim::spawn(opts, &grouping, Vec::new())?;
         containerd_shim::util::write_address(&address)?;
@@ -662,7 +657,7 @@ impl Inner {
             return Err(unsupported("checkpoints are not supported"));
         }
         let bundle = Path::new(&request.bundle);
-        let spec = Spec::load(bundle.join("config.json"))
+        let spec = spec::load(bundle.join("config.json"))
             .map_err(|failure| invalid(format!("invalid config.json: {failure}")))?;
         let plan = spec::plan(&spec)?;
         // containerd's `windows` snapshotter gives the layers as mounts rather than in the spec.
@@ -793,6 +788,11 @@ impl Inner {
                  the container's own on Linux",
             ));
         }
+        #[cfg(target_os = "linux")]
+        {
+            plan.cgroup =
+                spec::cgroup::plan(spec, self.backend, plan.resources.cpu_max.as_deref())?;
+        }
         Broker::check(self.backend, &plan)?;
         let guest_service = crate::sandbox::guest_service();
         if !guest_service.is_file() {
@@ -855,7 +855,9 @@ impl Inner {
             )?;
             Ok::<_, crate::ttrpc::Error>((fs, images, volumes, broker))
         })();
-        let (fs, images, volumes, broker) = built.inspect_err(|_| state_dir.remove())?;
+        let (fs, images, volumes, broker) = built.inspect_err(|_| {
+            state_dir.abort_create();
+        })?;
         let network = plan.network.clone();
         // Once the broker runs, so that the hooks' state has its pid.
         let hooks = Hooks::new(spec, &request.id, &request.bundle, broker.pid());
@@ -879,9 +881,9 @@ impl Inner {
             Err(failure) => {
                 broker.teardown(&state_dir);
                 drop(host);
-                // As runc does when `create` fails.
-                hooks.poststop(|error| log::warn!("{error}"));
-                state_dir.remove();
+                if state_dir.abort_create() {
+                    hooks.poststop(|error| log::warn!("{error}"));
+                }
                 return Err(failure);
             }
         };
@@ -1344,6 +1346,7 @@ impl Inner {
     fn delete(&self, request: &DeleteRequest) -> Result<DeleteResponse> {
         let _lifecycle = self.lock_lifecycle();
         let mut state = self.lock();
+        let others = state.containers.len() > 1;
         let container = container(&mut state, &request.id)?;
         let pid = container.broker.pid();
         let process = container.process(&request.exec_id)?;
@@ -1380,19 +1383,16 @@ impl Inner {
         let Some(exit) = container.process("")?.exit.get().copied() else {
             return Err(precondition("the container is running"));
         };
-        // The last container's broker ends; another container leaves the guest service first,
-        // which may refuse, or is lost with it.
-        let (client, broker) = (Arc::clone(&container.client), Arc::clone(&container.broker));
-        // A sandbox deleted before its pod's other containers, as containerd deletes one whose
-        // pause exited, leaves the pod's state marked first, or is not deleted.
-        let others = state.containers.len() > 1;
-        if let Some(pod) = (state.sandbox.as_ref()).filter(|pod| others && pod.id == request.id)
-            && let Some(images) = &pod.images
-        {
-            (images.mark_sandbox_deleted())
-                .map_err(|error| internal(format!("cannot mark the pod's state: {error}")))?;
-        }
-        if state.containers.len() > 1 {
+        let sandbox = if others {
+            let (client, broker) = (Arc::clone(&container.client), Arc::clone(&container.broker));
+            // The pod may outlive its pause container and the pause container's bundle.
+            if let Some(pod) = state.sandbox.as_ref().filter(|pod| pod.id == request.id)
+                && let Some(images) = &pod.images
+            {
+                images
+                    .mark_sandbox_deleted()
+                    .map_err(|error| internal(format!("cannot mark the pod's state: {error}")))?;
+            }
             drop(state);
             let remove = RemoveContainerRequest {
                 container_id: request.id.clone(),
@@ -1407,20 +1407,28 @@ impl Inner {
                 }
                 log::warn!("cannot remove the container: {failure:?}");
             }
-            state = self.lock();
-        }
+            None
+        } else {
+            // The lifecycle lock excludes other users of the sandbox during teardown.
+            let sandbox = state.sandbox.take();
+            drop(state);
+            if let Some(s) = &sandbox {
+                s.broker.teardown(&s.state_dir);
+                #[cfg(target_os = "linux")]
+                if let Err(err) = s.state_dir.cleanup_cgroup() {
+                    self.lock().sandbox = sandbox;
+                    return Err(internal(format!("cannot remove cgroup: {err}")));
+                }
+            }
+            sandbox
+        };
+        state = self.lock();
         let mut container = state
             .containers
             .remove(&request.id)
             .expect("kept by the lifecycle");
-        let sandbox = (state.containers.is_empty())
-            .then(|| state.sandbox.take())
-            .flatten();
         drop(state);
         self.changed.notify_all();
-        if let Some(sandbox) = &sandbox {
-            sandbox.broker.teardown(&sandbox.state_dir);
-        }
         // The outputs of an init that never ran end with its broker, or its removal.
         if let Some(pumps) = container
             .processes
@@ -1664,9 +1672,6 @@ impl Task for Service {
         Err(unsupported("checkpoints are not supported"))
     }
 
-    /// Resources are ignored for now: the userland broker has no cgroups, and the VM's are set as it
-    /// starts.
-    // TODO: apply them once LiteBox can limit a container's.
     fn update(&self, _ctx: &TtrpcContext, request: UpdateTaskRequest) -> TtrpcResult<Empty> {
         container(&mut self.0.lock(), &request.id)?;
         Ok(Empty::new())

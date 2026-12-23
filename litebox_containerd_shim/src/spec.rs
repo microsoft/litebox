@@ -2,9 +2,12 @@
 // Licensed under the MIT license.
 
 //! The parts of an OCI spec that the shim applies, and the few it refuses (see [`plan`]). The
-//! network namespace is the broker's; other kernel isolation settings (other namespaces, cgroups
-//! except VM resource limits, seccomp, AppArmor, SELinux, capabilities, rlimits, the umask) are
+//! Linux broker inherits the guardian's network namespace and cgroup. Other isolation settings
+//! (other namespaces, seccomp, AppArmor, SELinux, capabilities, rlimits, the umask) are
 //! ignored, and so, until LiteBox supports them, are the user and a read-only root.
+
+#[cfg(target_os = "linux")]
+pub mod cgroup;
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -57,6 +60,24 @@ pub fn sandbox_id(spec: &Spec) -> Option<&str> {
         .map(String::as_str)
 }
 
+#[cfg(windows)]
+pub fn load(path: impl AsRef<Path>) -> oci_spec::Result<Spec> {
+    Spec::load(path)
+}
+
+#[cfg(target_os = "linux")]
+pub fn load(path: impl AsRef<Path>) -> oci_spec::Result<Spec> {
+    let mut spec: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    // oci-spec defaults an absent pids.limit to zero, which forbids forks.
+    if let Some(pids) = spec.pointer_mut("/linux/resources/pids")
+        && pids.is_object()
+        && pids.get("limit").is_none()
+    {
+        *pids = serde_json::Value::Null;
+    }
+    Ok(serde_json::from_value(spec)?)
+}
+
 /// What the shim applies of a spec.
 #[derive(Debug)]
 pub struct Plan {
@@ -85,6 +106,9 @@ pub struct Plan {
     pub sysctl: Vec<(String, String)>,
     #[cfg(target_os = "linux")]
     pub resources: Resources,
+    /// Set only for the container that starts the broker, never for a pod's applications.
+    #[cfg(target_os = "linux")]
+    pub cgroup: Option<cgroup::Cgroup>,
     /// The Windows root that runs the broker: layer folders, the parents topmost first, then the
     /// scratch. containerd's root mounts replace the spec's `windows.layerFolders`.
     #[cfg(windows)]
@@ -216,15 +240,15 @@ pub struct Ingress {
     pub udp: Vec<Cidr>,
 }
 
-/// The spec's limits that the VM backend applies, as its memory and CPUs; the userland broker has
-/// no cgroups.
+/// CPU and memory settings for VM sizing and host CPU enforcement.
 #[cfg(target_os = "linux")]
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Resources {
-    /// `linux.resources.memory.limit`, in bytes, if positive.
+    /// Positive memory limit in bytes, before adding the payload and guest kernel overhead.
     pub memory: Option<u64>,
-    /// `linux.resources.cpu`'s quota over its period (Linux's default, 100 ms, if unset), rounded
-    /// up, if both are positive.
+    /// Host `cpu.max` after applying the pod annotations and `unified` overrides.
+    pub cpu_max: Option<String>,
+    /// Requested vCPUs: quota divided by period, rounded up. None for unset or unlimited quota.
     pub cpus: Option<u32>,
 }
 
@@ -474,9 +498,9 @@ const SANDBOX_CPU_QUOTA: &str = "io.kubernetes.cri.sandbox-cpu-quota";
 #[cfg(target_os = "linux")]
 const SANDBOX_CPU_PERIOD: &str = "io.kubernetes.cri.sandbox-cpu-period";
 
-/// A CRI pod's totals if given, else the container's limits.
+/// Pod totals replace the pause container's limits. A unified CPU override applies last.
 #[cfg(target_os = "linux")]
-fn resources(spec: &Spec) -> Resources {
+fn resources(spec: &Spec) -> Result<Resources> {
     let annotation = |key| spec.annotations().as_ref()?.get(key)?.parse::<i64>().ok();
     let limits = spec
         .linux()
@@ -487,15 +511,46 @@ fn resources(spec: &Spec) -> Resources {
         .and_then(|limit| u64::try_from(limit).ok())
         .filter(|limit| *limit > 0);
     let cpu = limits.and_then(|limits| limits.cpu().as_ref());
-    let quota = annotation(SANDBOX_CPU_QUOTA).or_else(|| cpu?.quota());
-    let period = (annotation(SANDBOX_CPU_PERIOD).and_then(|period| u64::try_from(period).ok()))
+    let mut quota = annotation(SANDBOX_CPU_QUOTA)
+        .or_else(|| cpu?.quota())
+        .filter(|q| *q != 0);
+    let mut period = annotation(SANDBOX_CPU_PERIOD)
+        .and_then(|p| u64::try_from(p).ok())
         .or_else(|| cpu?.period())
-        .unwrap_or(DEFAULT_CPU_PERIOD);
-    let cpus = quota
-        .and_then(|quota| u64::try_from(quota).ok())
-        .filter(|quota| *quota > 0 && period > 0)
-        .map(|quota| u32::try_from(quota.div_ceil(period)).unwrap_or(u32::MAX));
-    Resources { memory, cpus }
+        .filter(|p| *p != 0);
+    // A quota-only `cpu.max` write preserves the period.
+    if let Some(value) = limits.and_then(|l| l.unified().as_ref()?.get("cpu.max")) {
+        let bad = || invalid(format!("invalid cpu.max: {value:?}"));
+        for line in value.lines() {
+            let mut fields = line.split_whitespace();
+            quota = Some(match fields.next().ok_or_else(bad)? {
+                "max" => -1,
+                q => q.parse::<i64>().ok().filter(|q| *q > 0).ok_or_else(bad)?,
+            });
+            if let Some(p) = fields.next() {
+                period = Some(p.parse::<u64>().ok().filter(|p| *p > 0).ok_or_else(bad)?);
+            }
+            if fields.next().is_some() {
+                return Err(bad());
+            }
+        }
+        if value.is_empty() {
+            return Err(bad());
+        }
+    }
+    let specified = quota.is_some() || period.is_some();
+    let period = period.unwrap_or(DEFAULT_CPU_PERIOD);
+    let quota = quota.filter(|q| *q > 0).and_then(|q| u64::try_from(q).ok());
+    let cpus = quota.map(|q| u32::try_from(q.div_ceil(period)).unwrap_or(u32::MAX));
+    let cpu_max = specified.then(|| {
+        let quota = quota.map_or_else(|| "max".into(), |q| q.to_string());
+        format!("{quota} {period}")
+    });
+    Ok(Resources {
+        memory,
+        cpu_max,
+        cpus,
+    })
 }
 
 /// The process that the guest service runs for `process`, with a terminal if `terminal`; and
@@ -621,7 +676,9 @@ pub fn plan(spec: &Spec) -> Result<Plan> {
         network,
         sysctl,
         #[cfg(target_os = "linux")]
-        resources: resources(spec),
+        resources: resources(spec)?,
+        #[cfg(target_os = "linux")]
+        cgroup: None,
         #[cfg(windows)]
         layers: layer_folders(spec)?,
     })
@@ -785,7 +842,7 @@ mod tests {
                 "linux": {"resources": value},
             }))
             .unwrap();
-            resources(&spec)
+            resources(&spec).unwrap()
         };
         let limited = serde_json::json!({
             "memory": {"limit": 1 << 30},
@@ -793,19 +850,21 @@ mod tests {
         });
         let expected = Resources {
             memory: Some(1 << 30),
+            cpu_max: Some("150000 100000".into()),
             cpus: Some(2),
         };
         assert_eq!(resources(limited), expected);
         // Linux's default period.
         let quota_only = serde_json::json!({"cpu": {"quota": 200_000, "cpus": "0-3"}});
         assert_eq!(resources(quota_only).cpus, Some(2));
-        for unlimited in [
-            serde_json::json!({}),
-            serde_json::json!({"memory": {"limit": -1}, "cpu": {"quota": -1, "period": 100_000}}),
-            serde_json::json!({"cpu": {"quota": 200_000, "period": 0}}),
-        ] {
-            assert_eq!(resources(unlimited), Resources::default());
-        }
+        assert_eq!(resources(serde_json::json!({})), Resources::default());
+        let unlimited = resources(serde_json::json!({"memory":{"limit":-1},"cpu":{"quota":-1}}));
+        assert_eq!(unlimited.cpus, None);
+        assert_eq!(unlimited.memory, None);
+        assert_eq!(
+            resources(serde_json::json!({"cpu":{"quota":200_000,"period":0}})).cpus,
+            Some(2)
+        );
         // A CRI pod's totals, in its sandbox's annotations, for its sandbox's VM.
         let mut spec: Spec = serde_json::from_value(serde_json::json!({
             "ociVersion": "1.2.0",
@@ -819,11 +878,12 @@ mod tests {
         .unwrap();
         let pod = Resources {
             memory: Some(3 << 30),
+            cpu_max: Some("250000 100000".into()),
             cpus: Some(3),
         };
-        assert_eq!(super::resources(&spec), pod);
+        assert_eq!(super::resources(&spec).unwrap(), pod);
         spec.set_annotations(None);
-        assert_eq!(super::resources(&spec).memory, Some(1 << 20));
+        assert_eq!(super::resources(&spec).unwrap().memory, Some(1 << 20));
     }
 
     #[test]

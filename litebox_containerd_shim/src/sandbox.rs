@@ -147,9 +147,8 @@ impl StateDir {
         self.roots.iter().try_for_each(|root| private_root(root))
     }
 
-    /// Takes the state directory of a `backend`'s broker, creating it if missing, and empties both
-    /// directories. Holding its lock is owning it: this fails if another daemon holds it (a
-    /// container with the same ID whose cancelled `Create` still runs, and cleans up after itself).
+    /// Locks the state directory before cleaning up an earlier use of the ID. A cancelled
+    /// `Create` may still hold the lock while its daemon cleans up.
     pub fn create(&mut self, backend: Backend) -> Result<()> {
         let failed =
             |error: io::Error| internal(format!("cannot create the state directory: {error}"));
@@ -170,6 +169,9 @@ impl StateDir {
         if !self.try_lock() {
             return Err(cleanup_pending());
         }
+        #[cfg(target_os = "linux")]
+        self.cleanup_cgroup()
+            .map_err(|err| internal(format!("cannot remove the previous cgroup: {err}")))?;
         if !self.unshare() {
             return Err(internal("cannot unmount an earlier container's VM share"));
         }
@@ -206,6 +208,17 @@ impl StateDir {
         self.unshare();
         let (archive, payload, temp) = (self.archive(), self.payload(), self.temp());
         self.remove_paths(&[archive, payload, temp, self.sockets.clone()]);
+    }
+
+    /// Returns whether the caller should run `poststop`. Otherwise `delete` retries cleanup first.
+    pub fn abort_create(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Err(err) = self.cleanup_cgroup() {
+            log::warn!("kept the state for cgroup cleanup: {err}");
+            return false;
+        }
+        self.remove();
+        matches!(self.path.try_exists(), Ok(false))
     }
 
     /// Removes both directories, but the state directory if its VM share stays mounted.
@@ -317,8 +330,18 @@ impl StateDir {
         Ok(directory)
     }
 
-    /// Removes [`Self::daemon_dir`], once its daemon ended.
+    /// Keeps [`Self::daemon_dir`] while it holds a cgroup recovery record.
     pub fn remove_daemon_dir(&self) {
+        #[cfg(target_os = "linux")]
+        if !self.checked_roots()
+            || self
+                .daemon_dir()
+                .join("cgroup")
+                .try_exists()
+                .unwrap_or(true)
+        {
+            return;
+        }
         self.remove_paths(&[self.daemon_dir()]);
     }
 
@@ -715,6 +738,7 @@ mod tests {
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).unwrap();
         let state = super::StateDir::at(root, "ns", super::ContainerId::new("c").unwrap());
         std::fs::create_dir_all(state.share()).unwrap();
+        assert!(state.cleanup_cgroup().is_err());
         state.clear();
         state.remove();
         assert!(state.share().is_dir());

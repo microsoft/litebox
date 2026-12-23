@@ -1746,6 +1746,18 @@ fn with_mount_privilege_a_pod_outlives_its_sandbox(backend: Backend) {
         spec["annotations"] = serde_json::json!({SANDBOX_ID: "c"});
         spec["hostname"] = "pod-server".into();
     });
+    let cgroup = test_cgroup(backend);
+    if let Some((path, _)) = &cgroup {
+        shim.configure(|spec| {
+            spec["linux"]["cgroupsPath"] = serde_json::json!(path.join("sandbox"));
+            spec["linux"]["resources"] = serde_json::json!({
+                "memory": {"limit":64<<20,"swap":64<<20}, "cpu":{"shares":2,"quota":100_000}
+            });
+            spec["annotations"]["io.kubernetes.cri.sandbox-memory"] = "536870912".into();
+            spec["annotations"]["io.kubernetes.cri.sandbox-cpu-quota"] = "200000".into();
+            spec["annotations"]["io.kubernetes.cri.sandbox-cpu-shares"] = "1024".into();
+        });
+    }
     let pid = shim.create().unwrap();
     shim.start("").unwrap();
     // `application` copies this spec. Only the sandbox sets the pod's hostname.
@@ -1780,6 +1792,18 @@ fn with_mount_privilege_a_pod_outlives_its_sandbox(backend: Backend) {
     };
     let running = shim.client.state(deadline(), &state).unwrap();
     assert_eq!(running.status.enum_value().unwrap(), Status::RUNNING);
+    if let Some((path, dir)) = &cgroup {
+        let membership = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+        assert_eq!(membership.trim(), format!("0::{}/sandbox", path.display()));
+        let read = |file: &str| std::fs::read_to_string(dir.join("sandbox").join(file)).unwrap();
+        assert_eq!(read("cpu.weight"), "100\n");
+        assert_eq!(read("cpu.max"), "200000 100000\n");
+        let max: u64 = read("memory.max").trim().parse().unwrap();
+        match backend {
+            Backend::Userland => assert_eq!(max, 512 << 20),
+            Backend::Vm | Backend::CloudHypervisor => assert!(max > (640 << 20)),
+        }
+    }
     let kill = KillRequest {
         id: "d".to_owned(),
         signal: 9,
@@ -1801,6 +1825,10 @@ fn with_mount_privilege_a_pod_outlives_its_sandbox(backend: Backend) {
     shim.client.delete(deadline(), &delete).unwrap();
     assert!(is_gone(pid));
     assert!(!shim.state_dir().exists());
+    if let Some((_, dir)) = cgroup {
+        assert!(!dir.join("sandbox").exists());
+        std::fs::remove_dir(dir).unwrap();
+    }
     std::fs::remove_dir_all(shim.dir.path().join("shim")).unwrap();
     shim.shutdown();
     wait_until("the daemon did not exit", || {
@@ -2151,6 +2179,183 @@ fn with_litebox_user_the_vm_runs_as_that_user(backend: Backend) {
         assert_eq!(ids("Groups:"), expected, "{pid}");
     }
     shim.kill_and_finish(vmm);
+}
+
+fn test_cgroup(backend: Backend) -> Option<(PathBuf, PathBuf)> {
+    let Some(parent) = std::env::var_os("LITEBOX_TEST_CGROUP") else {
+        eprintln!("skipped: LITEBOX_TEST_CGROUP is unset");
+        return None;
+    };
+    let tid = rustix::thread::gettid().as_raw_pid();
+    let path = Path::new(&parent).join(format!("{backend:?}-{tid}"));
+    let dir = Path::new("/sys/fs/cgroup").join(path.strip_prefix("/").unwrap());
+    Some((path, dir))
+}
+
+#[test]
+#[ignore = "needs a delegated cgroup"]
+fn as_root_the_daemon_can_run_in_the_parent_cgroup() {
+    let Some((path, dir)) = test_cgroup(Backend::Userland) else {
+        return;
+    };
+    for (resources, controllers, kind) in [
+        (serde_json::json!({}), "", "domain"),
+        (
+            serde_json::json!({"pids":{"limit":512}}),
+            "pids",
+            "threaded",
+        ),
+    ] {
+        let mut shim = Shim::launch(Backend::Userland, &process(&["guest", "exit", "0"]));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("cgroup.procs"), shim.daemon.id().to_string()).unwrap();
+        shim.configure(|spec| {
+            spec["linux"]["cgroupsPath"] = serde_json::json!(path.join("leaf"));
+            spec["linux"]["resources"] = resources;
+        });
+        shim.create().unwrap();
+        let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap();
+        assert_eq!(read("cgroup.subtree_control").trim(), controllers);
+        assert_eq!(read("leaf/cgroup.type").trim(), kind);
+        // Outside the guardian's process tree. Threaded leaves lack cgroup.kill.
+        let mut extra = Command::new("sleep").arg("1000").spawn().unwrap();
+        std::fs::write(dir.join("leaf/cgroup.procs"), extra.id().to_string()).unwrap();
+        shim.daemon.kill().unwrap();
+        shim.daemon.wait().unwrap();
+        assert_eq!(shim.delete_action(), 137);
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&extra.wait().unwrap()),
+            Some(9)
+        );
+        std::fs::remove_dir(&dir).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "needs a delegated cgroup"]
+fn as_root_only_the_cgroup_leaf_is_exclusive() {
+    let Some((path, dir)) = test_cgroup(Backend::Userland) else {
+        return;
+    };
+    let mut shim = Shim::launch(Backend::Userland, &process(&["guest", "exit", "0"]));
+    // Another Create has made the parent but has not yet enabled its controllers.
+    std::fs::create_dir(&dir).unwrap();
+    shim.configure(|spec| {
+        spec["linux"]["cgroupsPath"] = serde_json::json!(path.join("leaf"));
+        spec["annotations"] = serde_json::json!({"io.kubernetes.cri.sandbox-memory":"0"});
+        spec["linux"]["resources"] = serde_json::json!({
+            "memory":{"limit":64<<20,"swap":64<<20}, "pids":{},
+            "cpu":{"period":200_000}, "unified":{"cpu.max":"50000"}
+        });
+    });
+    let pid = shim.create().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.join("leaf/cpu.max")).unwrap(),
+        "50000 200000\n"
+    );
+    let child = dir.join("leaf/busy");
+    std::fs::create_dir(&child).unwrap();
+    assert!(shim.delete("").is_err());
+    std::fs::remove_dir(child).unwrap();
+    shim.finish(pid);
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+#[ignore = "needs a delegated cgroup"]
+fn as_root_cgroup_conflicts_are_checked_after_unified_overrides() {
+    let Some((path, dir)) = test_cgroup(Backend::Userland) else {
+        return;
+    };
+    let mut shim = Shim::launch(Backend::Userland, &process(&["guest", "exit", "0"]));
+    shim.configure(|spec| {
+        spec["linux"]["cgroupsPath"] = serde_json::json!(path);
+        spec["linux"]["resources"] = serde_json::json!({
+            "cpu":{"shares":1024}, "memory":{"limit":256<<20,"swap":256<<20},
+            "unified":{"cpu.idle":"1","cpu.weight":"100","memory.max":"128M"}
+        });
+    });
+    assert_eq!(code(&shim.create().unwrap_err()), Code::INVALID_ARGUMENT);
+    shim.configure(|spec| {
+        spec["linux"]["resources"]["unified"]
+            .as_object_mut()
+            .unwrap()
+            .remove("cpu.weight");
+    });
+    let pid = shim.create().unwrap();
+    let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+    assert_eq!(read("cpu.idle"), "1\n");
+    assert_eq!(read("memory.max"), "134217728\n");
+    if dir.join("memory.swap.max").exists() {
+        assert_eq!(read("memory.swap.max"), "0\n");
+    }
+    shim.finish(pid);
+}
+
+#[test]
+#[ignore = "needs a delegated cgroup"]
+fn as_root_failed_create_defers_poststop_until_the_cgroup_is_removed() {
+    let Some((path, dir)) = test_cgroup(Backend::Userland) else {
+        return;
+    };
+    let mut shim = Shim::launch(Backend::Userland, &process(&["guest", "exit", "0"]));
+    let child = dir.join("busy");
+    let fail = script(&shim, "fail", "mkdir \"$1\"; exit 1");
+    let hook = script(
+        &shim,
+        "hook",
+        "if test -d \"$1\"; then echo early; else echo poststop; fi >> \"$2\"",
+    );
+    shim.configure(|spec| {
+        spec["linux"]["cgroupsPath"] = serde_json::json!(path);
+        spec["hooks"] = serde_json::json!({
+            "createRuntime": [{"path": fail, "args": ["fail", child]}],
+            "poststop": [{"path": hook, "args": ["hook", dir, shim.path("order")]}],
+        });
+    });
+    assert!(shim.create().is_err());
+    assert!(!Path::new(&shim.path("order")).exists());
+    shim.daemon.kill().unwrap();
+    shim.daemon.wait().unwrap();
+    std::fs::remove_dir(child).unwrap();
+    assert_eq!(shim.delete_action(), 137);
+    assert_eq!(shim.output("order"), "poststop\n");
+}
+
+#[test]
+#[ignore = "needs a delegated cgroup and mount privilege"]
+fn as_root_a_deleted_sandbox_s_cgroup_cleanup_can_be_retried() {
+    let Some((path, dir)) = test_cgroup(Backend::Userland) else {
+        return;
+    };
+    let mut shim = Shim::launch(Backend::Userland, &process(&["guest", "root", "wait"]));
+    shim.configure(|spec| {
+        spec["annotations"] = serde_json::json!({SANDBOX_ID: "c"});
+        spec["linux"]["cgroupsPath"] = serde_json::json!(path);
+    });
+    shim.create().unwrap();
+    shim.start("").unwrap();
+    let bundle = application(&shim, "d", &["guest", "exit", "0"]);
+    let create = CreateTaskRequest {
+        id: "d".to_owned(),
+        bundle: bundle.to_str().unwrap().to_owned(),
+        ..Default::default()
+    };
+    shim.client.create(deadline(), &create).unwrap();
+    shim.kill("", 9, false).unwrap();
+    assert_eq!(shim.wait(""), 137);
+    shim.delete("").unwrap();
+    let child = dir.join("busy");
+    std::fs::create_dir(&child).unwrap();
+    shim.daemon.kill().unwrap();
+    shim.daemon.wait().unwrap();
+    shim.bundle = bundle;
+    let delete = || shim.delete_action_command_of("d").output().unwrap();
+    assert!(!delete().status.success());
+    std::fs::remove_dir(child).unwrap();
+    assert!(delete().status.success());
+    assert!(!dir.exists());
+    assert!(!shim.state_dir().exists());
 }
 
 fn as_root_the_broker_joins_or_creates_the_container_s_network_namespace(backend: Backend) {
@@ -2977,8 +3182,10 @@ fn a_container_with_a_small_memory_limit_runs(backend: Backend) {
 fn qemu_takes_the_cpu_quota_and_prefers_kvm() {
     let mut shim = Shim::launch(Backend::Vm, &process(&["guest", "exit", "0"]));
     shim.configure(|spec| {
-        spec["linux"]["resources"] =
-            serde_json::json!({"cpu": {"quota": 200_000, "period": 100_000}});
+        spec["linux"]["resources"] = serde_json::json!({
+            "cpu": {"quota": 50_000, "period": 200_000},
+            "unified": {"cpu.max": "200000 100000"}
+        });
     });
     let qemu = shim.create().unwrap();
     let command_line = std::fs::read(format!("/proc/{qemu}/cmdline")).unwrap();
@@ -3235,6 +3442,11 @@ fn refused_or_unsupported_specs_and_annotations_fail_create(backend: Backend) {
         (
             "annotations",
             serde_json::json!({"io.litebox.egress.udp": "10.0.0.1/8:53"}),
+            Code::INVALID_ARGUMENT,
+        ),
+        (
+            "linux",
+            serde_json::json!({"cgroupsPath": "/a/../b"}),
             Code::INVALID_ARGUMENT,
         ),
         // No path holds a NUL.
