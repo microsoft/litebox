@@ -25,8 +25,9 @@ use litebox_broker_core::{
 };
 use litebox_broker_host::in_process::InProcessBrokerSetup;
 use litebox_broker_local::BrokerLocal;
+use litebox_broker_protocol::fd::GuestFd;
 use litebox_broker_protocol::fs::{
-    FileAccessMode, FileOpenFlags, FileTimeUpdate, FileTimestamp, FileUser, SetFileTimes,
+    FileAccessMode, FileTimeUpdate, FileTimestamp, FileUser, SetFileTimes,
 };
 use litebox_broker_protocol::shared_buffer::SHARED_BUFFER_POOL_SIZE;
 use litebox_broker_transport::shared_memory::HeapSharedMemory;
@@ -161,34 +162,33 @@ fn filesystem_loader_runs_linked_static_macho() {
     set_guest_abi(GuestAbi::Darwin);
     let executable = image();
     let plan = MachoParsedFile::parse(&executable).unwrap();
-    let mut builder = builder(executable.clone(), Arc::new(FixedRandomProvider));
+    let builder = builder(executable.clone(), Arc::new(FixedRandomProvider));
     // Executable descriptors must not consume or close inherited guest FDs.
-    let fd = builder
+    let mut context = litebox::fs::Context::new();
+    context.set_acting_user(FileUser::ROOT);
+    builder
         .litebox()
-        .open_file(
-            &litebox::fs::Context::new(),
-            None,
+        .set_path_times(
+            &context,
+            litebox::fs::DirectoryAnchor::None,
             "/bin/main",
-            FileAccessMode::ReadOnly,
-            FileOpenFlags::NONE,
-            FileMode::empty(),
+            SetFileTimes {
+                access: FileTimeUpdate::Set(FileTimestamp {
+                    seconds: -123,
+                    nanoseconds: 999_999_999,
+                }),
+                modify: FileTimeUpdate::Set(FileTimestamp {
+                    seconds: 456,
+                    nanoseconds: 123_456_789,
+                }),
+            },
+            true,
         )
         .unwrap();
-    fd.set_times(
-        FileUser::ROOT,
-        &SetFileTimes {
-            access: FileTimeUpdate::Set(FileTimestamp {
-                seconds: -123,
-                nanoseconds: 999_999_999,
-            }),
-            modify: FileTimeUpdate::Set(FileTimestamp {
-                seconds: 456,
-                nanoseconds: 123_456_789,
-            }),
-        },
-    )
-    .unwrap();
-    assert_eq!(builder.inherit_file(fd), Ok(0));
+    assert_eq!(
+        builder.inherit_file("/bin/main", FileAccessMode::ReadOnly),
+        Ok(0)
+    );
     let shim = builder.build();
     let global = Arc::downgrade(&shim.global);
     let argv = vec![CString::new("not-the-executable-path").unwrap()];
@@ -201,8 +201,8 @@ fn filesystem_loader_runs_linked_static_macho() {
         .load_program(TaskParams::default(), "/bin/main", argv, envp)
         .unwrap();
     let task = &program.entrypoints.task;
-    assert!(task.files.typed_fd(0).is_ok());
-    assert!(matches!(task.files.typed_fd(1), Err(Errno::EBADF)));
+    assert!(task.fd_stat(GuestFd(0)).is_ok());
+    assert_eq!(task.fd_stat(GuestFd(1)), Err(Errno::EBADF));
     let mut file_stat = Stat64::default();
     let stat_ptr = UserPtrMut::from_usize(core::ptr::from_mut(&mut file_stat) as usize);
     task.sys_fstat64(0, stat_ptr).unwrap();

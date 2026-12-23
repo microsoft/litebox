@@ -6,9 +6,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 use litebox_broker_protocol::ObjectHandle;
-use litebox_broker_protocol::fs::{
-    FileAccessMode, FileOpenFlags, FileStatusFlags, SetStatusFlagsRequest,
-};
+use litebox_broker_protocol::fs::{FileAccessMode, FileOpenFlags, FileStatusFlags};
 use litebox_broker_protocol::readiness::ReadinessFlags;
 use litebox_broker_protocol::readiness_queue::{
     ReadinessQueueEntryFlags, ReadinessQueueError, ReadinessQueueInterest, ReadyEvent,
@@ -409,11 +407,11 @@ fn queue_status_flags_are_shared() {
         })
     );
     child
-        .set_status_flags(SetStatusFlagsRequest {
-            handle: child_queue,
-            mask: FileOpenFlags::NONBLOCKING,
-            flags: FileOpenFlags::NONBLOCKING,
-        })
+        .set_status_flags(
+            child_queue,
+            FileOpenFlags::NONBLOCKING,
+            FileOpenFlags::NONBLOCKING,
+        )
         .unwrap();
     assert_eq!(
         parent.get_status_flags(queue).unwrap().flags,

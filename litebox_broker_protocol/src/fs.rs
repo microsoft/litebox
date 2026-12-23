@@ -349,7 +349,7 @@ impl FileMode {
 /// assignments.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct FileOpenFlags(u16);
+pub struct FileOpenFlags(u32);
 
 impl FileOpenFlags {
     /// No open flags.
@@ -379,6 +379,19 @@ impl FileOpenFlags {
     /// Permit an fd open to check write permissions on a directory, as NT does for handles
     /// that can modify the directory or its children. Does not permit byte writes to it.
     pub const ALLOW_DIRECTORY_WRITE: Self = Self(1 << 11);
+    /// The opener's path is not a guest-visible name (for example, runner-provided stdio).
+    pub const HIDE_PATH: Self = Self(1 << 15);
+    /// Record asynchronous I/O intent without delivering SIGIO.
+    pub const ASYNC: Self = Self(1 << 16);
+    /// Record synchronous write intent without changing write durability.
+    pub const SYNC: Self = Self(1 << 12);
+    /// Record synchronous data write intent without changing write durability.
+    pub const DATA_SYNC: Self = Self(1 << 13);
+    /// Record uncached I/O intent without changing the backing object's caching policy.
+    pub const NO_CACHE: Self = Self(1 << 14);
+    /// Status flags recorded without changing I/O behavior.
+    pub const ADVISORY_STATUS: Self =
+        Self(Self::ASYNC.0 | Self::SYNC.0 | Self::DATA_SYNC.0 | Self::NO_CACHE.0);
     /// Every open flag this protocol version defines.
     pub const SUPPORTED: Self = Self(
         Self::CREATE.0
@@ -392,14 +405,16 @@ impl FileOpenFlags {
             | Self::APPEND.0
             | Self::PATH.0
             | Self::REGULAR.0
-            | Self::ALLOW_DIRECTORY_WRITE.0,
+            | Self::ALLOW_DIRECTORY_WRITE.0
+            | Self::HIDE_PATH.0
+            | Self::ADVISORY_STATUS.0,
     );
-    /// Status flags that [`SetStatusFlagsRequest`] can change after open.
-    pub const STATUS: Self = Self(Self::NONBLOCKING.0 | Self::APPEND.0);
+    /// Status flags that can change after open.
+    pub const STATUS: Self = Self(Self::NONBLOCKING.0 | Self::APPEND.0 | Self::ADVISORY_STATUS.0);
 
     /// Creates flags when every bit is defined by this protocol version.
     #[must_use]
-    pub const fn from_bits(bits: u16) -> Option<Self> {
+    pub const fn from_bits(bits: u32) -> Option<Self> {
         if bits & !Self::SUPPORTED.0 == 0 {
             Some(Self(bits))
         } else {
@@ -409,7 +424,7 @@ impl FileOpenFlags {
 
     /// Returns the stable protocol bits.
     #[must_use]
-    pub const fn bits(self) -> u16 {
+    pub const fn bits(self) -> u32 {
         self.0
     }
 
@@ -442,19 +457,6 @@ wire_struct! {
         pub access: FileAccessMode,
         /// Status flags within [`FileOpenFlags::STATUS`], plus [`FileOpenFlags::PATH`] for an object
         /// opened only for path-based operations.
-        pub flags: FileOpenFlags,
-    }
-}
-
-wire_struct! {
-    /// Changes status flags of an open object, which every reference to the object shares.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct SetStatusFlagsRequest {
-        /// Broker object handle.
-        pub handle: ObjectHandle,
-        /// Status flags to change, within [`FileOpenFlags::STATUS`].
-        pub mask: FileOpenFlags,
-        /// New values of the flags in `mask`; flags outside `mask` are ignored.
         pub flags: FileOpenFlags,
     }
 }
@@ -731,9 +733,11 @@ wire_struct! {
     /// name of the directory it was opened relative to. A removed directory fails with
     /// [`FileError::NoSuchFileOrDirectory`].
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct HandleFilePathRequest {
-        /// Broker-owned file handle.
-        pub handle: ObjectHandle,
+    pub struct FdPathRequest {
+        /// Descriptor in the caller's table.
+        pub fd: GuestFd,
+        /// Require a directory, as when resolving relative paths for openat.
+        pub directory: bool,
         /// Shared-buffer region the broker writes the absolute path to.
         pub buffer: SharedBufferSequence,
     }

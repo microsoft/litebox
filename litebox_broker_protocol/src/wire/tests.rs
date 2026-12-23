@@ -8,19 +8,19 @@ use crate::error::ErrorCode;
 use crate::fd::{
     DirectoryReadMode, DupTarget, EpollControl, FdCreate, FdFileOperation, FdIoMode, FdIoTarget,
     FdOperation, FdRequest, FdResponse, FdSocketAddress, FdSocketOperation, FdSocketQuery,
-    FdSocketSetting, FileAttributeOperation, FileTarget, GuestFd, IoTarget, PidfdWaitTarget,
-    SignalMaskOperation, SocketBuffer, SocketDestination, SocketReceive, SocketSend, SocketTarget,
+    FdSocketSetting, FileAttributeOperation, FileTarget, GuestFd, IoTarget, MappingTarget,
+    PidfdWaitTarget, SignalMaskOperation, SocketBuffer, SocketDestination, SocketReceive,
+    SocketSend, SocketTarget,
 };
 use crate::fs::{
-    ChmodFileRequest, ChownFileRequest, DirectoryRecordBudget, FileAccessMode, FileError,
-    FileLockOperation, FileMode, FileNodeInfo, FileOpenFlags, FilePathResponse, FileSeekWhence,
-    FileStatus, FileStatusFlags, FileTimeUpdate, FileTimestamp, FileTimestamps, FileType, FileUser,
-    HandleFilePathRequest, HandleFileStatusRequest, MapFileResponse, MountFileRequest,
-    MountOperation, OpenFileRequest, OpenFileResponse, PathAnchor, PathFileStatusRequest,
-    ReadDirectoryResponse, ReadFileRequest, ReadFileResponse, ReadLinkFileRequest,
-    RenameFileRequest, RmdirFileRequest, SeekFileRequest, SeekFileResponse, SetFileTimes,
-    SetStatusFlagsRequest, SetTimesFileRequest, SymlinkFileRequest, UnlinkFileRequest,
-    WriteFileRequest, WriteFileResponse,
+    ChmodFileRequest, ChownFileRequest, DirectoryRecordBudget, FdPathRequest, FileAccessMode,
+    FileError, FileLockOperation, FileMode, FileNodeInfo, FileOpenFlags, FilePathResponse,
+    FileSeekWhence, FileStatus, FileStatusFlags, FileTimeUpdate, FileTimestamp, FileTimestamps,
+    FileType, FileUser, HandleFileStatusRequest, MapFileResponse, MountFileRequest, MountOperation,
+    OpenFileRequest, OpenFileResponse, PathAnchor, PathFileStatusRequest, ReadDirectoryResponse,
+    ReadFileRequest, ReadFileResponse, ReadLinkFileRequest, RenameFileRequest, RmdirFileRequest,
+    SeekFileRequest, SeekFileResponse, SetFileTimes, SetTimesFileRequest, SymlinkFileRequest,
+    UnlinkFileRequest, WriteFileRequest, WriteFileResponse,
 };
 use crate::key::{
     AddKeyRequest, ComputeKeyRequest, EndorsementFraming, JoinSessionKeyringRequest, KeyError,
@@ -189,12 +189,6 @@ fn request_codec_round_trips_all_variants() {
         BrokerOperation::Thread(ThreadRequest::Exit(thread_id(17))),
         BrokerOperation::CloseObject(handle),
         BrokerOperation::CheckReadiness(handle),
-        BrokerOperation::GetStatusFlags(handle),
-        BrokerOperation::SetStatusFlags(SetStatusFlagsRequest {
-            handle,
-            mask: FileOpenFlags::STATUS,
-            flags: FileOpenFlags::APPEND,
-        }),
         fd(FdOperation::Create {
             object: FdCreate::Event {
                 initial_count: 7,
@@ -234,6 +228,15 @@ fn request_codec_round_trips_all_variants() {
             },
             buffer: sequence(2, 32),
             mode: FdIoMode::Read,
+            more: false,
+        }),
+        fd(FdOperation::Io {
+            file: FdIoTarget::Number {
+                fd: GuestFd(3),
+                offset: Some(0)
+            },
+            buffer: sequence(2, 32),
+            mode: FdIoMode::Map(MappingTarget::InspectRegular),
             more: false,
         }),
         fd(FdOperation::Io {
@@ -284,7 +287,8 @@ fn request_codec_round_trips_all_variants() {
         fd(FdOperation::SetStatus {
             fd: GuestFd(3),
             mask: FileOpenFlags::STATUS,
-            flags: FileOpenFlags::APPEND
+            flags: FileOpenFlags::APPEND,
+            vnode_only: true,
         }),
         fd(FdOperation::SignalMask {
             file: FdIoTarget::Number {
@@ -434,6 +438,10 @@ fn request_codec_round_trips_all_variants() {
         fd(FdOperation::File {
             fd: GuestFd(7),
             operation: FdFileOperation::Sync { data_only: true }
+        }),
+        fd(FdOperation::File {
+            fd: GuestFd(3),
+            operation: FdFileOperation::ReadableBytes
         }),
         fd(FdOperation::File {
             fd: GuestFd(7),
@@ -586,8 +594,9 @@ fn request_codec_round_trips_all_variants() {
             path_length: 9,
             user: FileUser { user: 2, group: 3 },
         })),
-        BrokerOperation::File(FileRequest::HandlePath(HandleFilePathRequest {
-            handle,
+        BrokerOperation::File(FileRequest::FdPath(FdPathRequest {
+            fd: GuestFd(3),
+            directory: true,
             buffer: sequence(13, 256),
         })),
         fd(FdOperation::File {
@@ -1294,15 +1303,20 @@ fn response_codec_round_trips_all_variants() {
         BrokerResult::ObjectClosed,
         BrokerResult::Readiness(ReadinessFlags::READ),
         BrokerResult::Readiness(ReadinessFlags::WRITE),
-        BrokerResult::StatusFlags(FileStatusFlags {
-            access: FileAccessMode::WriteOnly,
-            flags: FileOpenFlags::NONBLOCKING | FileOpenFlags::APPEND,
+        BrokerResult::Fd(FdResponse::Closed {
+            retired: Some(handle)
         }),
-        BrokerResult::StatusFlags(FileStatusFlags {
-            access: FileAccessMode::ReadOnly,
-            flags: FileOpenFlags::PATH
+        BrokerResult::Fd(FdResponse::FileRead {
+            count: 32,
+            object: handle,
+            more: false,
+            size: Some(4096)
         }),
-        BrokerResult::StatusFlagsSet,
+        BrokerResult::Fd(FdResponse::ReadableBytes(16)),
+        BrokerResult::Fd(FdResponse::Duplicated {
+            fd: GuestFd(3),
+            retired: None
+        }),
         BrokerResult::Fd(FdResponse::Timer(TimerSpec {
             value_ns: 5,
             interval_ns: u64::MAX
@@ -1543,7 +1557,8 @@ fn response_codec_round_trips_all_variants() {
         BrokerResult::File(FileResponse::GetCwd(FilePathResponse { length: 1 })),
         BrokerResult::File(FileResponse::Rmdir),
         BrokerResult::File(FileResponse::ReadLink(FilePathResponse { length: 31 })),
-        BrokerResult::File(FileResponse::HandlePath(FilePathResponse { length: 41 })),
+        BrokerResult::File(FileResponse::FdPath(Some(FilePathResponse { length: 41 }))),
+        BrokerResult::File(FileResponse::FdPath(None)),
         BrokerResult::File(FileResponse::SetProcessExecutable),
         BrokerResult::Fd(FdResponse::Mapping(MapFileResponse {
             memory: SharedMemoryId((7 << 64) | 9),
@@ -2010,19 +2025,7 @@ fn decode_rejects_malformed_request_frames() {
         decode_request(&truncated_process_group_set[..truncated_process_group_set.len() - 1]),
         Err(WireError::TruncatedFrame)
     );
-    let mut unknown_status_flag = encode_request(&BrokerRequest {
-        request_id: TEST_REQUEST_ID,
-        operation: BrokerOperation::SetStatusFlags(SetStatusFlagsRequest {
-            handle: ObjectHandle(13),
-            mask: FileOpenFlags::NONBLOCKING,
-            flags: FileOpenFlags::NONE,
-        }),
-    });
-    *unknown_status_flag.last_mut().unwrap() = 0xff;
-    assert_eq!(
-        decode_request(&unknown_status_flag),
-        Err(WireError::InvalidTag)
-    );
+
     let mut unknown_thread_request = encode_request(&BrokerRequest {
         request_id: TEST_REQUEST_ID,
         operation: BrokerOperation::Thread(ThreadRequest::Create(CloneIo::SHARE)),
@@ -2325,14 +2328,17 @@ fn decode_rejects_malformed_fs_request_frames() {
     let mut unknown_access = open.clone();
     unknown_access[29] = 0xff;
     assert_eq!(decode_request(&unknown_access), Err(WireError::InvalidTag));
+    // Pin the field offsets so a layout change cannot retarget the corruptions below.
+    assert_eq!(open[30..34], FileOpenFlags::CREATE.bits().to_le_bytes());
+    assert_eq!(open[34..36], 0o640u16.to_le_bytes());
     let mut unsupported_flags = open.clone();
-    unsupported_flags[30..32].copy_from_slice(&(1u16 << 15).to_le_bytes());
+    unsupported_flags[30..34].copy_from_slice(&(1u32 << 31).to_le_bytes());
     assert_eq!(
         decode_request(&unsupported_flags),
         Err(WireError::InvalidTag)
     );
     let mut unsupported_mode = open.clone();
-    unsupported_mode[32..34].copy_from_slice(&0o10000u16.to_le_bytes());
+    unsupported_mode[34..36].copy_from_slice(&0o10000u16.to_le_bytes());
     assert_eq!(
         decode_request(&unsupported_mode),
         Err(WireError::InvalidTag)

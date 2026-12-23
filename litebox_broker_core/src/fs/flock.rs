@@ -216,7 +216,11 @@ mod tests {
         assert_eq!(
             second.initial_task().unwrap().fd_status(
                 writer,
-                Some((FileOpenFlags::NONBLOCKING, FileOpenFlags::NONBLOCKING))
+                Some((
+                    FileOpenFlags::NONBLOCKING,
+                    FileOpenFlags::NONBLOCKING,
+                    false
+                ))
             ),
             Ok(FdResponse::Done)
         );
@@ -252,7 +256,7 @@ mod tests {
         assert_eq!(lock(&first, file, Exclusive), Ok(Ok(())));
         let first = first.initial_task().unwrap();
         let second = second.initial_task().unwrap();
-        let duplicate = first
+        let (duplicate, _) = first
             .duplicate_fd(file, litebox_broker_protocol::fd::DupTarget::Lowest, false)
             .unwrap();
         let inherited = first

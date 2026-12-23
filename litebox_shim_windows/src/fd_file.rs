@@ -47,7 +47,7 @@ impl<P: ShimPlatform> FdFile<P> {
             target: DupTarget::AtLeast(GuestFd(0)),
             cloexec,
         })? {
-            FdResponse::Installed { first, .. } => Ok(Self::from_open(self.litebox.clone(), first)),
+            FdResponse::Duplicated { fd, .. } => Ok(Self::from_open(self.litebox.clone(), fd)),
             _ => Err(ErrorCode::Internal),
         }
     }

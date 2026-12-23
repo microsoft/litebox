@@ -5,7 +5,6 @@
 
 use crate::{
     GlobalState, GuestThread, MacosShimEntrypoints, Process, ShimPlatform, Task, ThreadState,
-    syscalls::file::FilesState,
 };
 use alloc::{boxed::Box, sync::Arc};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -20,11 +19,10 @@ pub(crate) const TASK_THREADMAX: u32 = 4096;
 impl<P: ShimPlatform> Task<P> {
     pub(crate) fn new_main(
         global: Arc<GlobalState<P>>,
-        files: Arc<FilesState<P>>,
         params: TaskParams,
         process: Process<P>,
     ) -> Self {
-        Self::new_thread(global, files, params, process, None)
+        Self::new_thread(global, params, process, None)
             .expect("the first thread is below task_threadmax")
     }
 
@@ -32,7 +30,6 @@ impl<P: ShimPlatform> Task<P> {
     pub(crate) fn try_new_sibling(&self, tsd_base: usize) -> Option<Self> {
         let task = Self::new_thread(
             Arc::clone(&self.global),
-            Arc::clone(&self.files),
             self.params,
             self.process.clone(),
             Some(&self.thread.guest),
@@ -54,7 +51,6 @@ impl<P: ShimPlatform> Task<P> {
     /// `None` creates the process's first thread.
     fn new_thread(
         global: Arc<GlobalState<P>>,
-        files: Arc<FilesState<P>>,
         params: TaskParams,
         process: Process<P>,
         creator: Option<&GuestThread<P>>,
@@ -104,7 +100,6 @@ impl<P: ShimPlatform> Task<P> {
         };
         Some(Self {
             global,
-            files,
             params,
             process,
             thread,

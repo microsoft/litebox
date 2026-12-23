@@ -91,7 +91,7 @@ fn active_requests_operate_timers() {
     assert_eq!(u64::from_ne_bytes(bytes), 1);
     assert!(matches!(
         request(FdOperation::Close(fd)),
-        BrokerResult::Fd(FdResponse::Done)
+        BrokerResult::Fd(FdResponse::Closed { retired: Some(_) })
     ));
     assert_eq!(clock.alarm_count(), 0);
 }

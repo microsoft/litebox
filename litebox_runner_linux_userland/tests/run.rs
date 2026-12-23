@@ -1813,7 +1813,7 @@ fn run_test_broker_connection(
                                         )
                                     },
                                     |response| {
-                                        if closing_non_file && matches!(response.result, BrokerResult::Fd(FdResponse::Done)) {
+                                        if closing_non_file && matches!(response.result, BrokerResult::Fd(FdResponse::Closed { .. })) {
                                             close_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                         }
                                         lane.send_response(response)

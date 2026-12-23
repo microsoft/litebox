@@ -353,7 +353,7 @@ fn run_fake_runner(args: &[OsString]) {
         assert_eq!(source.ip().octets(), [192, 0, 2, 9]);
         assert!(matches!(
             fd_request(FdOperation::Close(tcp)),
-            FdResponse::Done
+            FdResponse::Closed { retired: Some(_) }
         ));
 
         let udp = create(SocketType::Datagram, IpProtocol::Udp);
@@ -421,7 +421,7 @@ fn run_fake_runner(args: &[OsString]) {
         );
         assert!(matches!(
             fd_request(FdOperation::Close(udp)),
-            FdResponse::Done
+            FdResponse::Closed { retired: Some(_) }
         ));
         return;
     }

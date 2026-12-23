@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! Linux guest descriptor-table operations. Other object clients use handles directly.
+//! Guest descriptor-table operations.
 
 use core::net::SocketAddrV4;
 use core::num::TryFromIntError;
@@ -304,6 +304,8 @@ wire_enum! {
         Chdir(FileUser),
         Sync { data_only: bool },
         RecordLock,
+        /// Sample the bytes from the shared cursor to EOF on a regular file, or size on a directory.
+        ReadableBytes,
     }
 }
 
@@ -329,6 +331,17 @@ wire_enum! {
 }
 
 wire_enum! {
+    /// Selects the open file for a private mapping.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum MappingTarget {
+        Current,
+        Expected(ObjectHandle),
+        /// Require a regular file before reading and return its size with the data.
+        InspectRegular,
+    }
+}
+
+wire_enum! {
     /// How to interpret an fd transfer buffer.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum FdIoMode {
@@ -344,7 +357,7 @@ wire_enum! {
         /// A transfer out of a regular file, for sendfile.
         Sendfile { out: GuestFd },
         /// Load bytes for a private file mapping, optionally checking the open file's identity.
-        Map { expected: Option<ObjectHandle> },
+        Map(MappingTarget),
         /// Resolve and validate an fd, without transferring data for an empty iovec array.
         EmptyVector { write: bool },
         /// One filesystem transfer. The caller keeps the fd open to retry by number.
@@ -600,7 +613,8 @@ wire_enum! {
         GetStatus(GuestFd),
         /// Changes flags in `mask` (within [`FileOpenFlags::STATUS`]) to their values in
         /// `flags`.
-        SetStatus { fd: GuestFd, mask: FileOpenFlags, flags: FileOpenFlags },
+        /// `vnode_only` requires a regular file or directory on the same lookup as the update.
+        SetStatus { fd: GuestFd, mask: FileOpenFlags, flags: FileOpenFlags, vnode_only: bool },
         TimerGet(GuestFd),
         TimerSet { fd: GuestFd, setting: TimerSetting },
         /// Returns the resulting mask.
@@ -655,6 +669,10 @@ wire_enum! {
     pub enum FdResponse {
         /// `installed` is a copyout rollback token (zero if no rollback is possible).
         Installed { first: GuestFd, second: Option<GuestFd>, peer: Option<FdPeer>, installed: u64 },
+        /// An fd was closed. `retired` identifies an open file that has no remaining descriptors.
+        Closed { retired: Option<ObjectHandle> },
+        /// A duplicate was installed or validated. `retired` identifies the replaced file, if it no longer has descriptors.
+        Duplicated { fd: GuestFd, retired: Option<ObjectHandle> },
         Cloexec(bool),
         /// The process (or, for `PidfdWait`, a matching child) is missing. Only creation can
         /// report that the requested ID belongs to a thread rather than a process.
@@ -679,6 +697,7 @@ wire_enum! {
         /// waiting for readiness.
         Continue { retry: u64, transferred: u32 },
         Offset(u64),
+        ReadableBytes(u64),
         Directory(ReadDirectoryResponse),
         Mapping(MapFileResponse),
         Terminal(TerminalResponse),
@@ -721,8 +740,8 @@ wire_enum! {
         ContinueDiscarded { retry: u64, transferred: u32 },
         /// The shim's flock retry must still refer to the open file that was blocked.
         LockBlocked(ObjectHandle),
-        /// File data with the identity to check on a succeeding read window or when mapping.
-        FileRead { count: u32, object: ObjectHandle, more: bool },
+        /// File data with the identity to check on a succeeding window, and the size for an inspection.
+        FileRead { count: u32, object: ObjectHandle, more: bool, size: Option<u64> },
         /// The broker consumed only a prefix of a staged filesystem write window.
         WriteRemainder { retry: u64, transferred: u32 },
         /// The descriptor is reserved but not installed.

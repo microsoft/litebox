@@ -23,7 +23,7 @@ use crate::UserPtrMut;
 use crate::guest_buffer::GuestReadBuffer;
 use crate::loader::patch::MappedFile;
 use litebox_broker_protocol::{
-    fd::{FdIoMode, GuestFd},
+    fd::{FdIoMode, GuestFd, MappingTarget},
     fs::MAX_FILE_TRANSFER_SIZE,
 };
 
@@ -99,11 +99,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 fd,
                 bytes.as_mut_slice(),
                 Some(offset),
-                FdIoMode::Map { expected: None },
+                FdIoMode::Map(MappingTarget::Current),
                 Some(&mut object),
             )
             .map_err(mmap_read_errno)?;
-        let file = MappedFile::Guest(self, fd, object.ok_or(Errno::EIO)?);
+        let file = MappedFile::Guest(self, fd, object.ok_or(Errno::EIO)?.object);
         self.do_mmap_resolved_file(
             suggested_addr,
             len,

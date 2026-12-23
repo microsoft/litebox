@@ -16,12 +16,18 @@ use alloc::{
 use core::ops::Range;
 use litebox::mm::page::{NonZeroAddress, NonZeroPageSize};
 use litebox::{
-    fs::errors::ReadError,
+    guest_fd::{FdIoError, FdMappingInfo, FdReadResult},
     platform::{
         RawConstPointer as _, RawMutPointer as _,
         page_mgmt::{AllocationDirection, MemoryRegionPermissions as Permissions},
     },
     utils::TruncateExt as _,
+};
+use litebox_broker_protocol::{
+    ObjectHandle,
+    error::ErrorCode,
+    fd::{FdIoMode, GuestFd, IoTarget, MappingTarget},
+    fs::FileError,
 };
 use litebox_common_linux::vmem::{CreatePagesFlags, MappingError, VmFlags, VmemProtectError};
 use litebox_common_macos::{
@@ -30,7 +36,7 @@ use litebox_common_macos::{
 use litebox_syscall_rewriter::{macho::CodeMetadata, macho::Rewriter};
 use litebox_trampoline::trampoline_allocation_range;
 
-use crate::syscalls::file::{FileFd, FileSubsystem};
+use crate::syscalls::file::io_error;
 use crate::{ShimPlatform, Task};
 
 /// File provenance and rewrite state retained for a live guest mapping.
@@ -204,12 +210,12 @@ struct MachoTrampolineCheckpoint {
     cursor: usize,
 }
 
-/// Rewrite analysis attached to LiteBox's shared descriptor entry.
-///
-/// Entry metadata is visible through every descriptor produced by `dup`, so
-/// aliases reuse both successful analysis and negative classification results.
-#[derive(Clone)]
-struct MachoPatchMetadata(Option<Arc<MachoPatchInfo>>);
+/// Shared by aliases of the same broker open description, never by recycled fd numbers.
+#[derive(Default)]
+pub(crate) struct MachoPatchCache {
+    entries: BTreeMap<ObjectHandle, Option<Arc<MachoPatchInfo>>>,
+    retired: u64,
+}
 
 pub(crate) fn permissions(protection: VmProtection) -> Permissions {
     let mut permissions = Permissions::empty();
@@ -275,33 +281,6 @@ fn mapping_error(error: MappingError) -> Errno {
         MappingError::OutOfMemory | MappingError::MapError(_) => Errno::ENOMEM,
         _ => Errno::EINVAL,
     }
-}
-
-fn mmap_read_error(error: ReadError) -> Errno {
-    match error {
-        ReadError::ClosedFd => Errno::EBADF,
-        ReadError::NotAFile => Errno::EINVAL,
-        ReadError::NotForReading => Errno::EACCES,
-        _ => Errno::EIO,
-    }
-}
-
-fn read_file_exact_at<P: ShimPlatform>(
-    file: &litebox::fs::File<P>,
-    mut bytes: &mut [u8],
-    mut offset: usize,
-) -> Result<(), Errno> {
-    while !bytes.is_empty() {
-        let read = file
-            .read(&mut *bytes, Some(offset), None)
-            .map_err(|_| Errno::EIO)?;
-        if read == 0 || read > bytes.len() {
-            return Err(Errno::EIO);
-        }
-        offset = offset.checked_add(read).ok_or(Errno::EFBIG)?;
-        bytes = &mut bytes[read..];
-    }
-    Ok(())
 }
 
 fn protection_error(error: VmemProtectError) -> Errno {
@@ -633,13 +612,27 @@ impl<P: ShimPlatform> Task<P> {
                 .map_err(mapping_error);
         }
 
-        let file = self.files.typed_fd(fd)?;
-        let contents = self.files.file(&file)?;
+        let fd = self.guest_fd(fd)?;
         let executable = protection.contains(VmProtection::EXECUTE);
-        let macho = if executable {
-            Some(self.macho_patch_info(&file)?)
-        } else {
-            self.macho_patch_info(&file).ok()
+        let mut buffer = [0; PAGE_SIZE];
+        let retired = self.global.macho_patch_cache.lock().retired;
+        // Identify the open description and sample its size in the first data read.
+        // XXX: A close or dup2 can make later windows fail; retaining the description
+        // across the whole mmap would let them finish without reading a replacement.
+        let (first, FdMappingInfo { object, size }) = self
+            .read_mapping(fd, &mut buffer, offset, MappingTarget::InspectRegular)
+            .map_err(|error| {
+                if executable && error == Errno::ENODEV {
+                    Errno::ENOEXEC
+                } else {
+                    error
+                }
+            })?;
+        let analysis = self.macho_patch_info(fd, object, size, retired);
+        let macho = match analysis {
+            Ok(macho) => Some(macho),
+            Err(error) if executable || error == Errno::EBADF => return Err(error),
+            Err(_) => None,
         };
         let ranges = if let Some(info) = macho.as_ref().filter(|_| executable) {
             info.ranges_for_mapping(offset, length.as_usize())
@@ -648,16 +641,35 @@ impl<P: ShimPlatform> Task<P> {
             Vec::new()
         };
         let final_permissions = permissions(protection);
+        // Stage file data before taking the mapping lock. Sibling threads can change the
+        // mappings during IPC, so take the replacement snapshot only at publication.
+        let mut contents = Vec::new();
+        let mut read = first;
+        while read != 0 {
+            contents.try_reserve(read).map_err(|_| Errno::ENOMEM)?;
+            contents.extend_from_slice(&buffer[..read]);
+            let chunk = (length.as_usize() - contents.len()).min(buffer.len());
+            if chunk == 0 {
+                break;
+            }
+            let file_offset = offset
+                .checked_add(contents.len())
+                .expect("validated mapping offset and length");
+            (read, _) = self.read_mapping(
+                fd,
+                &mut buffer[..chunk],
+                file_offset,
+                MappingTarget::Expected(object),
+            )?;
+        }
         let rewritten = macho.as_ref().filter(|_| executable);
         // Held through the trampoline's publication or rollback; see `GlobalState`.
         let mut macho_mappings = self.global.macho_mappings.lock();
         let trampoline_checkpoint =
             rewritten.map(|patch_info| self.macho_trampoline_checkpoint(patch_info));
         let before = fixed.then(|| self.mapping_snapshot(fixed_range.clone()));
-        let mut file_offset = offset;
-        let mut buffer = [0; PAGE_SIZE];
         let mut initialization_error = None;
-        // TODO: initialize a MAP_FIXED replacement before it replaces the old pages; until
+        // XXX: initialize a MAP_FIXED replacement before it replaces the old pages; until
         // then a sibling may see zeros or partial file contents.
         // SAFETY: MAP_FIXED has Darwin's replacement semantics; the new pages are RW while
         // they are initialized.
@@ -669,26 +681,9 @@ impl<P: ShimPlatform> Task<P> {
                 final_permissions,
                 None,
                 |pointer| {
-                    let mut copied = 0;
-                    while copied < length.as_usize() {
-                        let chunk = (length.as_usize() - copied).min(buffer.len());
-                        let read = contents
-                            .read(&mut buffer[..chunk], Some(file_offset), None)
-                            .map_err(|error| {
-                                initialization_error = Some(mmap_read_error(error));
-                                MappingError::NotForReading
-                            })?;
-                        if read == 0 {
-                            break;
-                        }
-                        pointer
-                            .copy_from_slice(copied, &buffer[..read])
-                            .ok_or(MappingError::MemoryAccess)?;
-                        copied += read;
-                        file_offset = file_offset
-                            .checked_add(read)
-                            .expect("validated mapping offset and length cannot overflow");
-                    }
+                    pointer
+                        .copy_from_slice(0, &contents)
+                        .ok_or(MappingError::MemoryAccess)?;
                     if let Some(info) = rewritten {
                         self.rewrite_macho_mapping(
                             pointer,
@@ -702,7 +697,7 @@ impl<P: ShimPlatform> Task<P> {
                             MappingError::OutOfMemory
                         })?;
                     }
-                    Ok(copied)
+                    Ok(contents.len())
                 },
             )
         };
@@ -1095,42 +1090,109 @@ impl<P: ShimPlatform> Task<P> {
         }
     }
 
-    /// The metadata another thread cached first, if any, else `patch_info`.
-    fn cache_macho_patch_info(
-        &self,
-        file: &FileFd<P>,
-        patch_info: Option<Arc<MachoPatchInfo>>,
-    ) -> Option<Arc<MachoPatchInfo>> {
-        let mut table = self.global.litebox.descriptor_table_mut();
-        if let Ok(cached) = table
-            .with_metadata::<FileSubsystem<P>, MachoPatchMetadata, _>(file, |metadata| {
-                metadata.0.clone()
-            })
-        {
-            return cached;
+    pub(crate) fn retire_macho_patch_info(&self, object: Option<ObjectHandle>) {
+        if let Some(object) = object {
+            let mut cache = self.global.macho_patch_cache.lock();
+            cache.retired += 1;
+            cache.entries.remove(&object);
         }
-        table.set_entry_metadata::<FileSubsystem<P>, _>(
-            file,
-            MachoPatchMetadata(patch_info.clone()),
-        );
-        patch_info
     }
 
-    fn macho_patch_info(&self, file: &Arc<FileFd<P>>) -> Result<Arc<MachoPatchInfo>, Errno> {
-        if let Ok(patch_info) = self
+    fn read_mapping(
+        &self,
+        fd: GuestFd,
+        bytes: &mut [u8],
+        offset: usize,
+        target: MappingTarget,
+    ) -> Result<(usize, FdMappingInfo), Errno> {
+        let mut info = None;
+        match self
             .global
             .litebox
-            .descriptor_table()
-            .with_metadata::<FileSubsystem<P>, MachoPatchMetadata, _>(file, |metadata| {
-                metadata.0.clone()
-            })
+            .fd_read(
+                IoTarget::Caller,
+                fd,
+                &self.wait_cx(),
+                bytes,
+                Some(offset),
+                FdIoMode::Map(target),
+                Some(&mut info),
+            )
+            .map_err(|error| match error {
+                FdIoError::File(FileError::NotForReading | FileError::AccessNotAllowed)
+                | FdIoError::Broker(ErrorCode::InvalidRights) => Errno::EACCES,
+                FdIoError::Broker(ErrorCode::WouldBlock | ErrorCode::NonBlockingWouldBlock) => {
+                    Errno::EIO
+                }
+                FdIoError::File(
+                    FileError::NotFile | FileError::IsDirectory | FileError::NoSuchDevice,
+                ) => Errno::EINVAL,
+                FdIoError::File(FileError::NotSupported) => Errno::ENODEV,
+                error => io_error(error),
+            })? {
+            FdReadResult::Bytes(read) => Ok((read, info.ok_or(Errno::EIO)?)),
+            FdReadResult::SignalMask(_) => Err(Errno::EINVAL),
+        }
+    }
+
+    fn macho_patch_info(
+        &self,
+        fd: GuestFd,
+        object: ObjectHandle,
+        size: Option<u64>,
+        retired: u64,
+    ) -> Result<Arc<MachoPatchInfo>, Errno> {
+        if let Some(patch_info) = self
+            .global
+            .macho_patch_cache
+            .lock()
+            .entries
+            .get(&object)
+            .cloned()
         {
             return patch_info.ok_or(Errno::ENOEXEC);
         }
-        let contents = self.files.file(file)?;
+        let result = self.analyze_macho(fd, object, size.ok_or(Errno::EIO)?);
+        if matches!(result, Ok(_) | Err(Errno::ENOEXEC)) {
+            #[cfg(all(test, target_os = "macos"))]
+            if result.is_ok() {
+                self.global.mapping_hook.reach(hook::Point::MachoParsed);
+            }
+            let mut cache = self.global.macho_patch_cache.lock();
+            // A close/dup2 may have retired this object while analysis was in flight.
+            if cache.retired == retired {
+                return cache
+                    .entries
+                    .entry(object)
+                    .or_insert_with(|| result.clone().ok())
+                    .clone()
+                    .ok_or(Errno::ENOEXEC);
+            }
+        }
+        result
+    }
+
+    fn analyze_macho(
+        &self,
+        fd: GuestFd,
+        object: ObjectHandle,
+        size: u64,
+    ) -> Result<Arc<MachoPatchInfo>, Errno> {
+        let read_exact = |mut bytes: &mut [u8]| {
+            let mut offset = 0;
+            while !bytes.is_empty() {
+                let (read, _) =
+                    self.read_mapping(fd, bytes, offset, MappingTarget::Expected(object))?;
+                if read == 0 {
+                    return Err(Errno::EIO);
+                }
+                offset += read;
+                bytes = &mut bytes[read..];
+            }
+            Ok(())
+        };
         // Status and oversize failures are deliberately not cached: the backing
         // file may change and become a valid, bounded image before a later mmap.
-        let size = contents.status().map_err(|_| Errno::EIO)?.size;
         if size > u64::try_from(MAX_IMAGE_SIZE).expect("image limit fits in u64") {
             return Err(Errno::EFBIG);
         }
@@ -1139,31 +1201,21 @@ impl<P: ShimPlatform> Task<P> {
         let supported_header = if size < header.len() {
             false
         } else {
-            read_file_exact_at(&contents, &mut header, 0)?;
+            read_exact(&mut header)?;
             litebox_common_macos::loader::may_contain_arm64_macho(&header)
         };
         if !supported_header {
-            return self
-                .cache_macho_patch_info(file, None)
-                .ok_or(Errno::ENOEXEC);
+            return Err(Errno::ENOEXEC);
         }
         let mut bytes = vec![0; size];
-        read_file_exact_at(&contents, &mut bytes, 0)?;
-        let parsed = (|| {
-            let slice_range = litebox_common_macos::loader::arm64_slice_range(&bytes)
-                .map_err(|_| Errno::ENOEXEC)?;
-            let slice = &bytes[slice_range.clone()];
-            let metadata = CodeMetadata::parse(slice).map_err(|error| {
-                litebox_util_log::warn!(error:% = error; "refusing executable mmap of invalid Mach-O");
-                Errno::ENOEXEC
-            })?;
-            Ok::<_, Errno>((slice_range, metadata))
-        })();
-        let (slice_range, metadata) = match parsed {
-            Ok(parsed) => parsed,
-            Err(error) => return self.cache_macho_patch_info(file, None).ok_or(error),
-        };
+        read_exact(&mut bytes)?;
+        let slice_range =
+            litebox_common_macos::loader::arm64_slice_range(&bytes).map_err(|_| Errno::ENOEXEC)?;
         let slice = &bytes[slice_range.clone()];
+        let metadata = CodeMetadata::parse(slice).map_err(|error| {
+            litebox_util_log::warn!(error:% = error; "refusing executable mmap of invalid Mach-O");
+            Errno::ENOEXEC
+        })?;
         let trampoline_capacity = metadata
             .trampoline_size_upper_bound(
                 slice,
@@ -1180,16 +1232,12 @@ impl<P: ShimPlatform> Task<P> {
                 litebox_util_log::warn!(error:% = error; "Mach-O sizing unavailable; using one trampoline page");
                 PAGE_SIZE
             });
-        let patch_info = Arc::new(MachoPatchInfo {
+        Ok(Arc::new(MachoPatchInfo {
             metadata,
             slice_range,
             trampoline_capacity,
             rewrite_id: Arc::new(()),
-        });
-        #[cfg(all(test, target_os = "macos"))]
-        self.global.mapping_hook.reach(hook::Point::MachoParsed);
-        self.cache_macho_patch_info(file, Some(patch_info))
-            .ok_or(Errno::ENOEXEC)
+        }))
     }
 
     /// Caller holds `macho_mappings` through the permission change and records the returned
@@ -1675,26 +1723,13 @@ mod tests {
         .unwrap();
         let litebox = LiteBox::new_with_broker_local(platform, local);
         readiness.attach(litebox.broker_notification_dispatcher());
-        let mut builder = MacosShimBuilder::new_with_litebox(platform, litebox);
-        let file = builder
-            .litebox()
-            .open_file(
-                &litebox::fs::Context::new(),
-                None,
-                "/image",
-                FileAccessMode::ReadOnly,
-                FileOpenFlags::NONE,
-                FileMode::empty(),
-            )
-            .unwrap();
-        assert_eq!(builder.inherit_file(file), Ok(0));
+        let builder = MacosShimBuilder::new_with_litebox(platform, litebox);
+        assert_eq!(
+            builder.inherit_file("/image", FileAccessMode::ReadOnly),
+            Ok(0)
+        );
         let shim = builder.build();
-        Task::new_main(
-            shim.global,
-            shim.files,
-            TaskParams::default(),
-            Process::new(),
-        )
+        Task::new_main(shim.global, TaskParams::default(), Process::new())
     }
 
     fn mmap_with_protection(
@@ -1734,12 +1769,7 @@ mod tests {
     fn mprotect_validates_ranges() {
         let platform = Platform::new();
         let shim = MacosShimBuilder::new(platform).build();
-        let task = Task::new_main(
-            shim.global,
-            shim.files,
-            TaskParams::default(),
-            Process::new(),
-        );
+        let task = Task::new_main(shim.global, TaskParams::default(), Process::new());
 
         assert_eq!(
             task.sys_mprotect(PAGE_SIZE, PAGE_SIZE, VmProtection::READ),
@@ -1923,17 +1953,15 @@ mod tests {
         let task = task_with_file(b"plain data");
         let first = mmap_with_protection(&task, VmProtection::READ).unwrap();
         let second = mmap_with_protection(&task, VmProtection::READ).unwrap();
-        let file = task.files.typed_fd(0).unwrap();
-        assert!(
-            task.global
-                .litebox
-                .descriptor_table()
-                .with_metadata::<FileSubsystem<Platform>, MachoPatchMetadata, _>(
-                    &file,
-                    |metadata| metadata.0.is_none(),
-                )
-                .unwrap()
-        );
+        let alias = task.sys_dup(0).unwrap().cast_signed();
+        task.sys_close(0).unwrap();
+        {
+            let cache = task.global.macho_patch_cache.lock();
+            assert_eq!(cache.entries.len(), 1);
+            assert!(cache.entries.values().all(Option::is_none));
+        }
+        task.sys_close(alias).unwrap();
+        assert!(task.global.macho_patch_cache.lock().entries.is_empty());
         task.sys_munmap(first, PAGE_SIZE).unwrap();
         task.sys_munmap(second, PAGE_SIZE).unwrap();
     }
@@ -1942,7 +1970,11 @@ mod tests {
     #[test]
     fn racing_first_parses_share_one_patch_info() {
         let task = task_with_file(&macho_image());
-        let file = task.files.typed_fd(0).unwrap();
+        let fd = GuestFd(0);
+        let (_, FdMappingInfo { object, size }) = task
+            .read_mapping(fd, &mut [], 0, MappingTarget::InspectRegular)
+            .unwrap();
+        let retired = task.global.macho_patch_cache.lock().retired;
         let mut sibling = Some(task.new_sibling(0));
         let raced = Arc::new(std::sync::Mutex::new(None));
         let raced_in_hook = Arc::clone(&raced);
@@ -1950,11 +1982,11 @@ mod tests {
             if point == hook::Point::MachoParsed
                 && let Some(sibling) = sibling.take()
             {
-                let file = sibling.files.typed_fd(0).unwrap();
-                *raced_in_hook.lock().unwrap() = Some(sibling.macho_patch_info(&file).unwrap());
+                *raced_in_hook.lock().unwrap() =
+                    Some(sibling.macho_patch_info(fd, object, size, retired).unwrap());
             }
         });
-        let first = task.macho_patch_info(&file).unwrap();
+        let first = task.macho_patch_info(fd, object, size, retired).unwrap();
         task.global.mapping_hook.clear();
         let raced = raced.lock().unwrap().take().unwrap();
         assert!(Arc::ptr_eq(&first, &raced));
@@ -2352,8 +2384,7 @@ mod tests {
             assert!(range.start >= allowed.start && range.end <= allowed.end);
         }
         drop(trampolines);
-        let file = task.files.typed_fd(0).unwrap();
-        let patch_info = task.macho_patch_info(&file).unwrap();
+        let patch_info = Arc::clone(&task.global.macho_mappings.lock()[&first].patch_info);
         assert_eq!(first_range.len(), patch_info.trampoline_capacity);
         let key = Arc::as_ptr(&patch_info.rewrite_id) as usize;
         task.global

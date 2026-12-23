@@ -14,7 +14,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use hashbrown::hash_map::Entry;
 use litebox_broker_protocol::fd::{
     DupTarget, EpollControl, FdIoMode, FdIoTarget, FdKind, FdPollEvent, FdPollState, FdResponse,
-    GuestFd, MAX_FD_IO_SIZE, PidfdWaitTarget, SignalMaskOperation,
+    GuestFd, MAX_FD_IO_SIZE, MappingTarget, PidfdWaitTarget, SignalMaskOperation,
 };
 use litebox_broker_protocol::fs::{
     FileError, FileOpenFlags, FileSeekWhence, FileType, MAX_FILE_TRANSFER_SIZE,
@@ -136,6 +136,16 @@ impl FdRetries {
 }
 
 impl Table {
+    fn retired_handle(&self, removed: &Slot) -> Option<ObjectHandle> {
+        let (reference, _) = removed.file.as_ref()?;
+        (!self.slots.iter().any(|slot| {
+            slot.file
+                .as_ref()
+                .is_some_and(|(other, _)| Arc::ptr_eq(reference, other))
+        }))
+        .then_some(reference.handle)
+    }
+
     fn index(&self, number: GuestFd) -> core::result::Result<usize, usize> {
         self.slots.binary_search_by_key(&number, |slot| slot.number)
     }
@@ -500,7 +510,12 @@ impl BrokerTask<'_> {
     }
 
     /// Installs a duplicate or atomically replaces the requested descriptor.
-    pub fn duplicate_fd(&self, fd: GuestFd, target: DupTarget, cloexec: bool) -> Result<GuestFd> {
+    pub fn duplicate_fd(
+        &self,
+        fd: GuestFd,
+        target: DupTarget,
+        cloexec: bool,
+    ) -> Result<(GuestFd, Option<ObjectHandle>)> {
         let mut table = self.files.0.lock();
         let limit = self.fd_limit()?;
         if matches!(target, DupTarget::Exact { number, distinct: true } if fd == number) {
@@ -510,7 +525,7 @@ impl BrokerTask<'_> {
         let (number, index, replace) = match target {
             DupTarget::Exact { number, .. } => {
                 if number == fd {
-                    return Ok(number);
+                    return Ok((number, None));
                 }
                 if u64::from(number.0) >= limit {
                     return Err(BrokerError::UnknownObject);
@@ -550,21 +565,25 @@ impl BrokerTask<'_> {
             table.slots.insert(index, slot);
             None
         };
+        let retired = released
+            .as_ref()
+            .and_then(|slot| table.retired_handle(slot));
         drop(table);
         drop(released);
-        Ok(number)
+        Ok((number, retired))
     }
 
-    /// Closes one descriptor.
+    /// Closes one descriptor, returning the open file's identity if its last fd was closed.
     // XXX: Unlike I/O retries, poll and epoll waits do not retain the open file between
     // broker calls. Closing the last fd can retire readiness while they still watch it.
-    pub fn close_fd(&self, number: GuestFd) -> Result<()> {
+    pub fn close_fd(&self, number: GuestFd) -> Result<Option<ObjectHandle>> {
         let mut table = self.files.0.lock();
         let i = table.installed(number)?;
         let released = table.slots.remove(i);
+        let retired = table.retired_handle(&released);
         drop(table);
         drop(released);
-        Ok(())
+        Ok(retired)
     }
 
     /// Rolls back only the slots installed by the failed syscall.
@@ -752,21 +771,26 @@ impl BrokerTask<'_> {
             }
             file.read_progress = true;
             if mapping {
-                FdIoMode::Map { expected: None }
+                FdIoMode::Map(MappingTarget::Current)
             } else {
                 FdIoMode::Read
             }
         } else {
             mode
         };
-        let mapping = if let FdIoMode::Map { expected } = mode {
-            if expected.is_some_and(|object| object != file.identity) {
-                return Err(BrokerError::UnknownObject);
+        let mapping = matches!(mode, FdIoMode::Map(_));
+        if let FdIoMode::Map(MappingTarget::Expected(object)) = mode
+            && object != file.identity
+        {
+            return Err(BrokerError::UnknownObject);
+        }
+        let inspect = mode == FdIoMode::Map(MappingTarget::InspectRegular);
+        if inspect {
+            if file.offset.is_none() {
+                return Err(BrokerError::InvalidArgument);
             }
-            true
-        } else {
-            false
-        };
+            file.read_progress = true;
+        }
         let len = u32::try_from(buffer.len()).map_err(|_| BrokerError::InvalidArgument)?;
         if let FdIoMode::Sendfile { out } = mode {
             self.open_fd_locked(&self.files.0.lock(), out)?;
@@ -820,6 +844,18 @@ impl BrokerTask<'_> {
             if write && valid < len {
                 return Ok(FdResponse::Fault);
             }
+            let size = if inspect {
+                match fs_file.status(self)? {
+                    Ok(status) if status.file_type == FileType::RegularFile => Some(status.size),
+                    Ok(status) if status.file_type == FileType::Directory => {
+                        return Ok(FdResponse::FileFailed(FileError::NotFile));
+                    }
+                    Ok(_) => return Ok(FdResponse::FileFailed(FileError::NotSupported)),
+                    Err(error) => return Ok(FdResponse::FileFailed(error)),
+                }
+            } else {
+                None
+            };
             match if write {
                 fs_file.write(&&*buffer, file.offset, self.file_size_limit())
             } else {
@@ -834,6 +870,7 @@ impl BrokerTask<'_> {
                                 count: transferred,
                                 object: file.identity,
                                 more: continue_read,
+                                size,
                             }
                         } else {
                             FdResponse::Io(transferred)
@@ -1163,15 +1200,43 @@ impl BrokerTask<'_> {
         }
     }
 
+    /// Returns a descriptor's guest path, optionally requiring it to name a directory.
+    pub fn fd_guest_path(
+        &self,
+        fd: GuestFd,
+        directory: bool,
+    ) -> Result<crate::fs::FileResult<Option<alloc::string::String>>> {
+        match self.fd_file(fd)? {
+            Some(file) => file.guest_path(self, directory),
+            None if directory => Ok(Err(FileError::NotDirectory)),
+            None => Ok(Ok(None)),
+        }
+    }
+
     /// Queries or changes the open file's status flags.
     pub fn fd_status(
         &self,
         fd: GuestFd,
-        set: Option<(FileOpenFlags, FileOpenFlags)>,
+        set: Option<(FileOpenFlags, FileOpenFlags, bool)>,
     ) -> Result<FdResponse> {
         let file = self.open_fd_locked(&self.files.0.lock(), fd)?;
         file.require(ObjectRights::WAIT | ObjectRights::WRITE)?;
-        if let Some((mask, flags)) = set {
+        if let Some((mask, flags, vnode_only)) = set {
+            if vnode_only {
+                let fs_file = match &*file.object.read() {
+                    ObjectEntry::File(fs_file) => fs_file.clone(),
+                    _ => return Ok(FdResponse::FileFailed(FileError::NotSupported)),
+                };
+                match fs_file.status(self)? {
+                    Ok(status)
+                        if matches!(
+                            status.file_type,
+                            crate::fs::FileType::RegularFile | crate::fs::FileType::Directory
+                        ) => {}
+                    Ok(_) => return Ok(FdResponse::FileFailed(FileError::NotSupported)),
+                    Err(error) => return Ok(FdResponse::FileFailed(error)),
+                }
+            }
             if !FileOpenFlags::STATUS.contains(mask) {
                 return Err(BrokerError::UnsupportedOperation);
             }

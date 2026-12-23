@@ -13,7 +13,7 @@ use litebox::{
             SetTimesError, SyncError, TerminalControlError, TruncateError, WriteError,
         },
     },
-    guest_fd::{FdIoError, FdReadResult},
+    guest_fd::{FdIoError, FdMappingInfo, FdReadResult},
     process::ProcessError,
     utils::{ReinterpretSignedExt as _, ReinterpretUnsignedExt as _, TruncateExt as _},
 };
@@ -982,7 +982,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         mut buf: impl ReadBuffer,
         offset: Option<usize>,
         mode: FdIoMode,
-        mapping_key: Option<&mut Option<ObjectHandle>>,
+        mapping_info: Option<&mut Option<FdMappingInfo>>,
     ) -> Result<usize, Errno> {
         match self.global.litebox.fd_read(
             self.io_target(),
@@ -991,14 +991,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
             &mut buf,
             offset,
             mode,
-            mapping_key,
+            mapping_info,
         ) {
             Ok(FdReadResult::Bytes(count)) => Ok(count),
             Ok(FdReadResult::SignalMask(reader)) => self.read_signalfd(buf, &reader),
             Err(error) => Err(match error {
-                FdIoError::File(FileError::NoSuchDevice)
-                    if matches!(mode, FdIoMode::Map { .. }) =>
-                {
+                FdIoError::File(FileError::NoSuchDevice) if matches!(mode, FdIoMode::Map(_)) => {
                     Errno::ENODEV
                 }
                 FdIoError::File(FileError::NonSeekable) => Errno::ESPIPE,
@@ -1388,7 +1386,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
     }
 
     pub(crate) fn do_close(&self, number: GuestFd) -> Result<(), Errno> {
-        let FdResponse::Done = self.fd_request(FdOperation::Close(number))? else {
+        let FdResponse::Closed { .. } = self.fd_request(FdOperation::Close(number))? else {
             return Err(Errno::EIO);
         };
         Ok(())
@@ -1954,7 +1952,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
     fn set_broker_status(&self, fd: GuestFd, mask: OFlags, flags: OFlags) -> Result<u32, Errno> {
         let (mask, flags) = status_flags_change(mask, flags);
-        match self.fd_request(FdOperation::SetStatus { fd, mask, flags })? {
+        match self.fd_request(FdOperation::SetStatus {
+            fd,
+            mask,
+            flags,
+            vnode_only: false,
+        })? {
             FdResponse::Done => Ok(0),
             _ => Err(Errno::EIO),
         }
@@ -2734,12 +2737,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
         target: DupTarget,
         cloexec: bool,
     ) -> Result<GuestFd, Errno> {
-        let response = self.fd_request(FdOperation::Duplicate {
+        match self.fd_request(FdOperation::Duplicate {
             fd,
             target,
             cloexec,
-        })?;
-        Ok(installed_fds(response)?.0)
+        })? {
+            FdResponse::Duplicated { fd, .. } => Ok(fd),
+            _ => Err(Errno::EIO),
+        }
     }
 
     fn set_cloexec(&self, fd: GuestFd, cloexec: bool) -> Result<u32, Errno> {

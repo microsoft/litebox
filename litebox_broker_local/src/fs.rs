@@ -11,8 +11,8 @@ use litebox_broker_protocol::fd::{
 };
 use litebox_broker_protocol::fs::{
     ChmodFileRequest, ChownFileRequest, DirectoryPayloadError, DirectoryTransferError,
-    FileAccessMode, FileDirectoryEntry, FileError, FileMode, FileOpenFlags, FilePathResponse,
-    FileSeekWhence, FileStatus, FileType, FileUser, HandleFilePathRequest, HandleFileStatusRequest,
+    FdPathRequest, FileAccessMode, FileDirectoryEntry, FileError, FileMode, FileOpenFlags,
+    FilePathResponse, FileSeekWhence, FileStatus, FileType, FileUser, HandleFileStatusRequest,
     MAX_FILE_TRANSFER_SIZE, MountFileRequest, MountOperation, OpenFileRequest, PathAnchor,
     PathFileStatusRequest, ReadDirectoryResponse, ReadFileRequest, ReadLinkFileRequest,
     RenameFileRequest, RmdirFileRequest, SeekFileRequest, SetFileTimes, SetTimesFileRequest,
@@ -599,31 +599,26 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         }
     }
 
-    /// Reads the name of an open file; see [`HandleFilePathRequest`].
+    /// Reads the guest-visible name of a descriptor; see [`FdPathRequest`].
     ///
     /// # Panics
-    ///
-    /// Panics if the buffer sequence is inconsistent or the broker returns
-    /// a response for another file operation or an invalid path.
-    pub fn handle_file_path(
+    /// Panics if the broker returns an unrelated response or an invalid path.
+    pub fn fd_path(
         &self,
-        handle: ObjectHandle,
+        fd: GuestFd,
+        directory: bool,
         buffer: SharedBufferSequence,
-    ) -> Result<FileOperationResult<String>, Channel::Error> {
-        if buffer.length() > SHARED_BUFFER_SLOT_SIZE {
-            return Err(BrokerLocalError::Broker(ErrorCode::ResourceExhausted));
-        }
-        match self.request_file(FileRequest::HandlePath(HandleFilePathRequest {
-            handle,
+    ) -> Result<FileOperationResult<Option<String>>, Channel::Error> {
+        match self.request_file(FileRequest::FdPath(FdPathRequest {
+            fd,
+            directory,
             buffer,
         }))? {
-            FileResponse::HandlePath(response) => {
-                Ok(Ok(self.read_path_response_buffer(buffer, response)?))
-            }
+            FileResponse::FdPath(response) => Ok(Ok(response
+                .map(|response| self.read_path_response_buffer(buffer, response))
+                .transpose()?)),
             FileResponse::Failed(error) => Ok(Err(error)),
-            response => {
-                panic!("broker returned unexpected file handle-path response: {response:?}")
-            }
+            response => panic!("unexpected broker fd path response: {response:?}"),
         }
     }
 

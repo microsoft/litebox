@@ -62,10 +62,9 @@ pub(super) fn handle<Memory: SharedMemory>(
                     .transpose()?;
                 target.fd_socket(process, socket, operation, buffer.as_mut(), readiness)?
             }
-            FdOperation::Close(fd) => {
-                target.close_fd(fd)?;
-                FdResponse::Done
-            }
+            FdOperation::Close(fd) => FdResponse::Closed {
+                retired: target.close_fd(fd)?,
+            },
             FdOperation::Rollback {
                 first,
                 second,
@@ -88,13 +87,8 @@ pub(super) fn handle<Memory: SharedMemory>(
                 target: placement,
                 cloexec,
             } => {
-                let first = target.duplicate_fd(fd, placement, cloexec)?;
-                FdResponse::Installed {
-                    first,
-                    installed: 0,
-                    second: None,
-                    peer: None,
-                }
+                let (fd, retired) = target.duplicate_fd(fd, placement, cloexec)?;
+                FdResponse::Duplicated { fd, retired }
             }
             FdOperation::GetCloexec(fd) => FdResponse::Cloexec(target.fd_cloexec(fd, None)?),
             FdOperation::SetCloexec { fd, cloexec } => {
@@ -122,9 +116,12 @@ pub(super) fn handle<Memory: SharedMemory>(
                 expected,
             } => litebox_broker_core::fs::stat(&target, file, expected)?,
             FdOperation::GetStatus(fd) => target.fd_status(fd, None)?,
-            FdOperation::SetStatus { fd, mask, flags } => {
-                target.fd_status(fd, Some((mask, flags)))?
-            }
+            FdOperation::SetStatus {
+                fd,
+                mask,
+                flags,
+                vnode_only,
+            } => target.fd_status(fd, Some((mask, flags, vnode_only)))?,
             FdOperation::TimerGet(fd) => target.fd_timer(fd, None)?,
             FdOperation::TimerSet { fd, setting } => target.fd_timer(fd, Some(setting))?,
             FdOperation::Poll {

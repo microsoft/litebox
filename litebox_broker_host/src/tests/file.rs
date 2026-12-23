@@ -7,12 +7,12 @@ use litebox_broker_protocol::fd::{
     DirectoryReadMode, FdCreate, FdFileOperation, FdOperation, FdRequest, FdResponse, IoTarget,
 };
 use litebox_broker_protocol::fs::{
-    FileAccessMode, FileError, FileMode, FileOpenFlags, FilePathResponse, FileSeekWhence,
-    FileStatusFlags, FileTimeUpdate, FileTimestamp, FileTimestamps, FileType,
-    HandleFilePathRequest, HandleFileStatusRequest, MountFileRequest, MountOperation,
-    OpenFileRequest, PathFileStatusRequest, ReadFileRequest, ReadFileResponse, SeekFileRequest,
-    SeekFileResponse, SetFileTimes, SetStatusFlagsRequest, SetTimesFileRequest, WriteFileRequest,
-    WriteFileResponse, decode_directory_entries,
+    FdPathRequest, FileAccessMode, FileError, FileMode, FileOpenFlags, FilePathResponse,
+    FileSeekWhence, FileStatusFlags, FileTimeUpdate, FileTimestamp, FileTimestamps, FileType,
+    HandleFileStatusRequest, MountFileRequest, MountOperation, OpenFileRequest,
+    PathFileStatusRequest, ReadFileRequest, ReadFileResponse, SeekFileRequest, SeekFileResponse,
+    SetFileTimes, SetTimesFileRequest, WriteFileRequest, WriteFileResponse,
+    decode_directory_entries,
 };
 use litebox_broker_protocol::message::{BrokerOperation, BrokerResult, FileRequest, FileResponse};
 use litebox_broker_protocol::shared_buffer::{SHARED_BUFFER_SLOT_SIZE, SharedBufferSlotIndex};
@@ -327,7 +327,7 @@ fn association_shared_buffer_sequences_stage_file_data() {
     );
 
     process.close_object_reference(opened.handle).unwrap();
-    assert_eq!(
+    assert!(matches!(
         handle_test_request_with_buffers(
             &process,
             BrokerOperation::Fd(FdRequest {
@@ -336,8 +336,8 @@ fn association_shared_buffer_sequences_stage_file_data() {
             }),
             &shared_buffers,
         ),
-        BrokerResult::Fd(FdResponse::Done)
-    );
+        BrokerResult::Fd(FdResponse::Closed { retired: Some(_) })
+    ));
 }
 
 #[test]
@@ -484,7 +484,7 @@ fn active_request_queries_file_terminal() {
 }
 
 #[test]
-fn active_request_reads_file_handle_path() {
+fn active_request_reads_descriptor_path() {
     let (broker, _) = test_broker();
     let process = broker
         .create_process(CallerCredential::Unauthenticated)
@@ -494,34 +494,46 @@ fn active_request_reads_file_handle_path() {
     shared_buffers
         .write(SharedBufferSlotIndex(0), path)
         .unwrap();
-    let BrokerResult::File(FileResponse::Open(opened)) = handle_test_request_with_buffers(
-        &process,
-        BrokerOperation::File(FileRequest::Open(OpenFileRequest {
-            dir: litebox_broker_protocol::fs::PathAnchor::None,
-            path: single_slot_sequence(0, u32::try_from(path.len()).unwrap()),
-            user: ROOT,
-            access: FileAccessMode::WriteOnly,
-            flags: FileOpenFlags::NONE,
-            mode: FileMode::default(),
-        })),
-        &shared_buffers,
-    ) else {
-        panic!("expected successful file open");
+    let open = |flags| {
+        let BrokerResult::Fd(FdResponse::Installed { first, .. }) =
+            handle_test_request_with_buffers(
+                &process,
+                BrokerOperation::Fd(FdRequest {
+                    io: IoTarget::Caller,
+                    operation: FdOperation::Create {
+                        object: FdCreate::Open(OpenFileRequest {
+                            dir: litebox_broker_protocol::fs::PathAnchor::None,
+                            path: single_slot_sequence(0, u32::try_from(path.len()).unwrap()),
+                            user: ROOT,
+                            access: FileAccessMode::WriteOnly,
+                            flags,
+                            mode: FileMode::default(),
+                        }),
+                        cloexec: false,
+                    },
+                }),
+                &shared_buffers,
+            )
+        else {
+            panic!("expected successful file open")
+        };
+        first
     };
-    let handle_path = |length| {
+    let fd_path = |fd, directory, length| {
         handle_test_request_with_buffers(
             &process,
-            BrokerOperation::File(FileRequest::HandlePath(HandleFilePathRequest {
-                handle: opened.handle,
+            BrokerOperation::File(FileRequest::FdPath(FdPathRequest {
+                fd,
+                directory,
                 buffer: single_slot_sequence(1, length),
             })),
             &shared_buffers,
         )
     };
-
+    let fd = open(FileOpenFlags::NONE);
     assert_eq!(
-        handle_path(64),
-        BrokerResult::File(FileResponse::HandlePath(FilePathResponse { length: 11 }))
+        fd_path(fd, false, 64),
+        BrokerResult::File(FileResponse::FdPath(Some(FilePathResponse { length: 11 })))
     );
     let mut output = [0; 11];
     shared_buffers
@@ -529,11 +541,18 @@ fn active_request_reads_file_handle_path() {
         .unwrap();
     assert_eq!(output, *b"/dev/stdout");
     assert_eq!(
-        handle_path(4),
+        fd_path(fd, false, 4),
         BrokerResult::File(FileResponse::Failed(FileError::Io))
     );
-
-    process.close_object_reference(opened.handle).unwrap();
+    assert_eq!(
+        fd_path(fd, true, 64),
+        BrokerResult::File(FileResponse::Failed(FileError::NotDirectory))
+    );
+    let unnamed = open(FileOpenFlags::HIDE_PATH);
+    assert_eq!(
+        fd_path(unnamed, false, 64),
+        BrokerResult::File(FileResponse::FdPath(None))
+    );
 }
 
 #[test]
@@ -547,57 +566,64 @@ fn active_requests_change_file_status_flags() {
     shared_buffers
         .write(SharedBufferSlotIndex(0), path)
         .unwrap();
-    let opened = handle_test_request_with_buffers(
-        &process,
-        BrokerOperation::File(FileRequest::Open(OpenFileRequest {
+    let request = |operation| {
+        handle_test_request_with_buffers(
+            &process,
+            BrokerOperation::Fd(FdRequest {
+                io: IoTarget::Caller,
+                operation,
+            }),
+            &shared_buffers,
+        )
+    };
+    let BrokerResult::Fd(FdResponse::Installed { first: fd, .. }) = request(FdOperation::Create {
+        object: FdCreate::Open(OpenFileRequest {
             dir: litebox_broker_protocol::fs::PathAnchor::None,
             path: single_slot_sequence(0, u32::try_from(path.len()).unwrap()),
             user: ROOT,
             access: FileAccessMode::WriteOnly,
             flags: FileOpenFlags::APPEND,
             mode: FileMode::default(),
-        })),
-        &shared_buffers,
-    );
-    let BrokerResult::File(FileResponse::Open(opened)) = opened else {
-        panic!("expected successful file open");
+        }),
+        cloexec: false,
+    }) else {
+        panic!("expected successful file open")
     };
-    let set = |mask, flags| {
-        handle_test_request(
-            &process,
-            BrokerOperation::SetStatusFlags(SetStatusFlagsRequest {
-                handle: opened.handle,
-                mask,
-                flags,
-            }),
-        )
+    let set = |mask, flags, vnode_only| {
+        request(FdOperation::SetStatus {
+            fd,
+            mask,
+            flags,
+            vnode_only,
+        })
     };
-
-    assert_eq!(
-        handle_test_request(&process, BrokerOperation::GetStatusFlags(opened.handle)),
-        BrokerResult::StatusFlags(FileStatusFlags {
+    let status = |flags| {
+        BrokerResult::Fd(FdResponse::Status(FileStatusFlags {
             access: FileAccessMode::WriteOnly,
-            flags: FileOpenFlags::APPEND,
-        })
+            flags,
+        }))
+    };
+    assert_eq!(
+        request(FdOperation::GetStatus(fd)),
+        status(FileOpenFlags::APPEND)
     );
     assert_eq!(
-        set(FileOpenFlags::STATUS, FileOpenFlags::NONBLOCKING),
-        BrokerResult::StatusFlagsSet
+        set(FileOpenFlags::ASYNC, FileOpenFlags::ASYNC, true),
+        BrokerResult::Fd(FdResponse::FileFailed(FileError::NotSupported))
     );
+    let flags = FileOpenFlags::NONBLOCKING | FileOpenFlags::ASYNC;
     assert_eq!(
-        handle_test_request(&process, BrokerOperation::GetStatusFlags(opened.handle)),
-        BrokerResult::StatusFlags(FileStatusFlags {
-            access: FileAccessMode::WriteOnly,
-            flags: FileOpenFlags::NONBLOCKING,
-        })
+        set(FileOpenFlags::STATUS, flags, false),
+        BrokerResult::Fd(FdResponse::Done)
     );
+    assert_eq!(request(FdOperation::GetStatus(fd)), status(flags));
     assert_eq!(
-        set(FileOpenFlags::PATH, FileOpenFlags::PATH),
+        set(FileOpenFlags::PATH, FileOpenFlags::PATH, false),
         BrokerResult::Error(ErrorCode::UnsupportedOperation)
     );
-    process.close_object_reference(opened.handle).unwrap();
+    process.initial_task().unwrap().close_fd(fd).unwrap();
     assert_eq!(
-        handle_test_request(&process, BrokerOperation::GetStatusFlags(opened.handle)),
+        request(FdOperation::GetStatus(fd)),
         BrokerResult::Error(ErrorCode::UnknownObject)
     );
 }

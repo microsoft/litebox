@@ -629,7 +629,6 @@ mod tests {
     use std::sync::Mutex as StdMutex;
     use std::vec::Vec;
 
-    use litebox_broker_protocol::fs::SetStatusFlagsRequest;
     use litebox_broker_protocol::vsock_socket::VsockPort;
 
     use super::test_handles::*;
@@ -879,15 +878,15 @@ mod tests {
 
     fn set_nonblocking(process: &BrokerProcess, handle: ObjectHandle, nonblocking: bool) {
         process
-            .set_status_flags(SetStatusFlagsRequest {
+            .set_status_flags(
                 handle,
-                mask: FileOpenFlags::NONBLOCKING,
-                flags: if nonblocking {
+                FileOpenFlags::NONBLOCKING,
+                if nonblocking {
                     FileOpenFlags::NONBLOCKING
                 } else {
                     FileOpenFlags::NONE
                 },
-            })
+            )
             .unwrap();
     }
 

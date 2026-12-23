@@ -14,9 +14,8 @@ use litebox_broker_protocol::fd::{
 };
 use litebox_broker_protocol::fs::{
     DirectoryRecordBudget, FileAccessMode, FileDirectoryEntry, FileError, FileMode as Mode,
-    FileOpenFlags, FileSeekWhence as SeekWhence, FileStatus, FileStatusFlags, FileType,
-    FileUser as UserInfo, MAX_FILE_TRANSFER_SIZE, MountOperation, PathAnchor,
-    ReadDirectoryResponse, SetFileTimes,
+    FileOpenFlags, FileSeekWhence as SeekWhence, FileStatus, FileType, FileUser as UserInfo,
+    MAX_FILE_TRANSFER_SIZE, MountOperation, PathAnchor, ReadDirectoryResponse, SetFileTimes,
 };
 
 use litebox_platform::time::TimeProvider;
@@ -32,8 +31,8 @@ use litebox_platform::buffer::{Buffer, ReadBuffer, WriteBuffer};
 use super::errors::{
     ChmodError, ChownError, CreateNodeError, FilePathError, FileStatusError, LockError, MkdirError,
     OpenError, PathError, ReadDirError, ReadError, RenameError, RmdirError, SeekError,
-    SetTimesError, SharedObjectError, StatusFlagsError, SymlinkError, SyncError,
-    TerminalControlError, TruncateError, UnlinkError, WalkError, WriteError,
+    SetTimesError, SharedObjectError, SymlinkError, SyncError, TerminalControlError, TruncateError,
+    UnlinkError, WalkError, WriteError,
 };
 
 /// A file's host shared object, as returned by [`LiteBox::fd_shared_object`].
@@ -176,9 +175,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
         flags: FileOpenFlags,
         mode: Mode,
     ) -> Result<File<Platform>, OpenError> {
-        if FileOpenFlags::from_bits(flags.bits()).is_none() {
-            return Err(OpenError::AccessNotAllowed);
-        }
         let broker = self.broker_control().ok_or(OpenError::Io)?;
         let dir = Self::path_anchor(&broker, dir, path)?;
         let handle = broker
@@ -225,6 +221,18 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
             FdResponse::FileFailed(error) => Ok(Err(error.into())),
             response => Ok(Ok(response)),
         }
+    }
+
+    /// Reads the guest-visible path of an open descriptor. `None` denotes an unnamed file.
+    pub fn fd_path(
+        &self,
+        fd: GuestFd,
+        directory: bool,
+    ) -> Result<Result<Option<String>, FileError>, ErrorCode> {
+        Ok(self
+            .broker_control()
+            .ok_or(ErrorCode::PeerClosed)?
+            .fd_path(fd, directory)?)
     }
 
     /// Reads one batch at the descriptor's shared directory cursor.
@@ -550,7 +558,7 @@ impl Default for Context {
     }
 }
 
-// XXX: Handle-based operations remain for the ELF loaders and the macOS shim.
+// XXX: Handle-based operations remain for the ELF loaders.
 /// A reference to a broker-owned open file, which closes its handle when dropped.
 ///
 /// The broker owns the open file description, such as its offset and status
@@ -687,16 +695,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> File<Platform> {
             .map_err(SetTimesError::from)
     }
 
-    /// Returns the absolute path of the file, with symbolic links resolved.
-    ///
-    /// A directory reports its current path where the backend can determine it, and fails with
-    /// [`FilePathError::NoSuchFileOrDirectory`] once removed. Any other file keeps the name it was
-    /// opened by, under the current path of the directory it was opened relative to; its own
-    /// later renames or removals are not reflected.
-    pub fn path(&self) -> Result<String, FilePathError> {
-        Ok(self.broker.handle_file_path(self.handle)??)
-    }
-
     /// Records this open regular file as the file of the program image the calling process runs,
     /// which its procfs `exe` link then names. Processes it creates later inherit it.
     /// If `close_on_exec` is true, also closes descriptors marked close-on-exec.
@@ -709,23 +707,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> File<Platform> {
             .broker
             .set_process_executable(self.handle, close_on_exec, io)
             .map_err(|_| OpenError::Io)??)
-    }
-
-    /// Returns the access mode and status flags of the file's open file description.
-    pub fn get_status_flags(&self) -> Result<FileStatusFlags, StatusFlagsError> {
-        Ok(self.broker.get_status_flags(self.handle)?)
-    }
-
-    /// Changes the status flags in `mask`, within [`FileOpenFlags::STATUS`], of the file's open
-    /// file description to their values in `flags`.
-    ///
-    /// Every reference to the open file description, in any process, sees the change.
-    pub fn set_status_flags(
-        &self,
-        mask: FileOpenFlags,
-        flags: FileOpenFlags,
-    ) -> Result<(), StatusFlagsError> {
-        Ok(self.broker.set_status_flags(self.handle, mask, flags)?)
     }
 
     /// Runs `try_op` once, or, given `wait`, until it stops returning [`TryOpError::TryAgain`],
@@ -909,12 +890,6 @@ impl From<FileError> for FilePathError {
 impl From<BrokerControlError> for FilePathError {
     fn from(error: BrokerControlError) -> Self {
         broker_fd_error(error, Self::ClosedFd, Self::Io, Self::Io)
-    }
-}
-
-impl From<BrokerControlError> for StatusFlagsError {
-    fn from(error: BrokerControlError) -> Self {
-        broker_fd_error(error, Self::ClosedFd, Self::PathOnly, Self::Io)
     }
 }
 

@@ -4429,11 +4429,11 @@ fn nonblocking_waitall_peek_peeks_what_is_queued() {
     host.write_all(b"x").unwrap();
     wait_for_readiness_publication(&publications, socket, ReadinessFlags::READ);
     process
-        .set_status_flags(litebox_broker_protocol::fs::SetStatusFlagsRequest {
-            handle: socket,
-            mask: FileOpenFlags::NONBLOCKING,
-            flags: FileOpenFlags::NONBLOCKING,
-        })
+        .set_status_flags(
+            socket,
+            FileOpenFlags::NONBLOCKING,
+            FileOpenFlags::NONBLOCKING,
+        )
         .unwrap();
     let mut peeked = [0_u8; 4];
     assert_eq!(

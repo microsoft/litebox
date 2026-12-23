@@ -575,17 +575,6 @@ impl From<litebox::fs::errors::LockError> for Errno {
     }
 }
 
-impl From<litebox::fs::errors::StatusFlagsError> for Errno {
-    fn from(value: litebox::fs::errors::StatusFlagsError) -> Self {
-        match value {
-            litebox::fs::errors::StatusFlagsError::ClosedFd
-            | litebox::fs::errors::StatusFlagsError::PathOnly => Errno::EBADF,
-            litebox::fs::errors::StatusFlagsError::Io => Errno::EIO,
-            _ => unimplemented!(),
-        }
-    }
-}
-
 impl From<litebox_broker_protocol::socket::SocketError> for Errno {
     fn from(error: litebox_broker_protocol::socket::SocketError) -> Self {
         use litebox_broker_protocol::socket::SocketError as E;

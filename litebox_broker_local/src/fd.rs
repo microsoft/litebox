@@ -145,7 +145,7 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
                 count, more: again, ..
             } if matches!(
                 transfer,
-                FdIoMode::Read | FdIoMode::ReadNext { .. } | FdIoMode::Map { .. }
+                FdIoMode::Read | FdIoMode::ReadNext { .. } | FdIoMode::Map(_)
             ) && (!again || (more && count != 0 && count as usize == bytes.len())) =>
             {
                 count as usize

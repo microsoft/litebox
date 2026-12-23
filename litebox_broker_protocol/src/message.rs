@@ -4,12 +4,11 @@
 use crate::error::ErrorCode;
 use crate::fd::{FdCreate, FdFileOperation, FdOperation, FdRequest, FdResponse, GuestFd, IoTarget};
 use crate::fs::{
-    ChmodFileRequest, ChownFileRequest, FileError, FilePathResponse, FileStatus, FileStatusFlags,
-    FileUser, HandleFilePathRequest, HandleFileStatusRequest, MountFileRequest, OpenFileRequest,
-    OpenFileResponse, PathAnchor, PathFileStatusRequest, ReadFileRequest, ReadFileResponse,
-    ReadLinkFileRequest, RenameFileRequest, RmdirFileRequest, SeekFileRequest, SeekFileResponse,
-    SetStatusFlagsRequest, SetTimesFileRequest, SymlinkFileRequest, UnlinkFileRequest,
-    WriteFileRequest, WriteFileResponse,
+    ChmodFileRequest, ChownFileRequest, FdPathRequest, FileError, FilePathResponse, FileStatus,
+    FileUser, HandleFileStatusRequest, MountFileRequest, OpenFileRequest, OpenFileResponse,
+    PathAnchor, PathFileStatusRequest, ReadFileRequest, ReadFileResponse, ReadLinkFileRequest,
+    RenameFileRequest, RmdirFileRequest, SeekFileRequest, SeekFileResponse, SetTimesFileRequest,
+    SymlinkFileRequest, UnlinkFileRequest, WriteFileRequest, WriteFileResponse,
 };
 use crate::key::{
     AddKeyRequest, ComputeKeyRequest, JoinSessionKeyringRequest, KeyError, KeyId, KeyInfo,
@@ -58,13 +57,9 @@ wire_enum! {
         Thread(ThreadRequest),
         /// Close one broker object reference.
         CloseObject(ObjectHandle),
-        // XXX: Windows and macOS still need handle-addressed readiness and status operations.
+        // XXX: Handle clients still need handle-addressed readiness.
         /// Check the current readiness of a broker-owned object.
         CheckReadiness(ObjectHandle),
-        /// Read the access mode and status flags of a broker-owned object.
-        GetStatusFlags(ObjectHandle),
-        /// Change status flags of a broker-owned object.
-        SetStatusFlags(SetStatusFlagsRequest),
         /// Fill a shared buffer with cryptographically secure random bytes.
         FillRandom(SharedBufferSequence),
         /// File request family.
@@ -134,7 +129,7 @@ impl BrokerOperation {
                 | FileRequest::SetPathTimes { path: buffer, .. }
                 | FileRequest::GetCwd { buffer, .. }
                 | FileRequest::Rmdir(RmdirFileRequest { path: buffer, .. })
-                | FileRequest::HandlePath(HandleFilePathRequest { buffer, .. })
+                | FileRequest::FdPath(FdPathRequest { buffer, .. })
                 | FileRequest::ReadLink(ReadLinkFileRequest { buffer, .. })
                 | FileRequest::Symlink(SymlinkFileRequest { buffer, .. }),
             )
@@ -159,8 +154,6 @@ impl BrokerOperation {
             | Self::Fd(_)
             | Self::CloseObject(_)
             | Self::CheckReadiness(_)
-            | Self::GetStatusFlags(_)
-            | Self::SetStatusFlags(_)
             | Self::ProcessGroup(_)
             | Self::ReadClocks
             | Self::Signal(_)
@@ -487,10 +480,6 @@ wire_enum! {
         ObjectClosed,
         /// Current readiness of a broker-owned object.
         Readiness(ReadinessFlags),
-        /// Access mode and status flags of a broker-owned object.
-        StatusFlags(FileStatusFlags),
-        /// Status flags of a broker-owned object were changed.
-        StatusFlagsSet,
         /// The requested shared buffer was filled with random bytes.
         RandomFilled,
         /// File response family.
@@ -702,8 +691,8 @@ wire_enum! {
         HandleStatus(HandleFileStatusRequest),
         /// Change access and modification times by open handle.
         SetTimes(SetTimesFileRequest),
-        /// Read the name of an open file; see [`HandleFilePathRequest`].
-        HandlePath(HandleFilePathRequest),
+        /// Read the name of an open file by descriptor; see [`FdPathRequest`].
+        FdPath(FdPathRequest),
         /// Change mode bits by path.
         Chmod(ChmodFileRequest),
         /// Change ownership by path.
@@ -779,8 +768,8 @@ wire_enum! {
         HandleStatus(FileStatus),
         /// Timestamp updates completed.
         SetTimes,
-        /// Handle-path response.
-        HandlePath(FilePathResponse),
+        /// Descriptor path, or `None` if the descriptor has no guest-visible name.
+        FdPath(Option<FilePathResponse>),
         /// Mode change completed.
         Chmod,
         /// Ownership change completed.

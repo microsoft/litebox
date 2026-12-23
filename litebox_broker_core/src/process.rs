@@ -20,9 +20,7 @@ use crate::signal::ProcessSignals;
 use crate::socket::SocketAccount;
 use crate::{BrokerCore, BrokerError, Result};
 use hashbrown::HashMap;
-use litebox_broker_protocol::fs::{
-    FileAccessMode, FileError, FileOpenFlags, FileStatusFlags, SetStatusFlagsRequest,
-};
+use litebox_broker_protocol::fs::{FileAccessMode, FileError, FileOpenFlags, FileStatusFlags};
 use litebox_broker_protocol::process::{
     AllocateChildRequest, ChildExit, ChildSelector, ChildWaitMode, CloneIo, CpuTime,
     CreateNamespacesRequest, HostName, HostNameKind, HostNames, JoinedNamespaces,
@@ -3710,7 +3708,8 @@ impl BrokerProcess {
     }
 
     /// Returns the access mode and status flags of a broker-owned object.
-    pub fn get_status_flags(&self, handle: ObjectHandle) -> Result<FileStatusFlags> {
+    #[cfg(test)]
+    pub(crate) fn get_status_flags(&self, handle: ObjectHandle) -> Result<FileStatusFlags> {
         let object = self
             .authorized_object_with_any_rights(handle, ObjectRights::WAIT | ObjectRights::WRITE)?;
         object::get_status_flags(&object)
@@ -3719,17 +3718,20 @@ impl BrokerProcess {
     /// Changes status flags of a broker-owned object, which every reference to the object
     /// shares.
     ///
-    /// Fails with [`BrokerError::UnsupportedOperation`] if `request.mask` has flags outside
+    /// Fails with [`BrokerError::UnsupportedOperation`] if `mask` has flags outside
     /// [`FileOpenFlags::STATUS`].
-    pub fn set_status_flags(&self, request: SetStatusFlagsRequest) -> Result<()> {
-        if !FileOpenFlags::STATUS.contains(request.mask) {
+    pub fn set_status_flags(
+        &self,
+        handle: ObjectHandle,
+        mask: FileOpenFlags,
+        flags: FileOpenFlags,
+    ) -> Result<()> {
+        if !FileOpenFlags::STATUS.contains(mask) {
             return Err(BrokerError::UnsupportedOperation);
         }
-        let object = self.authorized_object_with_any_rights(
-            request.handle,
-            ObjectRights::WAIT | ObjectRights::WRITE,
-        )?;
-        object::set_status_flags(&object, request.mask, request.flags)
+        let object = self
+            .authorized_object_with_any_rights(handle, ObjectRights::WAIT | ObjectRights::WRITE)?;
+        object::set_status_flags(&object, mask, flags)
     }
 
     /// Replaces `current`, this process's file service, with `view`, and its working directories
@@ -4183,7 +4185,7 @@ mod tests {
     };
     use litebox_broker_protocol::fs::{
         FileAccessMode, FileError, FileMode, FileOpenFlags, FileSeekWhence, FileStatusFlags,
-        FileType, FileUser, SetStatusFlagsRequest, decode_directory_entries,
+        FileType, FileUser, decode_directory_entries,
     };
     use litebox_broker_protocol::process::ChildWaitMode::{Collect, Peek};
     use litebox_broker_protocol::process::{
@@ -4458,11 +4460,11 @@ mod tests {
             Err(BrokerError::WouldBlock)
         );
         child
-            .set_status_flags(SetStatusFlagsRequest {
-                handle: child_event,
-                mask: FileOpenFlags::NONBLOCKING,
-                flags: FileOpenFlags::NONBLOCKING,
-            })
+            .set_status_flags(
+                child_event,
+                FileOpenFlags::NONBLOCKING,
+                FileOpenFlags::NONBLOCKING,
+            )
             .unwrap();
         assert_eq!(
             parent.get_status_flags(event),
@@ -7166,7 +7168,7 @@ mod tests {
                 mode: DirectoryReadMode::List(0),
             };
             let result = crate::fs::fd_operation(&task, fd, operation, Some(&mut page));
-            assert_eq!(task.close_fd(fd), Ok(()));
+            assert_eq!(task.close_fd(fd), Ok(Some(directory)));
             result
         };
         let mut page = [0; 512];
@@ -7872,7 +7874,11 @@ mod tests {
         let root = root.initial_task().unwrap();
         root.fd_status(
             pidfd,
-            Some((FileOpenFlags::NONBLOCKING, FileOpenFlags::NONBLOCKING)),
+            Some((
+                FileOpenFlags::NONBLOCKING,
+                FileOpenFlags::NONBLOCKING,
+                false,
+            )),
         )
         .unwrap();
         assert_eq!(

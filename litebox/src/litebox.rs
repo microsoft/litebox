@@ -179,6 +179,12 @@ impl<Platform: RawSyncPrimitivesProvider> LiteBox<Platform> {
         self.x.descriptors.write()
     }
 
+    /// Whether this instance was created with a broker association, even if it has since failed.
+    #[must_use]
+    pub fn has_broker(&self) -> bool {
+        self.x.broker.is_some()
+    }
+
     pub(crate) fn broker_control(&self) -> Option<Arc<dyn broker::BrokerControl>> {
         self.x.broker.clone()
     }

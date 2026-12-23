@@ -31,7 +31,7 @@ use litebox_broker_core::{
 };
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fs::{
-    ChmodFileRequest, ChownFileRequest, FileError, FilePathResponse, HandleFilePathRequest,
+    ChmodFileRequest, ChownFileRequest, FdPathRequest, FileError, FilePathResponse,
     HandleFileStatusRequest, MAX_FILE_TRANSFER_SIZE, MountFileRequest, MountOperation,
     OpenFileRequest, OpenFileResponse, PathFileStatusRequest, ReadFileRequest, ReadFileResponse,
     ReadLinkFileRequest, RenameFileRequest, RmdirFileRequest, SeekFileRequest, SeekFileResponse,
@@ -479,14 +479,6 @@ fn handle_request<Memory: SharedMemory>(
         BrokerOperation::CheckReadiness(handle) => process
             .check_readiness(handle)
             .map(BrokerResult::Readiness)
-            .map_err(RequestFailure::from),
-        BrokerOperation::GetStatusFlags(handle) => process
-            .get_status_flags(handle)
-            .map(BrokerResult::StatusFlags)
-            .map_err(RequestFailure::from),
-        BrokerOperation::SetStatusFlags(request) => process
-            .set_status_flags(request)
-            .map(|()| BrokerResult::StatusFlagsSet)
             .map_err(RequestFailure::from),
         BrokerOperation::Process(request) => {
             handle_process_request(process, request, shared_buffers, readiness_sink)
@@ -989,13 +981,21 @@ fn handle_file_request<Memory: SharedMemory>(
                 )
             })
         }
-        FileRequest::HandlePath(HandleFilePathRequest { handle, buffer }) => {
+        FileRequest::FdPath(FdPathRequest {
+            fd,
+            directory,
+            buffer,
+        }) => {
             validate_shared_buffer(buffer, SHARED_BUFFER_SLOT_SIZE)?;
-            let path = litebox_broker_core::fs::handle_path(process, handle)
-                .map_err(RequestFailure::from)?;
             Ok(
-                match write_file_path_response(shared_buffers, buffer, path)? {
-                    Ok(response) => FileResponse::HandlePath(response),
+                match process.initial_task()?.fd_guest_path(fd, directory)? {
+                    Ok(Some(path)) => {
+                        match write_file_path_response(shared_buffers, buffer, Ok(path))? {
+                            Ok(response) => FileResponse::FdPath(Some(response)),
+                            Err(error) => FileResponse::Failed(error),
+                        }
+                    }
+                    Ok(None) => FileResponse::FdPath(None),
                     Err(error) => FileResponse::Failed(error),
                 },
             )

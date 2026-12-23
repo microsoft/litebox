@@ -25,7 +25,7 @@ use alloc::{
 use core::ops::Range;
 use litebox_broker_protocol::{
     ObjectHandle,
-    fd::{FdIoMode, FileTarget, GuestFd},
+    fd::{FdIoMode, FileTarget, GuestFd, MappingTarget},
     fs::FileStatus,
     segment::SegmentId,
 };
@@ -192,9 +192,7 @@ impl<Platform: ShimPlatform> MappedFile<'_, Platform> {
                 *fd,
                 buf,
                 Some(offset),
-                FdIoMode::Map {
-                    expected: Some(*object),
-                },
+                FdIoMode::Map(MappingTarget::Expected(*object)),
                 None,
             ),
         }
@@ -1606,11 +1604,11 @@ mod tests {
             super::GuestFd::try_from(fd).unwrap(),
             &mut [0u8][..],
             Some(0),
-            super::FdIoMode::Map { expected: None },
+            super::FdIoMode::Map(super::MappingTarget::Current),
             Some(&mut key),
         )
         .unwrap();
-        key.expect("the broker should identify the file")
+        key.expect("the broker should identify the file").object
     }
 
     fn runtime_patch_state(
