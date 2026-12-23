@@ -87,7 +87,8 @@ impl ObjectGrant {
         &self.object
     }
 
-    pub(crate) fn into_unheld(self) -> (Arc<RwLock<ObjectEntry>>, ObjectRights) {
+    /// Consumes the grant, releasing any Unix socket hold.
+    pub(crate) fn into_parts(self) -> (Arc<RwLock<ObjectEntry>>, ObjectRights) {
         (self.object, self.rights)
     }
 }

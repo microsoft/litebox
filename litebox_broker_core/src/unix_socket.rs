@@ -32,7 +32,7 @@
 use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use hashbrown::HashMap;
 use litebox_broker_protocol::ObjectHandle;
@@ -783,7 +783,6 @@ fn accept(
                 Err(BrokerError::would_block(lease.nonblocking))
             };
         };
-        accepted.in_listener_backlog.store(false, Ordering::SeqCst);
         listener
             .sockets
             .refund(&listener.quota, CONNECTION_OVERHEAD);
@@ -825,6 +824,7 @@ fn send(
 ) -> Result<UnixSocketResult<usize>> {
     let nonblocking = nonblocking || lease.nonblocking;
     let socket = &lease.socket;
+    let carries_socket = carrying.objects.iter().any(InFlightObject::is_socket);
     let result = match socket.kind {
         SocketType::Stream => socket.send_stream(address.is_some(), data, carrying, nonblocking),
         SocketType::Datagram => {
@@ -843,7 +843,12 @@ fn send(
         SocketType::SeqPacket => socket.send_record(data, carrying, nonblocking),
         _ => Err(BrokerError::Internal),
     };
-    socket.sockets.collect_after_queuing();
+    // The last hold may have closed during the send. We expect socket passing
+    // to be rare, so scan after enqueue instead of tracking potential cycles
+    // through receivers and listener backlogs. Queuing N sockets can cost O(N^2).
+    if carries_socket && carrying.is_empty() {
+        socket.sockets.collect_possible_garbage();
+    }
     result
 }
 
@@ -1170,12 +1175,6 @@ pub(crate) struct UnixSockets {
     /// received. Every carried socket joins and leaves flight under this
     /// lock, which the collector holds throughout.
     in_flight: Mutex<InFlight>,
-    /// Queuing a socket increments this generation if it could form a cycle.
-    /// Zero lets the collector skip the scan.
-    cycle_generation: AtomicUsize,
-    /// Whether a queuing moved a socket that nothing holds into a carried
-    /// socket's queue, after which a sender must collect.
-    recheck: AtomicBool,
     /// Bytes charged for data queued in every socket. Processes' charges
     /// change only under this lock too, so a charge commits both or neither.
     queued: Mutex<usize>,
@@ -1192,8 +1191,6 @@ impl UnixSockets {
         Self {
             names: RwLock::new(HashMap::new()),
             in_flight: Mutex::new(InFlight::default()),
-            cycle_generation: AtomicUsize::new(0),
-            recheck: AtomicBool::new(false),
             queued: Mutex::new(0),
             max_queued: limits.max_total_unix_socket_bytes,
             max_queued_per_process: limits.max_unix_socket_bytes_per_process,
@@ -1242,53 +1239,15 @@ impl UnixSockets {
         drop(self.in_flight.lock());
     }
 
-    /// Notes that messages carrying `objects` were queued for `receiver`,
-    /// which may close a cycle of carried sockets if the messages carry a
-    /// socket and `receiver` is carried itself or reached only through its
-    /// listener's backlog.
-    ///
-    /// Called with `receiver`'s incoming channel locked, so a collection
-    /// either sees the queued messages or ran before the check here.
-    fn note_queued(&self, receiver: &Socket, objects: &[InFlightObject]) {
-        if objects.iter().any(InFlightObject::is_socket)
-            && (receiver.in_flight_refs.load(Ordering::SeqCst) != 0
-                || receiver.in_listener_backlog.load(Ordering::SeqCst))
-        {
-            self.cycle_generation.fetch_add(1, Ordering::SeqCst);
-            // A socket whose last hold went while the send carried it was
-            // live then only through the send.
-            if objects.iter().any(|object| {
-                object
-                    .socket
-                    .as_ref()
-                    .is_some_and(|socket| socket.holders.load(Ordering::SeqCst) == 0)
-            }) {
-                self.recheck.store(true, Ordering::SeqCst);
-            }
-        }
-    }
-
-    /// Collects the garbage a queuing may have left, once the sender holds no
-    /// lock.
-    fn collect_after_queuing(&self) {
-        if self.recheck.load(Ordering::Relaxed) && self.recheck.swap(false, Ordering::SeqCst) {
-            self.collect_possible_garbage();
-        }
-    }
-
-    /// Reclaims garbage even if none was noted since the last collection,
-    /// while queued messages may carry sockets in a cycle.
+    /// Reclaims garbage even if no discarded reference flagged it.
     fn collect_possible_garbage(&self) {
-        if self.cycle_generation.load(Ordering::SeqCst) != 0 {
-            self.in_flight.lock().maybe_garbage = true;
-            self.collect_garbage();
-        }
+        self.in_flight.lock().maybe_garbage = true;
+        self.collect_garbage();
     }
 
     /// Reclaims the carried sockets that only messages queued in such sockets
     /// reach, discarding the messages queued for them, if garbage may have
-    /// been left since the last collection and queued messages may carry
-    /// sockets in a cycle.
+    /// been left since the last collection.
     ///
     /// Like Linux's collector, this finds the carried sockets that no process
     /// holds, and keeps those that messages queued in other sockets reach,
@@ -1308,46 +1267,21 @@ impl UnixSockets {
     }
 
     fn collect_garbage_pass(&self) -> bool {
-        let generation = self.cycle_generation.load(Ordering::SeqCst);
-        if generation == 0 {
-            return false;
-        }
         // Declared before the lock, so they drop after it is released, since
         // dropping them may close sockets.
-        let mut candidates = HashMap::new();
         let mut discarded = Vec::new();
         let mut held = Vec::new();
         let mut wakeups = Vec::new();
         let completed = {
             let mut in_flight = self.in_flight.lock();
-            if !core::mem::take(&mut in_flight.maybe_garbage) {
+            if !in_flight.maybe_garbage {
                 return false;
             }
-            match purge_garbage(
-                &in_flight,
-                &mut candidates,
-                &mut discarded,
-                &mut wakeups,
-                &mut held,
-            ) {
-                Ok(true) => true,
-                Ok(false) => {
-                    // A queuing that raced the search changed the generation,
-                    // so it keeps its cycle noted.
-                    let _ = self.cycle_generation.compare_exchange(
-                        generation,
-                        0,
-                        Ordering::SeqCst,
-                        Ordering::SeqCst,
-                    );
-                    true
-                }
-                // A later collection retries what this one could not finish.
-                Err(_) => {
-                    in_flight.maybe_garbage = true;
-                    false
-                }
-            }
+            let completed =
+                purge_garbage(&in_flight, &mut discarded, &mut wakeups, &mut held).is_ok();
+            // A later collection retries what this one could not finish.
+            in_flight.maybe_garbage = !completed;
+            completed
         };
         for wakeups in wakeups {
             wakeups.wake();
@@ -1373,46 +1307,29 @@ impl UnixSockets {
     }
 }
 
-/// Purges the garbage among the carried sockets of `in_flight`, examining
-/// them as `candidates`, adding the discarded data to `discarded`, the
-/// senders to wake to `wakeups`, and the backlogs examined to `held`, and
-/// returns whether any carried socket's messages carry a socket.
+/// Purges unreachable sockets, leaving discarded data, wakeups and examined
+/// backlogs for the caller to release outside the registry lock.
 fn purge_garbage(
     in_flight: &InFlight,
-    candidates: &mut HashMap<usize, Candidate>,
     discarded: &mut Vec<Queue>,
     wakeups: &mut Vec<Wakeups<Socket>>,
     held: &mut Vec<Arc<Socket>>,
-) -> Result<bool> {
+) -> Result<()> {
+    let mut candidates = HashMap::new();
     candidates
         .try_reserve(in_flight.sockets.len())
         .map_err(|_| BrokerError::OutOfMemory)?;
     for (&key, socket) in &in_flight.sockets {
         if socket.holders.load(Ordering::SeqCst) == 0 {
-            candidates.insert(
-                key,
-                Candidate {
-                    socket: Arc::clone(socket),
-                    in_flight_refs: socket.in_flight_refs.load(Ordering::SeqCst),
-                    internal: 0,
-                    children: Vec::new(),
-                    live: false,
-                },
-            );
+            candidates.insert(key, Candidate::default());
         }
     }
-    let mut nested = false;
     for (key, socket) in &in_flight.sockets {
-        let candidate = candidates.contains_key(key);
-        if !candidate && nested {
+        if !candidates.contains_key(key) {
             continue;
         }
         let mut children = Vec::new();
         socket.carried_socket_keys(&mut children, held)?;
-        nested |= !children.is_empty();
-        if !candidate {
-            continue;
-        }
         for child in &children {
             if let Some(child) = candidates.get_mut(child) {
                 child.internal += 1;
@@ -1428,8 +1345,8 @@ fn purge_garbage(
     let mut live = Vec::new();
     live.try_reserve_exact(candidates.len())
         .map_err(|_| BrokerError::OutOfMemory)?;
-    for (key, candidate) in candidates.iter_mut() {
-        if candidate.internal < candidate.in_flight_refs {
+    for (key, candidate) in &mut candidates {
+        if candidate.internal < in_flight.sockets[key].in_flight_refs.load(Ordering::SeqCst) {
             candidate.live = true;
             live.push(*key);
         }
@@ -1447,10 +1364,12 @@ fn purge_garbage(
             }
         }
     }
-    for candidate in candidates.values().filter(|candidate| !candidate.live) {
-        candidate.socket.purge_all(discarded, wakeups, held)?;
+    for (key, candidate) in &candidates {
+        if !candidate.live {
+            in_flight.sockets[key].purge_all(discarded, wakeups, held)?;
+        }
     }
-    Ok(nested)
+    Ok(())
 }
 
 /// Sockets carried by messages. Each `Arc` keeps its address unique while registered.
@@ -1462,11 +1381,9 @@ struct InFlight {
 }
 
 /// A carried socket the collector examines.
+#[derive(Default)]
 struct Candidate {
-    socket: Arc<Socket>,
-    /// Number of carried references to it.
-    in_flight_refs: usize,
-    /// Number of those that candidates' messages, including its own, hold.
+    /// Number of references held by candidates' messages, including its own.
     internal: usize,
     /// Keys of the carried sockets this socket's messages carry.
     children: Vec<usize>,
@@ -1866,9 +1783,6 @@ struct Socket {
     in_flight_refs: AtomicUsize,
     /// Number of [`SocketHold`]s on the socket.
     holders: AtomicUsize,
-    /// Whether the socket is a connection waiting in a listener's backlog,
-    /// whose messages only that listener reaches.
-    in_listener_backlog: AtomicBool,
 }
 
 struct State {
@@ -2032,7 +1946,6 @@ impl Socket {
             watchers: Mutex::new(ReadinessWatchers::default()),
             in_flight_refs: AtomicUsize::new(0),
             holders: AtomicUsize::new(0),
-            in_listener_backlog: AtomicBool::new(false),
         }
     }
 
@@ -2173,7 +2086,6 @@ impl Socket {
                     peer_name: state.name.clone(),
                 },
             ));
-            server.in_listener_backlog.store(true, Ordering::SeqCst);
             state.connection = Connection::Connected {
                 peer: Arc::downgrade(&server),
                 peer_name: listener_name,
@@ -2303,12 +2215,10 @@ impl Socket {
             }
             if !carrying.is_empty() {
                 let end = channel.queue.head + channel.queue.bytes.len() as u64;
-                let objects = carrying.take();
-                self.sockets.note_queued(&peer, &objects);
                 channel.queue.carried.push_back(StreamObjects {
                     start: end - length as u64,
                     end,
-                    objects,
+                    objects: carrying.take(),
                 });
             }
             channel.add(charge);
@@ -2446,7 +2356,6 @@ impl Socket {
             return Err(BrokerError::OutOfMemory);
         }
         datagram.objects = carrying.take();
-        self.sockets.note_queued(receiver, &datagram.objects);
         channel.queue.datagrams.push_back(datagram);
         channel.add(charge);
         Ok(Ok(()))

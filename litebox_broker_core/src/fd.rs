@@ -1079,7 +1079,7 @@ impl BrokerTask<'_> {
         &self,
         fd: GuestFd,
     ) -> Result<(Arc<RwLock<ObjectEntry>>, ObjectRights)> {
-        Ok(self.fd_open_file(fd)?.object.into_unheld())
+        Ok(self.fd_open_file(fd)?.object.into_parts())
     }
 
     /// Opens the file in a descriptor slot, which holds its object as the slot does.
