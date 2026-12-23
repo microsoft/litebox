@@ -15,10 +15,14 @@ on:
       - deleted
   merge_group:
 
-# One group per PR (or merge group ref); comment runs get their own group so they never cancel checks.
-# New runs cancel in-progress ones, except PR edits, which wait and replace any pending run instead.
+# Comment runs and skipped PR edits get their own groups so they never replace pending checks.
+# PR edits that run the check can replace pending checks but don't cancel in-progress checks.
 concurrency:
-  group: ${{ github.workflow }}-${{ (github.event_name == 'issue_comment' && github.run_id) || github.event.pull_request.number || github.ref }}
+  group: >-
+    ${{ github.workflow }}-${{ ((github.event_name == 'issue_comment' ||
+    (github.event_name == 'pull_request' && github.event.action == 'edited' &&
+    !github.event.changes.base && !github.event.pull_request.head.repo.fork)) && github.run_id) ||
+    github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name != 'pull_request' || github.event.action != 'edited' }}
 
 permissions:
@@ -28,6 +32,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Reuse dependency builds across placeholder workspaces. Don't cache this across runs: rustdoc JSON can go stale.
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
 
 jobs:
   rerun_fork_check:
@@ -66,11 +72,17 @@ jobs:
             exit 0
           fi
           HEAD_SHA=$(jq -r '.head.sha' <<<"$PR")
-          RUN_ID=$(curl --fail-with-body -sS \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H 'Accept: application/vnd.github+json' \
-            "$API_URL/repos/$REPOSITORY/actions/workflows/semver-checks.yml/runs?event=pull_request&head_sha=$HEAD_SHA&per_page=10" | \
-            jq -r --argjson pr_number "$PR_NUMBER" '[.workflow_runs[] | select(any(.pull_requests[]?; .number == $pr_number))] | first | .id // empty')
+          PER_PAGE=10
+          for ((PAGE=1; ; PAGE++)); do
+            RUNS=$(curl --fail-with-body -sS \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H 'Accept: application/vnd.github+json' \
+              "$API_URL/repos/$REPOSITORY/actions/workflows/semver-checks.yml/runs?event=pull_request&head_sha=$HEAD_SHA&per_page=$PER_PAGE&page=$PAGE")
+            RUN_ID=$(jq -r --argjson pr_number "$PR_NUMBER" '[.workflow_runs[] | select(.conclusion != "skipped" and any(.pull_requests[]?; .number == $pr_number))] | first | .id // empty' <<<"$RUNS")
+            if [ -n "$RUN_ID" ] || [ "$(jq '.workflow_runs | length' <<<"$RUNS")" -lt "$PER_PAGE" ]; then
+              break
+            fi
+          done
           if [ -z "$RUN_ID" ]; then
             echo 'No pull_request semver-checks run exists for this commit yet.' >&2
             exit 1
@@ -82,7 +94,10 @@ jobs:
 
   semver_checks:
     name: Check SemVer Correctness
-    if: ${{ github.event_name != 'issue_comment' }}
+    # Keep enforcing the required documentation check on fork PR edits.
+    if: >-
+      ${{ github.event_name == 'pull_request' &&
+      (github.event.action != 'edited' || github.event.changes.base || github.event.pull_request.head.repo.fork) }}
     runs-on: ubuntu-latest
     steps:
       - name: Check out repo
