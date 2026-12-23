@@ -170,12 +170,10 @@ fn setup(arguments: &Spec) -> Result<Option<(File, CString)>, Failure> {
 /// with a pod archive (see `TarRo`), each path is archived once, a hard link names an earlier
 /// entry, and entries other than files, directories, symlinks and hard links are skipped.
 fn unpack(image: &Path, root: &Path) -> io::Result<()> {
-    let open = || -> io::Result<tar::Archive<File>> {
-        let mut archive = tar::Archive::new(File::open(image)?);
-        archive.set_preserve_permissions(true);
-        Ok(archive)
-    };
-    let mut archive = open()?;
+    // Batch tar's small header and payload reads across the shared filesystem.
+    let reader = io::BufReader::with_capacity(256 * 1024, File::open(image)?);
+    let mut archive = tar::Archive::new(reader);
+    archive.set_preserve_permissions(true);
     let mut root_mode = None;
     // Last, so that their modes keep out none of their entries.
     let mut directories = Vec::new();
@@ -236,14 +234,12 @@ fn unpack(image: &Path, root: &Path) -> io::Result<()> {
     std::fs::set_permissions(root, std::fs::Permissions::from_mode(mode))
 }
 
-/// The largest entry that hard links name whose data `copy_links` reads once, for all of them.
+/// The largest hard-link target `copy_links` buffers in memory.
 const MAX_HELD_LINK_DATA: u64 = 8 << 20;
 
-/// Unpacks each entry of `archive` that hard links name, by `targets`, at their paths: from its
-/// own header, so that neither their modes nor their kinds matter, with its times as `tar`'s
-/// unpacking sets them, and its data read from the archive `data` at its offsets, once if small (see
-/// [`MAX_HELD_LINK_DATA`]), else as each copy is written. As `unpack`, skips other kinds than files
-/// and symlinks.
+/// Copies hard-link targets to their aliases using the target's kind, mode and times.
+/// Read each file's data from the archive once during this pass. For targets larger than
+/// [`MAX_HELD_LINK_DATA`], keep the first guest copy open as the source for later copies.
 fn copy_links(data: &File, root: &Path, targets: &HashMap<PathBuf, PathBuf>) -> io::Result<()> {
     use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
 
@@ -276,13 +272,16 @@ fn copy_links(data: &File, root: &Path, targets: &HashMap<PathBuf, PathBuf>) -> 
         } else {
             None
         };
+        let mut first = None;
         for path in paths {
             let Some(at) = inside(&root, path)? else {
                 continue;
             };
             match kind {
                 tar::EntryType::Regular | tar::EntryType::Continuous => {
+                    let keep = held.is_none() && first.is_none();
                     let mut file = std::fs::OpenOptions::new()
+                        .read(keep)
                         .write(true)
                         .create_new(true)
                         .mode(if mode.is_some() { 0o600 } else { 0o666 })
@@ -291,12 +290,13 @@ fn copy_links(data: &File, root: &Path, targets: &HashMap<PathBuf, PathBuf>) -> 
                     if let Some(held) = &held {
                         file.write_all(held)?;
                     } else {
+                        let (source, base) = first.as_ref().map_or((data, start), |file| (file, 0));
                         let mut buffer = vec![0; 1 << 16];
                         let mut offset = 0;
                         while offset < size {
                             let length = usize::try_from((size - offset).min(1 << 16))
                                 .map_err(io::Error::other)?;
-                            data.read_exact_at(&mut buffer[..length], start + offset)?;
+                            source.read_exact_at(&mut buffer[..length], base + offset)?;
                             file.write_all(&buffer[..length])?;
                             offset += length as u64;
                         }
@@ -306,6 +306,9 @@ fn copy_links(data: &File, root: &Path, targets: &HashMap<PathBuf, PathBuf>) -> 
                     }
                     if let Some(mode) = mode {
                         file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+                    }
+                    if keep {
+                        first = Some(file);
                     }
                 }
                 tar::EntryType::Symlink => {
@@ -319,6 +322,9 @@ fn copy_links(data: &File, root: &Path, targets: &HashMap<PathBuf, PathBuf>) -> 
                 }
                 _ => {}
             }
+        }
+        if links.is_empty() {
+            break;
         }
     }
     match links.into_keys().next() {
@@ -491,9 +497,9 @@ mod tests {
         assert!(!outside.join("sub").exists());
     }
 
-    /// A link to an entry too large to hold is copied from the archive as it is written.
+    /// Copies of an entry too large to hold include the final partial chunk.
     #[test]
-    fn a_link_to_a_large_file_is_copied_from_the_archive() {
+    fn links_to_a_large_file_copy_all_its_data() {
         let dir = tempfile::tempdir().unwrap();
         let image = dir.path().join("image.tar");
         let mut builder = Builder::new(std::fs::File::create(&image).unwrap());
@@ -512,11 +518,13 @@ mod tests {
         link.set_entry_type(EntryType::Link);
         link.set_size(0);
         builder.append_link(&mut link, "alias", "big").unwrap();
+        builder.append_link(&mut link, "other", "big").unwrap();
         builder.into_inner().unwrap();
         let root = dir.path().join("root");
         std::fs::create_dir(&root).unwrap();
         unpack(&image, &root).unwrap();
         assert!(std::fs::read(root.join("alias")).unwrap() == data);
+        assert!(std::fs::read(root.join("other")).unwrap() == data);
     }
 
     /// A short link to an entry whose long path needs ustar's prefix lands at its own path.
