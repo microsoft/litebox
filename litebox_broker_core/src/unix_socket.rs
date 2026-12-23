@@ -32,7 +32,7 @@
 use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use hashbrown::HashMap;
 use litebox_broker_protocol::ObjectHandle;
@@ -1786,11 +1786,10 @@ struct Socket {
     incoming: Channel<Queue, Socket>,
     /// Registrations that receive the socket's readiness.
     watchers: Mutex<ReadinessWatchers>,
-    /// Whether a publication is being delivered. Only one is at a time, so
-    /// the last one reflects the latest state.
-    publishing: AtomicBool,
-    /// Whether a publication awaits delivery.
-    publish_pending: AtomicBool,
+    /// Publications requested since the delivering one last read readiness,
+    /// or zero if none is being delivered. Only one is delivered at a time,
+    /// so the last one reflects the latest state.
+    publish_requests: AtomicUsize,
     /// Number of references to the socket that messages carry, whether
     /// queued, being sent, or being received, which changes only under the
     /// registry lock.
@@ -1958,8 +1957,7 @@ impl Socket {
             }),
             incoming: Channel::new(Queue::default(), CAPACITY),
             watchers: Mutex::new(ReadinessWatchers::default()),
-            publishing: AtomicBool::new(false),
-            publish_pending: AtomicBool::new(false),
+            publish_requests: AtomicUsize::new(0),
             in_flight_refs: AtomicUsize::new(0),
             holders: AtomicUsize::new(0),
         }
@@ -1971,16 +1969,17 @@ impl Socket {
     /// so a publication requested while another is being delivered, even from
     /// within it, is left for that delivery to repeat once it ends.
     fn publish(self: &Arc<Self>) {
-        self.publish_pending.store(true, Ordering::SeqCst);
-        while !self.publishing.swap(true, Ordering::SeqCst) {
-            while self.publish_pending.swap(false, Ordering::SeqCst) {
-                let watchers = self.watchers.lock();
-                watchers.publish(self.readiness());
-            }
-            self.publishing.store(false, Ordering::SeqCst);
-            // A request made after the last delivery but before the release
-            // found the delivery still running.
-            if !self.publish_pending.load(Ordering::SeqCst) {
+        if self.publish_requests.fetch_add(1, Ordering::SeqCst) != 0 {
+            return;
+        }
+        loop {
+            let requests = self.publish_requests.load(Ordering::SeqCst);
+            self.watchers.lock().publish(self.readiness());
+            if self
+                .publish_requests
+                .compare_exchange(requests, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
                 break;
             }
         }
