@@ -586,10 +586,9 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
                             Ok(response) => {
                                 break io_response(response).map(|(count, _)| done + count);
                             }
-                            Err(BrokerControlError::Broker(error)) => break Err(error.into()),
-                            Err(_) => {
+                            Err(error) => {
                                 cancel(target);
-                                break Err(ErrorCode::Internal.into());
+                                break Err(broker_error(error));
                             }
                         };
                     let (bounded, timed) = timeout.get_or_insert_with(|| {
@@ -940,10 +939,6 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
         let broker = self.broker_control().ok_or(ErrorCode::Internal)?;
         let mut wait = self.fd_readiness_wait(cx);
         let request = |operation| broker.fd_request(FdRequest { io, operation });
-        let broker_error = |error| match error {
-            BrokerControlError::Broker(error) => FdIoError::Broker(error),
-            _ => ErrorCode::Internal.into(),
-        };
         let mut timeout = None;
         let mut bounded_cx = None;
         let mut already_connecting = false;
@@ -979,8 +974,8 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
                     (object, retry, true, false, events)
                 }
                 Ok(response) => return Ok(response),
-                Err(BrokerControlError::Broker(error)) => return Err(error.into()),
                 Err(error) => {
+                    // A broker error can occur before the retry is consumed.
                     if let FdIoTarget::Retry(retry) = file {
                         let _ = request(FdOperation::CancelIo(retry));
                     }
@@ -1085,11 +1080,7 @@ impl<'a, P: RawSyncPrimitivesProvider + TimeProvider> SocketWait<'a, P> {
                     self.retry = None;
                     return Ok(response);
                 }
-                Err(BrokerControlError::Broker(error)) => {
-                    self.retry = None;
-                    return Err(error.into());
-                }
-                Err(_) => return Err(ErrorCode::Internal.into()),
+                Err(error) => return Err(broker_error(error)),
             };
             if !self.bounded {
                 self.timed = timeout.is_some();
@@ -1118,6 +1109,13 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> Drop for SocketWait<'_, P> {
                 operation: FdOperation::CancelIo(retry),
             });
         }
+    }
+}
+
+fn broker_error(error: BrokerControlError) -> FdIoError {
+    match error {
+        BrokerControlError::Broker(error) => FdIoError::Broker(error),
+        _ => ErrorCode::Internal.into(),
     }
 }
 
