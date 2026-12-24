@@ -28,6 +28,7 @@ use litebox_broker_protocol::terminal::{
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 use spin::{Mutex, MutexGuard};
 
+use crate::BrokerError;
 use crate::fs::FileResult;
 use crate::fs::errors::{OpenError, PathError, ReadError, WriteError};
 use crate::pid_namespace::PidNamespaceId;
@@ -227,7 +228,7 @@ impl PseudoTerminal {
     fn subsidiary_read(&self, output: &mut dyn ReadBuffer) -> Result<usize, ReadError> {
         let mut state = self.lock();
         if !state.manager_open {
-            return Ok(0);
+            return Err(BrokerError::PeerClosed.into());
         }
         let Some(count) = state.engine.read(output)? else {
             return Err(ReadError::WouldBlock);
@@ -709,7 +710,10 @@ mod tests {
             [(ObjectHandle(1), hung_up)]
         );
         assert_eq!(subsidiary.readiness(), hung_up);
-        assert_eq!(read(subsidiary).unwrap(), b"");
+        assert!(matches!(
+            read(subsidiary),
+            Err(ReadError::Broker(BrokerError::PeerClosed))
+        ));
         assert!(matches!(write(subsidiary, b"x"), Err(WriteError::Io)));
         assert_eq!(
             control(subsidiary, TerminalOperation::GetSettings),
