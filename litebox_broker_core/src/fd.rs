@@ -860,7 +860,7 @@ impl BrokerTask<'_> {
                 fs_file.write(&&*buffer, file.offset, self.file_size_limit())
             } else {
                 match fs_file.read(&mut buffer, file.offset) {
-                    // A terminal hangup aborts a pending read, but new reads see EOF.
+                    // A pseudo-terminal hangup aborts a pending read, but new reads see EOF.
                     Err(BrokerError::PeerClosed) if fs_file.is_terminal() => match target {
                         FdIoTarget::Retry(_) => Ok(Err(FileError::Io)),
                         FdIoTarget::Number { .. } => Ok(Ok(0)),

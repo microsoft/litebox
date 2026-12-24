@@ -1220,6 +1220,10 @@ where
         let read = match read {
             Ok(read) => read,
             Err(ReadError::WouldBlock) => return Err(BrokerError::would_block(nonblocking)),
+            // TODO: `BrokerError::PeerClosed` is overloaded, so callers must also check
+            // `File::is_terminal`. Let callers tell a pending read from a new one (EIO vs.
+            // end-of-file) here instead, so `PeerClosed` is mapped in one place.
+            Err(ReadError::PeerClosed) => return Err(BrokerError::PeerClosed),
             Err(ReadError::Broker(error)) => return Err(error),
             Err(error) => return Ok(Err(file_read_error(error))),
         };
@@ -2615,9 +2619,11 @@ fn file_read_error(error: ReadError) -> FileError {
     match error {
         ReadError::NotAFile => FileError::NotFile,
         ReadError::NotForReading => FileError::NotForReading,
-        ReadError::ClosedFd | ReadError::Io | ReadError::WouldBlock | ReadError::Broker(_) => {
-            FileError::Io
-        }
+        ReadError::ClosedFd
+        | ReadError::Io
+        | ReadError::WouldBlock
+        | ReadError::PeerClosed
+        | ReadError::Broker(_) => FileError::Io,
     }
 }
 
