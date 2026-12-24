@@ -22,6 +22,7 @@ use std::sync::mpsc;
 mod mach;
 mod psynch;
 mod restartable;
+mod sync;
 mod thread;
 mod ulock;
 

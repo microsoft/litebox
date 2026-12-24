@@ -82,10 +82,12 @@ fn msg2(
         descriptors,
         receive_name,
         receive_size,
+        0,
     )
 }
 
-/// `mach_msg2` with the message buffer at guest address `data`.
+/// `mach_msg2` with the message buffer at guest address `data` and a send or receive timeout
+/// in milliseconds.
 #[expect(clippy::too_many_arguments)]
 fn msg2_at(
     task: &Task<Platform>,
@@ -96,6 +98,7 @@ fn msg2_at(
     descriptors: u32,
     receive_name: u32,
     receive_size: u32,
+    timeout: u32,
 ) -> u32 {
     let pack =
         |low: u32, high: u32| usize::try_from(u64::from(high) << 32 | u64::from(low)).unwrap();
@@ -110,7 +113,7 @@ fn msg2_at(
             pack(header.voucher_port, header.id.cast_unsigned()),
             pack(descriptors, receive_name),
             pack(receive_size, 0),
-            0,
+            timeout as usize,
         ],
     );
     u32::try_from(result).unwrap()
@@ -120,11 +123,15 @@ fn header_of(buffer: &[u8]) -> MachMsgHeader {
     zerocopy::FromBytes::read_from_bytes(&buffer[..24]).unwrap()
 }
 
-fn construct(task: &Task<Platform>, flags: u32) -> u32 {
+pub(super) fn construct(task: &Task<Platform>, flags: u32) -> u32 {
     let options = MachPortOptions {
         flags,
         ..Default::default()
     };
+    construct_with(task, &options)
+}
+
+pub(super) fn construct_with(task: &Task<Platform>, options: &MachPortOptions) -> u32 {
     let mut name = 0u32;
     let own = trap(task, mach_trap::TASK_SELF, &[]);
     assert_eq!(
@@ -133,7 +140,7 @@ fn construct(task: &Task<Platform>, flags: u32) -> u32 {
             mach_trap::MACH_PORT_CONSTRUCT,
             &[
                 own,
-                core::ptr::from_ref(&options) as usize,
+                core::ptr::from_ref(options) as usize,
                 0x1234,
                 core::ptr::from_mut(&mut name) as usize,
             ],
@@ -629,10 +636,11 @@ fn mig_server_answers_host_and_task_routines() {
 const SEND: u64 = 0x1;
 const RECEIVE: u64 = 0x2;
 const RCV_LARGE: u64 = 0x4;
+const RCV_LARGE_IDENTITY: u64 = 0x8;
 const SEND_TIMEOUT: u64 = 0x10;
 const RCV_TIMEOUT: u64 = 0x100;
 
-fn mod_refs(task: &Task<Platform>, name: u32, right: u32, delta: i32) -> KernReturn {
+pub(super) fn mod_refs(task: &Task<Platform>, name: u32, right: u32, delta: i32) -> KernReturn {
     let own = trap(task, mach_trap::TASK_SELF, &[]);
     kr(
         task,
@@ -796,7 +804,7 @@ fn long_receive_right_chain_is_destroyed_without_recursion() {
 }
 
 #[test]
-fn send_once_messages_stop_at_the_kernel_queue_limit() {
+fn send_once_messages_stop_at_the_kernel_queue_limit_and_return_their_rights() {
     let task = new_task();
     let port = construct(&task, 0);
     let header = MachMsgHeader {
@@ -823,7 +831,12 @@ fn send_once_messages_stop_at_the_kernel_queue_limit() {
         msg2(&task, &mut buffer, SEND, header, 24, 0, 0, 0),
         msg_return::SEND_NO_BUFFER
     );
-    // A failed send keeps the sender's rights.
+    assert_eq!(
+        header_of(&buffer).bits,
+        msgh_bits::ports(msg_type::PORT_SEND_ONCE, 0)
+    );
+    // A failed send gets its moved send-once right back as received, under a new name
+    // (`mach_msg_receive_pseudo`).
     let own = trap(&task, mach_trap::TASK_SELF, &[]);
     let once = 0x7_0003;
     assert_eq!(
@@ -843,13 +856,25 @@ fn send_once_messages_stop_at_the_kernel_queue_limit() {
         msg2(&task, &mut buffer, SEND, moved, 24, 0, 0, 0),
         msg_return::SEND_NO_BUFFER
     );
+    let returned = header_of(&buffer);
+    assert_eq!(returned.bits, msgh_bits::ports(msg_type::PORT_SEND_ONCE, 0));
+    assert_ne!(returned.remote_port, moved.remote_port);
     assert_eq!(
-        mod_refs(
-            &task,
-            u32::try_from(once).unwrap(),
-            port_right::SEND_ONCE,
-            0
-        ),
+        mod_refs(&task, moved.remote_port, port_right::SEND_ONCE, 0),
+        KernReturn::INVALID_NAME
+    );
+    let once = returned.remote_port;
+    assert_eq!(
+        mod_refs(&task, once, port_right::SEND_ONCE, 0),
+        KernReturn::SUCCESS
+    );
+    // It names the port: the port's death leaves a dead name.
+    assert_eq!(
+        mod_refs(&task, port, port_right::RECEIVE, -1),
+        KernReturn::SUCCESS
+    );
+    assert_eq!(
+        mod_refs(&task, once, port_right::DEAD_NAME, 0),
         KernReturn::SUCCESS
     );
 }
@@ -899,7 +924,7 @@ fn overflowing_guest_pointers_and_ids_fail_without_panicking() {
         id: 7,
     };
     assert_eq!(
-        msg2_at(&task, usize::MAX - 8, SEND, header, 28, 0, 0, 0),
+        msg2_at(&task, usize::MAX - 8, SEND, header, 28, 0, 0, 0, 0),
         msg_return::SEND_INVALID_DATA
     );
     assert_eq!(
@@ -915,7 +940,8 @@ fn overflowing_guest_pointers_and_ids_fail_without_panicking() {
             0,
             0,
             port,
-            16
+            16,
+            0
         ),
         msg_return::RCV_INVALID_DATA
     );
@@ -1388,7 +1414,12 @@ fn circular_receive_rights_are_destroyed() {
     assert_eq!(send_receive_right(&task, a, c), msg_return::SUCCESS);
     assert_eq!(send_receive_right(&task, c, b), msg_return::SUCCESS);
     assert_eq!(counts().0, before.0);
-    for port in [a, b, c] {
+    // A message carrying its full destination's own receive right is destroyed without waiting.
+    let full = full_port(&task);
+    let (result, _) = send_descriptor(&task, full, full, msg_type::MOVE_RECEIVE, 0);
+    assert_eq!(result, msg_return::SUCCESS);
+    assert_eq!(counts().0, before.0);
+    for port in [a, b, c, full] {
         assert_eq!(
             kr(
                 &task,
@@ -1457,7 +1488,10 @@ fn destroyed_ports_and_released_names_are_reclaimed() {
     let task = new_task();
     let own = u32::try_from(trap(&task, mach_trap::TASK_SELF, &[])).unwrap();
     let reply = u32::try_from(trap(&task, mach_trap::MACH_REPLY_PORT, &[])).unwrap();
-    let counts = || task.global.ipc.lock().live_counts();
+    let counts = || {
+        let semaphores = task.global.semaphores.lock().live_count();
+        (task.global.ipc.lock().live_counts(), semaphores)
+    };
     let cycle = || {
         let port = trap(&task, mach_trap::MACH_REPLY_PORT, &[]);
         assert_eq!(
@@ -1478,6 +1512,23 @@ fn destroyed_ports_and_released_names_are_reclaimed() {
         }));
         let destroyed = mig_call_on(&task, reply, own, 3419, &destroy, true);
         assert_eq!(word(&destroyed, 32), 0);
+        // Releasing the last send right reclaims a semaphore that was never destroyed, also
+        // after it moved into its own name and then to the next name of its index.
+        let created = mig_call_on(&task, reply, own, 3418, &ndr(&[0, 0]), false);
+        let semaphore = word(&created, 28);
+        let renamed = (semaphore & !0xff) | (semaphore + 0x10) & 0xff;
+        for (name, disposition, result) in [
+            (semaphore, msg_type::MOVE_SEND, KernReturn::SUCCESS),
+            (renamed, msg_type::COPY_SEND, KernReturn::FAILURE),
+            (renamed, msg_type::MOVE_SEND, KernReturn::SUCCESS),
+        ] {
+            assert_eq!(insert_right(&task, name, semaphore, disposition), result);
+        }
+        let released = [own as usize, renamed as usize];
+        assert_eq!(
+            kr(&task, mach_trap::MACH_PORT_DEALLOCATE, &released),
+            KernReturn::SUCCESS
+        );
         port
     };
     let first = cycle();
@@ -1490,28 +1541,68 @@ fn destroyed_ports_and_released_names_are_reclaimed() {
     assert_eq!(cycle() & !0xff, first & !0xff);
 }
 
+/// `semaphore_create` accepts exactly the user policies; `SYNC_POLICY_LIFO` wakes the last waiter
+/// first.
 #[test]
 fn semaphore_create_accepts_exactly_the_user_policies() {
+    use super::sync::{await_waits, spawn_sibling};
     let task = new_task();
     let own = u32::try_from(trap(&task, mach_trap::TASK_SELF, &[])).unwrap();
-    for (policy, accepted) in [
-        (0, true),
-        (1, false),
-        (2, true),
-        (3, false),
-        (4, true),
-        (6, true),
-        (8, false),
+    let seconds: usize = BOUND.as_secs().try_into().unwrap();
+    let mut waits = 0;
+    // The policy and, if accepted, which of two waiters queued in order a signal wakes.
+    for (policy, first) in [
+        (0, Some(0)),
+        (1, None),
+        (2, Some(1)),
+        (3, None),
+        (4, Some(0)),
+        (6, Some(1)),
+        (8, None),
     ] {
         let reply = mig_call(&task, own, 3418, &ndr(&[policy, 0]), false);
         let complex = header_of(&reply).bits & msgh_bits::COMPLEX != 0;
-        assert_eq!(complex, accepted, "policy {policy}");
-        if !accepted {
+        assert_eq!(complex, first.is_some(), "policy {policy}");
+        let Some(first) = first else {
             assert_eq!(
                 word(&reply, 32),
                 KernReturn::INVALID_ARGUMENT.raw().cast_unsigned()
             );
-        }
+            continue;
+        };
+        let semaphore = word(&reply, 28) as usize;
+        let signal = || kr(&task, mach_trap::SEMAPHORE_SIGNAL, &[semaphore]);
+        std::thread::scope(|scope| {
+            let waiters = [0; 2].map(|_| {
+                let waiter = spawn_sibling(scope, task.new_sibling(0), move |waiter| {
+                    kr(
+                        waiter,
+                        mach_trap::SEMAPHORE_TIMEDWAIT,
+                        &[semaphore, seconds, 0],
+                    )
+                });
+                waits += 1;
+                await_waits(&task, waits);
+                waiter
+            });
+            assert_eq!(signal(), KernReturn::SUCCESS);
+            let start = std::time::Instant::now();
+            let woken = loop {
+                if let Some(woken) = waiters
+                    .iter()
+                    .position(std::thread::ScopedJoinHandle::is_finished)
+                {
+                    break woken;
+                }
+                assert!(start.elapsed() < BOUND, "no waiter woke");
+                std::thread::yield_now();
+            };
+            assert_eq!(woken, first, "policy {policy}");
+            assert_eq!(signal(), KernReturn::SUCCESS);
+            for waiter in waiters {
+                assert_eq!(waiter.join().unwrap(), KernReturn::SUCCESS);
+            }
+        });
     }
 }
 
@@ -2426,4 +2517,275 @@ fn terminate_with_payload_kills_only_the_guest_itself() {
     // The guest itself is killed with SIGKILL, unlike abort_with_payload's SIGABRT.
     assert!(terminate(task.params.pid.cast_unsigned() as usize).is_ok());
     assert_eq!(task.process.exit_status(), Some(128 + 9));
+}
+
+/// A four-byte message to a send right of `port`.
+pub(super) fn timed_send(task: &Task<Platform>, port: u32, timeout: u32) -> u32 {
+    let header = MachMsgHeader {
+        bits: msgh_bits::ports(msg_type::COPY_SEND, 0),
+        remote_port: port,
+        id: 7,
+        ..Default::default()
+    };
+    send_from_buffer(task, header, timeout).0
+}
+
+/// A send of `header` and four bytes with a timeout, and the header it leaves in its buffer.
+fn send_from_buffer(
+    task: &Task<Platform>,
+    header: MachMsgHeader,
+    timeout: u32,
+) -> (u32, MachMsgHeader) {
+    let mut buffer = [0u8; 64];
+    buffer[..24].copy_from_slice(zerocopy::IntoBytes::as_bytes(&header));
+    let data = buffer.as_mut_ptr() as usize;
+    let options = SEND | SEND_TIMEOUT;
+    let result = msg2_at(task, data, options, header, 28, 0, 0, 0, timeout);
+    (result, header_of(&buffer))
+}
+
+/// A send of one port descriptor with a timeout, and the message it leaves in its buffer.
+pub(super) fn send_descriptor(
+    task: &Task<Platform>,
+    remote: u32,
+    name: u32,
+    disposition: u32,
+    timeout: u32,
+) -> (u32, [u8; 40]) {
+    let mut buffer = [0u8; 40];
+    buffer[24..28].copy_from_slice(&1u32.to_ne_bytes());
+    let descriptor = MachMsgPortDescriptor {
+        name,
+        disposition: u8::try_from(disposition).unwrap(),
+        ..Default::default()
+    };
+    buffer[28..40].copy_from_slice(zerocopy::IntoBytes::as_bytes(&descriptor));
+    let header = MachMsgHeader {
+        bits: msgh_bits::ports(msg_type::COPY_SEND, 0) | msgh_bits::COMPLEX,
+        remote_port: remote,
+        id: 9,
+        ..Default::default()
+    };
+    let data = buffer.as_mut_ptr() as usize;
+    let options = SEND | SEND_TIMEOUT;
+    let result = msg2_at(task, data, options, header, 40, 1, 0, 0, timeout);
+    (result, buffer)
+}
+
+/// A receive with `options` into a `size`-byte buffer with a timeout: its result and buffer.
+fn receive_with(
+    task: &Task<Platform>,
+    port: u32,
+    options: u64,
+    size: u32,
+    timeout: u32,
+) -> (u32, [u8; 256]) {
+    let mut buffer = [0u8; 256];
+    let data = buffer.as_mut_ptr() as usize;
+    let options = RECEIVE | RCV_TIMEOUT | options;
+    let header = MachMsgHeader::default();
+    let result = msg2_at(task, data, options, header, 0, 0, port, size, timeout);
+    (result, buffer)
+}
+
+/// Returns the result and the received message id.
+pub(super) fn timed_receive(task: &Task<Platform>, port: u32, timeout: u32) -> (u32, i32) {
+    let (result, buffer) = receive_with(task, port, 0, 256, timeout);
+    (result, header_of(&buffer).id)
+}
+
+/// A port with a send right in this space and a full queue.
+pub(super) fn full_port(task: &Task<Platform>) -> u32 {
+    let port = construct(task, mpo::INSERT_SEND_RIGHT);
+    for _ in 0..litebox_common_macos::mach::MACH_PORT_QLIMIT_DEFAULT {
+        assert_eq!(timed_send(task, port, 0), msg_return::SUCCESS);
+    }
+    port
+}
+
+/// A blocked receive ends when its right moves or dies, and a blocked send succeeds when its
+/// port dies, destroying its message (`ipc_kmsg_send`). The send holds the rights it copied in:
+/// its `COPY_SEND` descriptor's name releases the send right while it sleeps.
+#[test]
+fn blocked_mach_msgs_follow_their_port() {
+    use super::sync::{await_waits, spawn_sibling};
+    let task = new_task();
+    let [moved, died, carrier] = [0; 3].map(|_| construct(&task, 0));
+    let full = full_port(&task);
+    let copied = construct(&task, mpo::INSERT_SEND_RIGHT);
+    std::thread::scope(|scope| {
+        let receive = |port| move |waiter: &Task<Platform>| timed_receive(waiter, port, 10_000).0;
+        let send_copy = move |sender: &Task<Platform>| {
+            send_descriptor(sender, full, copied, msg_type::COPY_SEND, 10_000).0
+        };
+        let waiters = [
+            spawn_sibling(scope, task.new_sibling(0), receive(moved)),
+            spawn_sibling(scope, task.new_sibling(0), receive(died)),
+            spawn_sibling(scope, task.new_sibling(0), send_copy),
+        ];
+        await_waits(&task, 3);
+        let released = mod_refs(&task, copied, port_right::SEND, -1);
+        assert_eq!(released, KernReturn::SUCCESS);
+        // Lets the waiters block, so only a wakeup ends their waits before the timeouts.
+        std::thread::sleep(core::time::Duration::from_millis(20));
+        let sent = send_port(&task, carrier, moved, msg_type::MOVE_RECEIVE);
+        assert_eq!(sent, msg_return::SUCCESS);
+        for port in [died, full] {
+            assert_eq!(
+                mod_refs(&task, port, port_right::RECEIVE, -1),
+                KernReturn::SUCCESS
+            );
+        }
+        let ended = waiters.map(|waiter| waiter.join().unwrap());
+        let changed = msg_return::RCV_PORT_CHANGED;
+        assert_eq!(ended, [changed, changed, msg_return::SUCCESS]);
+    });
+}
+
+/// A message posted to blocked receivers goes to the first that can take it, with the next
+/// sequence number (`ipc_mqueue_post`): a `MACH_RCV_LARGE` receiver with too small a buffer
+/// learns its size and leaves it to the next receiver or the queue; another receiver gets
+/// `MACH_RCV_TOO_LARGE` and destroys it.
+#[test]
+fn messages_posted_to_blocked_receivers_go_to_the_first_that_fits() {
+    use super::sync::{await_waits, spawn_sibling};
+    /// `MACH_RCV_TRAILER_ELEMENTS(MACH_RCV_TRAILER_SEQNO)`: the 28-byte message needs 40 bytes.
+    const SEQNO_TRAILER: u64 = 1 << 24;
+    let (large, too_large) = (RCV_LARGE, msg_return::RCV_TOO_LARGE);
+    // The blocked receivers in queue order, with their options and buffer sizes, and how
+    // their receives end; the seqno of the message if it stays queued.
+    let rows = [
+        (
+            &[(large, 32), (0, 64)][..],
+            &[(too_large, 28, 0), (msg_return::SUCCESS, 28, 0)][..],
+            None,
+        ),
+        (&[(large, 32)], &[(too_large, 28, 0)], Some(1)),
+        // The bare header of the destroyed message.
+        (&[(0, 32)], &[(too_large, 24, 0)], None),
+        // The destroyed message took its seqno.
+        (&[], &[], Some(3)),
+    ];
+    let task = new_task();
+    let port = construct(&task, mpo::INSERT_SEND_RIGHT);
+    // A receive with a `size`-byte buffer: its result, its header's size field and seqno.
+    let receive = move |task: &Task<Platform>, options: u64, size, timeout| {
+        let (result, buffer) = receive_with(task, port, SEQNO_TRAILER | options, size, timeout);
+        (result, header_of(&buffer).size, word(&buffer, 36))
+    };
+    let mut waits = 0;
+    for (index, (receivers, ended, queued)) in rows.into_iter().enumerate() {
+        std::thread::scope(|scope| {
+            let receivers = receivers.iter().map(|&(options, size)| {
+                let sibling = task.new_sibling(0);
+                let receiver = spawn_sibling(scope, sibling, move |task| {
+                    receive(task, options, size, 10_000)
+                });
+                waits += 1;
+                await_waits(&task, waits);
+                receiver
+            });
+            let receivers: Vec<_> = receivers.collect();
+            assert_eq!(
+                timed_send(&task, port, 0),
+                msg_return::SUCCESS,
+                "row {index}"
+            );
+            let receivers = receivers
+                .into_iter()
+                .map(|receiver| receiver.join().unwrap());
+            assert_eq!(receivers.collect::<Vec<_>>(), ended, "row {index}");
+        });
+        let left = queued.map(|seqno| (msg_return::SUCCESS, 28, seqno));
+        let none = (msg_return::RCV_TIMED_OUT, 0, 0);
+        let received = receive(&task, 0, 64, 0);
+        assert_eq!(received, left.unwrap_or(none), "row {index}");
+    }
+    // A receiver learns the size only of a message then taken: a send-once notification the
+    // budget cannot queue is lost unseen, and the receiver learns of the next message, with its
+    // receive name under MACH_RCV_LARGE_IDENTITY.
+    let carrier = construct(&task, mpo::INSERT_SEND_RIGHT);
+    let sent = simple_send(
+        &task,
+        msg_type::COPY_SEND,
+        carrier,
+        msg_type::MAKE_SEND_ONCE,
+        port,
+    );
+    assert_eq!(sent, msg_return::SUCCESS);
+    let (result, buffer) = receive_with(&task, carrier, 0, 256, 0);
+    assert_eq!(result, msg_return::SUCCESS);
+    let send_once = header_of(&buffer).remote_port;
+    std::thread::scope(|scope| {
+        let options = SEQNO_TRAILER | large | RCV_LARGE_IDENTITY;
+        let receiver = spawn_sibling(scope, task.new_sibling(0), move |task| {
+            receive_with(task, port, options, 32, 10_000)
+        });
+        await_waits(&task, waits + 1);
+        // Room for the notification's body, not for queue slots.
+        let taken = {
+            let mut ipc = task.global.ipc.lock();
+            let taken = ipc.exhaust_queued_bytes() - 64;
+            ipc.return_queued_bytes(64);
+            taken
+        };
+        let released = mod_refs(&task, send_once, port_right::SEND_ONCE, -1);
+        assert_eq!(released, KernReturn::SUCCESS);
+        task.global.ipc.lock().return_queued_bytes(taken);
+        assert_eq!(timed_send(&task, port, 0), msg_return::SUCCESS);
+        let (result, buffer) = receiver.join().unwrap();
+        let header = header_of(&buffer);
+        assert_eq!((result, header.size), (too_large, 28));
+        assert_eq!(header.local_port, port);
+    });
+    assert_eq!(receive(&task, 0, 64, 0), (msg_return::SUCCESS, 28, 4));
+}
+
+/// A failed send returns its header rights as received (`mach_msg_receive_pseudo`), adding
+/// `MACH_MSG_IPC_SPACE` for one it cannot name; past the queued-bytes budget it fails before
+/// their copy-in (`ipc_kmsg_alloc`) and keeps them.
+#[test]
+fn failed_sends_return_their_header_rights() {
+    let task = new_task();
+    let full = full_port(&task);
+    let header = MachMsgHeader {
+        bits: msgh_bits::ports(msg_type::COPY_SEND, msg_type::MAKE_SEND_ONCE),
+        remote_port: full,
+        local_port: construct(&task, 0),
+        voucher_port: 0x1234,
+        ..Default::default()
+    };
+    let returned_bits = msgh_bits::ports(msg_type::PORT_SEND, msg_type::PORT_SEND_ONCE);
+    // Without and after waiting.
+    for timeout in [0, 1] {
+        let (result, returned) = send_from_buffer(&task, header, timeout);
+        assert_eq!(result, msg_return::SEND_TIMED_OUT);
+        assert_eq!((returned.bits, returned.remote_port), (returned_bits, full));
+        assert_ne!(returned.local_port, 0);
+    }
+    // Descriptor rights are copied in before the queue is found full, and come back too.
+    let receive = construct(&task, 0);
+    let (result, returned) = send_descriptor(&task, full, receive, msg_type::MAKE_SEND_ONCE, 0);
+    assert_eq!(result, msg_return::SEND_TIMED_OUT);
+    let descriptor: MachMsgPortDescriptor =
+        zerocopy::FromBytes::read_from_bytes(&returned[28..40]).unwrap();
+    assert_eq!(u32::from(descriptor.disposition), msg_type::PORT_SEND_ONCE);
+    assert_ne!(descriptor.name, receive);
+    assert_eq!(
+        mod_refs(&task, descriptor.name, port_right::SEND_ONCE, -1),
+        KernReturn::SUCCESS
+    );
+    task.global.ipc.lock().exhaust_names();
+    let (result, returned) = send_from_buffer(&task, header, 1);
+    assert_eq!(result, msg_return::SEND_TIMED_OUT | msg_return::IPC_SPACE);
+    // The send-once right that could not be named is destroyed.
+    assert_eq!((returned.bits, returned.local_port), (returned_bits, 0));
+    // Without a voucher disposition, the field round-trips (`ipc_kmsg_copyin_header`).
+    assert_eq!(returned.voucher_port, 0x1234);
+    task.global.ipc.lock().exhaust_queued_bytes();
+    let (result, returned) = send_from_buffer(&task, header, 0);
+    assert_eq!(
+        (result, returned.bits),
+        (msg_return::SEND_NO_BUFFER, header.bits)
+    );
 }

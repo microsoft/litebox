@@ -17,11 +17,11 @@
 )]
 
 use crate::{
-    ShimPlatform, Task, ThreadId,
+    GuestThread, ShimPlatform, Task, ThreadId,
     thread::TASK_THREADMAX,
     wait::{QueueEntry as _, WaitResult, Waiter},
 };
-use alloc::{collections::BTreeMap, collections::VecDeque, vec::Vec};
+use alloc::{collections::BTreeMap, collections::VecDeque, sync::Arc, vec::Vec};
 use litebox::{sync::MutexGuard, utils::TruncateExt};
 use litebox_common_macos::errno::Errno;
 
@@ -120,6 +120,13 @@ enum KweState {
     Broadcast,
 }
 
+/// A thread blocked in `ksyn_wait`.
+struct Blocked<P: ShimPlatform> {
+    waiter: Waiter<P>,
+    /// Wakers consult its cancellation state.
+    guest: Arc<GuestThread<P>>,
+}
+
 /// `ksyn_waitq_element`: a blocked thread, or a condition variable's prepost or broadcast (a
 /// "fake" entry).
 struct Kwe<P: ShimPlatform> {
@@ -128,12 +135,19 @@ struct Kwe<P: ShimPlatform> {
     lockseq: u32,
     /// Signals a prepost stands for.
     count: u32,
-    blocked: Option<Waiter<P>>,
+    blocked: Option<Blocked<P>>,
 }
 
 impl<P: ShimPlatform> Kwe<P> {
     fn thread(&self) -> Option<ThreadId> {
-        self.blocked.as_ref().map(Waiter::thread)
+        self.blocked.as_ref().map(|blocked| blocked.waiter.thread())
+    }
+
+    /// `uthread_is_cancelled`: signals pass the blocked thread by.
+    fn is_cancelled(&self) -> bool {
+        self.blocked
+            .as_ref()
+            .is_some_and(|blocked| blocked.guest.is_cancelled())
     }
 }
 
@@ -272,7 +286,21 @@ impl<P: ShimPlatform> Kwq<P> {
                 queue.lastnum = lockseq;
             }
         } else if lockseq == queue.firstnum || lockseq == queue.lastnum {
-            return Err(Errno::EBUSY);
+            // A prepost or broadcast for a canceled waiter's sequence queues after it. XNU allows
+            // only a prepost, at the tail, which can lose a broadcast or break sequence order.
+            let beside_canceled = kwe.state != KweState::InWait
+                && queue
+                    .find_seq(lockseq)
+                    .is_some_and(|index| queue.entries[index].is_cancelled());
+            if !beside_canceled {
+                return Err(Errno::EBUSY);
+            }
+            let index = queue
+                .entries
+                .iter()
+                .position(|queued| is_seqhigher(queued.lockseq, lockseq))
+                .unwrap_or(queue.entries.len());
+            queue.entries.insert(index, kwe);
         } else if is_seqlower(queue.lastnum, lockseq) {
             queue.entries.push_back(kwe);
             queue.lastnum = lockseq;
@@ -382,9 +410,9 @@ impl<P: ShimPlatform> Kwq<P> {
     /// `ksyn_signal`; the entry at `index` must be a blocked thread.
     fn signal(&mut self, index: usize, value: u32) {
         let kwe = self.remove(index);
-        let waiter = kwe.blocked.expect("only a blocked thread is signaled");
-        self.granted.push((waiter.thread(), value));
-        waiter.wake();
+        let blocked = kwe.blocked.expect("only a blocked thread is signaled");
+        self.granted.push((blocked.waiter.thread(), value));
+        blocked.waiter.wake();
     }
 
     /// `false` if a waker took it first.
@@ -620,16 +648,19 @@ fn handle_cvbroad<P: ShimPlatform>(
         return Err(Errno::ENOMEM);
     }
     let mut woken = 0u32;
-    // Every entry up to `upto` leaves the queue, so the next is the first.
-    while let Some(kwe) = kwq.queue.entries.front() {
+    // Every entry up to `upto` leaves the queue except canceled waiters.
+    let mut index = 0;
+    while let Some(kwe) = kwq.queue.entries.get(index) {
         if is_seqhigher(kwe.lockseq, upto) {
             break;
         }
-        if kwe.state == KweState::InWait {
-            kwq.signal(0, PTH_RWL_MTX_WAIT);
-            woken = woken.wrapping_add(PTHRW_INC);
+        if kwe.state != KweState::InWait {
+            kwq.discard_fake(index);
+        } else if kwe.is_cancelled() {
+            index += 1;
         } else {
-            kwq.discard_fake(0);
+            kwq.signal(index, PTH_RWL_MTX_WAIT);
+            woken = woken.wrapping_add(PTHRW_INC);
         }
     }
     if adds_entry {
@@ -639,14 +670,16 @@ fn handle_cvbroad<P: ShimPlatform>(
     Ok(())
 }
 
-/// Whether a broadcast up to `upto` would add an entry without removing one.
+/// Whether a broadcast up to `upto` would add an entry without removing one; canceled waiters
+/// stay queued.
 fn cvbroad_only_adds<P: ShimPlatform>(kwq: &Kwq<P>, upto: u32) -> bool {
     diff_genseq(kwq.lword, kwq.sword) != 0
         && kwq
             .queue
             .entries
-            .front()
-            .is_none_or(|kwe| is_seqhigher(kwe.lockseq, upto))
+            .iter()
+            .take_while(|kwe| !is_seqhigher(kwe.lockseq, upto))
+            .all(Kwe::is_cancelled)
 }
 
 /// `ksyn_queue_find_signalseq`: prefers a blocked thread at or above `signalseq`.
@@ -670,6 +703,9 @@ fn find_signalseq<P: ShimPlatform>(
                 if is_seqhigher(kwe.lockseq, uptoseq) {
                     return result;
                 }
+                if kwe.is_cancelled() {
+                    continue;
+                }
                 if is_seqhigher_eq(kwe.lockseq, signalseq) {
                     return Some(index);
                 }
@@ -680,14 +716,14 @@ fn find_signalseq<P: ShimPlatform>(
     result
 }
 
-/// `ksyn_queue_find_cvpreposeq`.
+/// `ksyn_queue_find_cvpreposeq`, passing canceled waiters by so they hide no entry beside them.
 fn find_cvpreposeq<P: ShimPlatform>(queue: &KsynQueue<P>, cgen: u32) -> Option<usize> {
     let lgen = cgen & PTHRW_COUNT_MASK;
     let (index, kwe) = queue
         .entries
         .iter()
         .enumerate()
-        .find(|(_, kwe)| is_seqhigher_eq(kwe.lockseq, cgen))?;
+        .find(|(_, kwe)| is_seqhigher_eq(kwe.lockseq, cgen) && !kwe.is_cancelled())?;
     (kwe.state != KweState::InWait || kwe.lockseq == lgen).then_some(index)
 }
 
@@ -738,7 +774,8 @@ impl<P: ShimPlatform> Task<P> {
         );
     }
 
-    /// `ksyn_wait`. The queue's reference keeps it in the table while the lock is released.
+    /// `ksyn_wait` (`THREAD_ABORTSAFE`). The queue's reference keeps it in the table while the
+    /// lock is released.
     fn psynch_block<'a>(
         &'a self,
         mut table: MutexGuard<'a, P, PsynchTable<P>>,
@@ -748,17 +785,21 @@ impl<P: ShimPlatform> Task<P> {
         deadline: Option<P::Instant>,
     ) -> (MutexGuard<'a, P, PsynchTable<P>>, Blocking) {
         let thread = self.thread.guest.id;
+        let (waiter, registered) = self.new_waiter(deadline);
         let kwe = Kwe {
             state: KweState::InWait,
             lockseq: lockseq & PTHRW_COUNT_MASK,
             count: 1,
-            blocked: Some(self.new_waiter()),
+            blocked: Some(Blocked {
+                waiter,
+                guest: Arc::clone(&self.thread.guest),
+            }),
         };
         if let Err(error) = table.kwq(key).insert(kwe, firstfit) {
             return (table, Blocking::Refused(error));
         }
         drop(table);
-        let result = self.wait_for_wakeup(deadline, || {
+        let result = self.wait_for_wakeup(registered, deadline, || {
             self.global.psynch.lock().kwq(key).queue.contains(thread)
         });
         #[cfg(all(test, target_os = "macos"))]
@@ -1058,6 +1099,8 @@ impl<P: ShimPlatform> Task<P> {
         seconds: i64,
         nanoseconds: u32,
     ) -> Result<usize, (Errno, u32)> {
+        // "for conformance reasons": a pending cancellation aborts the wait.
+        self.testcancel_wait();
         let csgen: u32 = (cvlsgen >> 32).trunc();
         let cgen: u32 = cvlsgen.trunc();
         let ugen: u32 = (mugen >> 32).trunc();
@@ -1133,8 +1176,6 @@ impl<P: ShimPlatform> Task<P> {
                 self.deadline_after(core::time::Duration::from_nanos(nanoseconds))
             })
             .flatten();
-        // TODO: canceling a thread blocked here needs `__pthread_markcancel`, which is not
-        // emulated.
         let (mut table, outcome) = self.psynch_block(table, cv, cgen, false, deadline);
         let result = match outcome {
             Blocking::Granted(value) => Ok(if value & PTH_RWS_CV_MBIT != 0 {
@@ -1244,10 +1285,9 @@ fn cvsignal_any<P: ShimPlatform>(
     Ok(())
 }
 
-/// `_ksyn_cvsignal_thread`: wakes `thread` if it is queued here; for a thread that is not, the
-/// signal becomes a broadcast. With `fakes_full`, a signal whose thread is past `uptoseq` and
-/// whose broadcast would add an entry without removing one fails with ENOMEM before any effect.
-/// Returns whether it woke the thread at or below `uptoseq`.
+/// `_ksyn_cvsignal_thread`: wakes `thread` if queued and not canceled, otherwise broadcasts;
+/// returns whether it woke `thread` at or below `uptoseq`. With `fakes_full`, fails with ENOMEM
+/// before any effect if `thread` is past `uptoseq` and the broadcast would only add an entry.
 fn cvsignal_thread<P: ShimPlatform>(
     kwq: &mut Kwq<P>,
     thread: ThreadId,
@@ -1261,7 +1301,7 @@ fn cvsignal_thread<P: ShimPlatform>(
         .queue
         .entries
         .iter()
-        .position(|kwe| kwe.thread() == Some(thread))
+        .position(|kwe| kwe.thread() == Some(thread) && !kwe.is_cancelled())
     else {
         *broadcast = true;
         return Ok(false);

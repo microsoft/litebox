@@ -5,7 +5,7 @@
 
 use crate::{
     ShimPlatform, Task, ThreadId,
-    wait::{WaitQueue, WaitResult, Waiter},
+    wait::{QueueEntry as _, WaitQueue, WaitResult, Waiter},
 };
 use alloc::collections::BTreeMap;
 use litebox::utils::TruncateExt as _;
@@ -107,6 +107,10 @@ impl<P: ShimPlatform> Task<P> {
         value: u64,
         timeout: u64,
     ) -> Result<usize, Errno> {
+        if flags.contains(UlockFlags::WAIT_CANCEL_POINT) {
+            // Before any check, and an errno even with ULF_NO_ERRNO.
+            self.testcancel()?;
+        }
         ulock_result(
             flags,
             self.ulock_wait(opcode, flags, address, value, timeout),
@@ -199,9 +203,10 @@ impl<P: ShimPlatform> Task<P> {
             nanoseconds => self.deadline_after(core::time::Duration::from_nanos(nanoseconds)),
         };
         let thread = self.thread.guest.id;
-        ull.queue.push(self.new_waiter());
+        let (waiter, registered) = self.new_waiter(deadline);
+        ull.queue.push(waiter);
         drop(table);
-        let mut result = self.wait_for_wakeup(deadline, || {
+        let mut result = self.wait_for_wakeup(registered, deadline, || {
             self.global
                 .ulocks
                 .lock()
@@ -307,12 +312,12 @@ impl<P: ShimPlatform> Task<P> {
                 return Err(Errno::EALREADY);
             }
         } else if flags.contains(UlockFlags::WAKE_ALL) {
-            ull.queue.wake_all();
+            ull.queue.wake_all(|_| {});
             if set_owner {
                 ull.owner = None;
             }
         } else if set_owner {
-            ull.owner = ull.queue.wake_one();
+            ull.owner = ull.queue.wake_one().map(|waiter| waiter.thread());
         } else {
             ull.queue.wake_one();
         }

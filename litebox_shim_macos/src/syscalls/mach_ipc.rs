@@ -9,10 +9,18 @@
 //! kernel objects (task, thread, host, clock, semaphore) served by the typed
 //! MIG server in [`super::mig`]. Nothing is forwarded to the host: every
 //! right names an object owned by this guest.
+//!
+//! As in XNU's `ipc_mqueue`, a waker hands a message to one blocked receiver, or a freed slot to
+//! one blocked sender, as it wakes it. A send blocked on a full queue holds its copied-in message
+//! and its charge to the queued-bytes budget.
 
 use super::{mach::INVALID_TASK_DEST, mig};
-use crate::{ShimPlatform, Task};
+use crate::{
+    ShimPlatform, Task,
+    wait::{PortWaitQueue, QueueEntry, WaitEnds, WaitQueue, WaitResult},
+};
 use alloc::{
+    boxed::Box,
     collections::{BTreeMap, BTreeSet, VecDeque},
     vec,
     vec::Vec,
@@ -38,10 +46,8 @@ pub(crate) enum KernelObject {
     Host,
     /// `SYSTEM_CLOCK` (`REALTIME_CLOCK`) or `CALENDAR_CLOCK`.
     Clock(mig::ClockId),
-    Semaphore {
-        policy: i32,
-        count: i32,
-    },
+    /// A semaphore of [`super::semaphore::SemaphoreTable`].
+    Semaphore(super::semaphore::SemaphoreId),
 }
 
 #[derive(Debug)]
@@ -66,6 +72,51 @@ struct GuestQueue {
     /// port whose queue holds that message. Links never form a cycle
     /// ([`IpcSpace::check_circularity`]).
     in_transit_to: Option<PortId>,
+    /// `IPC_MQUEUE_RECEIVE`: a message goes to the first, and all leave when the receive right
+    /// moves or dies (`ipc_mqueue_changed`).
+    receivers: WaitQueue<Receiver>,
+    /// `IPC_MQUEUE_FULL`: a slot freed below the queue limit goes to the first, and all leave
+    /// when the port dies.
+    senders: PortWaitQueue,
+    /// Slots handed to woken senders that have not queued their messages yet; the queue limit
+    /// counts them (`imq_msgcount`).
+    reserved_slots: usize,
+}
+
+/// A blocked receiver, with what `ipc_mqueue_post` checks before handing it a message.
+struct Receiver {
+    waiter: Box<dyn QueueEntry + Send>,
+    receive_size: u32,
+    trailer_size: u32,
+    /// `MACH_RCV_LARGE`: a message too large for the buffer stays queued.
+    large: bool,
+}
+
+impl QueueEntry for Receiver {
+    fn thread(&self) -> crate::ThreadId {
+        self.waiter.thread()
+    }
+
+    fn is_waiting(&self) -> bool {
+        self.waiter.is_waiting()
+    }
+
+    fn wake(&self) {
+        self.waiter.wake();
+    }
+}
+
+/// How a blocked `mach_msg` ended, recorded by the thread that dequeued it.
+enum MsgWaitEnd {
+    /// A message handed to a receiver, with its sequence number and its port's context. Its
+    /// charge stays on the budget until the receiver takes it.
+    Received(Message, u32, u64),
+    /// `MACH_RCV_TOO_LARGE` for a `MACH_RCV_LARGE` receiver: the message's size.
+    TooLarge(u32),
+    /// `MACH_RCV_PORT_CHANGED`: the receive right moved or died.
+    PortChanged,
+    /// A sender got a reserved slot, or its port died, which swallows the message.
+    Room,
 }
 
 impl GuestQueue {
@@ -207,6 +258,11 @@ impl Message {
     fn charge(&self) -> usize {
         payload_charge(self.body.len(), self.ports.len())
     }
+
+    /// Its size with its header; bodies are bounded by `MAX_MESSAGE_SIZE` at send time.
+    fn received_size(&self) -> u32 {
+        u32::try_from(size_of::<MachMsgHeader>() + self.body.len()).expect("bounded message")
+    }
 }
 
 /// A queued message's heap allocations: its body and port descriptors.
@@ -236,6 +292,21 @@ fn copyin_type(disposition: u32) -> u32 {
 /// The error is a `mach_msg_return_t`.
 type MsgResult<T> = Result<T, u32>;
 
+/// A send's copied-in header rights, and whether the send posts, waits or fails.
+struct SendHeader {
+    destination: Right,
+    reply: Option<Right>,
+    port: PortId,
+    full: MsgResult<SendFull>,
+}
+
+/// Whether a send posts or waits for room on its port's full queue (`ipc_mqueue_send`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SendFull {
+    Post,
+    Wait,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EnqueueError {
     /// The port is dead or is not a guest port.
@@ -254,6 +325,19 @@ enum QueueSpace {
     },
     /// No message buffer can be allocated (the per-guest byte budget).
     NoBuffer,
+}
+
+impl QueueSpace {
+    /// Whether the sender waits for room (`ipc_mqueue_send`), or the send's error.
+    fn must_wait(self) -> MsgResult<SendFull> {
+        match self {
+            Self::Available => Ok(SendFull::Post),
+            Self::Full {
+                kernel_limit: false,
+            } => Ok(SendFull::Wait),
+            Self::Full { kernel_limit: true } | Self::NoBuffer => Err(msg_return::SEND_NO_BUFFER),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -286,6 +370,13 @@ pub(crate) struct IpcSpace {
     /// Messages whose rights are still to be released (XNU's
     /// `ipc_kmsg_delayed_destroy` queue); drained by [`IpcSpace::reap`].
     doomed: VecDeque<Message>,
+    /// Send rights outside names, by port ([`IpcSpace::add_send`]).
+    transit_sends: BTreeMap<PortId, u32>,
+    /// Semaphores whose ports [`IpcSpace::check_senders`] reclaimed, for
+    /// [`super::semaphore::SemaphoreTable::destroy`].
+    reclaimed_semaphores: Vec<super::semaphore::SemaphoreId>,
+    /// Ends of blocked `mach_msg` calls whose threads have not returned yet.
+    ends: WaitEnds<MsgWaitEnd>,
 }
 
 /// The low byte of a name on the first use of its index: XNU's generation
@@ -407,6 +498,44 @@ impl IpcSpace {
         }
     }
 
+    /// A send right to `port` is made or leaves a name (`ip_srights_inc`). Send rights outside
+    /// names are in messages (being sent, queued, or served by the kernel) and in task special
+    /// ports; each is consumed once through [`IpcSpace::drop_send`].
+    fn add_send(&mut self, port: PortId) {
+        if self.port_is_active(port) {
+            *self.transit_sends.entry(port).or_default() += 1;
+        }
+    }
+
+    /// A send right outside names is consumed or named (`ip_srights_dec`).
+    fn drop_send(&mut self, port: PortId) {
+        if let Some(count) = self.transit_sends.get_mut(&port) {
+            *count -= 1;
+            if *count == 0 {
+                self.transit_sends.remove(&port);
+            }
+        } else {
+            debug_assert!(!self.port_is_active(port), "every send right was counted");
+        }
+        self.check_senders(port);
+    }
+
+    /// `semaphore_no_senders`: a semaphore port without send rights is reclaimed.
+    fn check_senders(&mut self, port: PortId) {
+        if let Some(KernelObject::Semaphore(id)) = self.kernel_object(port)
+            && !self.transit_sends.contains_key(&port)
+            && self.names_of(port).next().is_none()
+        {
+            self.ports.remove(&port);
+            self.reclaimed_semaphores.push(id);
+        }
+    }
+
+    /// Semaphores reclaimed since the last call.
+    pub(crate) fn take_reclaimed_semaphores(&mut self) -> Vec<super::semaphore::SemaphoreId> {
+        core::mem::take(&mut self.reclaimed_semaphores)
+    }
+
     /// The port of a singleton kernel object, or a new semaphore port.
     fn kernel_port(&mut self, object: KernelObject) -> Result<PortId, KernReturn> {
         let slot = match object {
@@ -421,7 +550,7 @@ impl IpcSpace {
                 self.clocks.push((id, port));
                 return Ok(port);
             }
-            KernelObject::Semaphore { .. } => return self.new_port(PortKind::Kernel(object)),
+            KernelObject::Semaphore(_) => return self.new_port(PortKind::Kernel(object)),
         };
         if let Some(port) = *slot {
             return Ok(port);
@@ -451,12 +580,19 @@ impl IpcSpace {
 
     /// A copy of the send right stashed as special port `which`
     /// (`ipc_port_copy_send`); a dead port reads as a dead name.
-    pub(crate) fn special_port(&self, which: i32) -> Option<Right> {
-        match self.special_ports.get(&which)? {
-            Right::Send(port) if self.port_is_active(*port) => Some(Right::Send(*port)),
+    pub(crate) fn special_port(&mut self, which: i32) -> Option<Right> {
+        match *self.special_ports.get(&which)? {
+            Right::Send(port) if self.port_is_active(port) => {
+                self.add_send(port);
+                Some(Right::Send(port))
+            }
             Right::Send(_) | Right::Dead => Some(Right::Dead),
             Right::SendOnce(_) | Right::Receive(_) => None,
         }
+    }
+
+    pub(crate) fn has_special_port(&self, which: i32) -> bool {
+        self.special_ports.contains_key(&which)
     }
 
     pub(crate) fn kernel_object(&self, port: PortId) -> Option<KernelObject> {
@@ -465,16 +601,6 @@ impl IpcSpace {
                 kind: PortKind::Kernel(object),
             }) => Some(*object),
             _ => None,
-        }
-    }
-
-    pub(crate) fn set_kernel_object(&mut self, port: PortId, object: KernelObject) {
-        if let Some(Port {
-            kind: PortKind::Kernel(current),
-            ..
-        }) = self.ports.get_mut(&port)
-        {
-            *current = object;
         }
     }
 
@@ -564,7 +690,11 @@ impl IpcSpace {
         };
         let (port, kind, urefs) = match right {
             Right::Dead => return MACH_PORT_DEAD,
-            Right::Send(port) => return self.copyout_send(port),
+            Right::Send(port) => {
+                let name = self.copyout_send(port);
+                self.drop_send(port);
+                return name;
+            }
             Right::SendOnce(port) => {
                 if !self.port_is_active(port) {
                     return MACH_PORT_DEAD;
@@ -607,6 +737,9 @@ impl IpcSpace {
             .names_of(port)
             .find(|name| self.entries[name].kind.contains(EntryType::RECEIVE));
         if let Some(name) = receiver {
+            if let Right::Send(port) = destination {
+                self.drop_send(port);
+            }
             return name;
         }
         // The receive right moved away before copyout: a send-once right
@@ -615,10 +748,58 @@ impl IpcSpace {
         0
     }
 
+    /// `ipc_kmsg_copyout_pseudo`: give a failed send's rights back to this space. The returned
+    /// header and body name them with their copied-in types; the returned status is
+    /// `MACH_MSG_IPC_SPACE` if a right could not be named.
+    fn copyout_pseudo(
+        &mut self,
+        header: &MachMsgHeader,
+        message: Message,
+    ) -> (MachMsgHeader, Vec<u8>, u32) {
+        let Message {
+            destination,
+            reply,
+            mut body,
+            ports,
+            ..
+        } = message;
+        let bits = msgh_bits::ports(
+            copyin_type(msgh_bits::remote(header.bits)),
+            copyin_type(msgh_bits::local(header.bits)),
+        );
+        // copyout_right names a right MACH_PORT_NULL only when the name table is full.
+        let mut named = true;
+        let mut copyout = |space: &mut Self, right: Option<Right>| {
+            let name = space.copyout_right(right);
+            named &= right.is_none() || name != 0;
+            name
+        };
+        let remote_port = copyout(self, Some(destination));
+        let local_port = copyout(self, reply);
+        let header = MachMsgHeader {
+            bits: bits | (header.bits & msgh_bits::COMPLEX),
+            remote_port,
+            local_port,
+            ..*header
+        };
+        for (offset, right) in ports {
+            let name = copyout(self, right);
+            body[offset..offset + 4].copy_from_slice(&name.to_ne_bytes());
+        }
+        let status = if named {
+            msg_return::SUCCESS
+        } else {
+            msg_return::IPC_SPACE
+        };
+        (header, body, status)
+    }
+
     /// A send right to a kernel object, like `task_self_trap` and friends.
     /// Only a new semaphore can fail, when the port budget is exhausted.
     pub(crate) fn kernel_send_right(&mut self, object: KernelObject) -> Result<Right, KernReturn> {
-        self.kernel_port(object).map(Right::Send)
+        let port = self.kernel_port(object)?;
+        self.add_send(port);
+        Ok(Right::Send(port))
     }
 
     /// `convert_thread_to_port`.
@@ -652,6 +833,9 @@ impl IpcSpace {
             strict_guard: false,
             immovable: false,
             in_transit_to: None,
+            receivers: WaitQueue::default(),
+            senders: PortWaitQueue::default(),
+            reserved_slots: 0,
         }))?;
         self.alloc_name(Entry {
             port: Some(port),
@@ -663,9 +847,8 @@ impl IpcSpace {
         })
     }
 
-    /// Destroy a receive right or a kernel object (`semaphore_destroy`): the
-    /// port dies, queued messages are destroyed, and other names for it
-    /// become dead names.
+    /// Destroy a receive right or a thread's port: the port dies, queued
+    /// messages are destroyed, and other names for it become dead names.
     pub(crate) fn destroy_port(&mut self, port: PortId) {
         self.kill_port(port);
         self.reap();
@@ -675,15 +858,23 @@ impl IpcSpace {
     /// scheduled for destruction, and names for it become dead names.
     fn kill_port(&mut self, port: PortId) {
         if let Some(Port {
-            kind: PortKind::Guest(queue),
+            kind: PortKind::Guest(mut queue),
         }) = self.ports.remove(&port)
         {
+            let ends = &mut self.ends;
+            queue
+                .receivers
+                .wake_all(|receiver| ends.record(receiver.thread(), MsgWaitEnd::PortChanged));
+            queue
+                .senders
+                .wake_all(|sender| ends.record(sender.thread(), MsgWaitEnd::Room));
             self.queued_bytes -= queue.storage();
             for message in queue.messages {
                 self.queued_bytes -= message.charge();
                 self.doomed.push_back(message);
             }
         }
+        self.transit_sends.remove(&port);
         self.kill_names(port);
     }
 
@@ -721,7 +912,8 @@ impl IpcSpace {
     /// [`IpcSpace::reap`].
     fn release_right(&mut self, right: Right) {
         match right {
-            Right::Send(_) | Right::Dead => {}
+            Right::Send(port) => self.drop_send(port),
+            Right::Dead => {}
             Right::Receive(port) => self.kill_port(port),
             Right::SendOnce(port) => {
                 // MACH_NOTIFY_SEND_ONCE: delivered only to guest ports. One
@@ -742,25 +934,70 @@ impl IpcSpace {
         }
     }
 
-    /// `ipc_mqueue_send` with `MACH_SEND_ALWAYS`: queue `message` on a guest
-    /// port even past its queue limit, up to `MACH_PORT_QLIMIT_KERNEL` and
-    /// the queued-bytes budget. A message that cannot be queued is scheduled
-    /// for destruction without its destination right
-    /// (`IPC_KMSG_DESTROY_SKIP_REMOTE`), so a lost send-once notification
-    /// does not notify again; the caller reaps.
-    fn enqueue(&mut self, port: PortId, mut message: Message) -> Result<(), EnqueueError> {
+    /// `ipc_mqueue_send` with `MACH_SEND_ALWAYS`: [`IpcSpace::post`] a kernel message, or
+    /// [`IpcSpace::refuse`] it.
+    fn enqueue(&mut self, port: PortId, message: Message) -> Result<(), EnqueueError> {
+        self.post(port, message).map_err(|(error, message)| {
+            self.refuse(message);
+            error
+        })
+    }
+
+    /// Schedule a message that cannot be posted for destruction without its destination right
+    /// (`IPC_KMSG_DESTROY_SKIP_REMOTE`), so a lost send-once notification does not notify
+    /// again; the caller reaps.
+    fn refuse(&mut self, mut message: Message) {
+        if let Right::Send(port) = message.destination {
+            self.drop_send(port);
+        }
+        message.destination = Right::Dead;
+        self.doomed.push_back(message);
+    }
+
+    /// `ipc_mqueue_post`: hand `message` to a waiting receiver of a guest port or queue it,
+    /// even past the port's queue limit, up to `MACH_PORT_QLIMIT_KERNEL` and the queued-bytes
+    /// budget. A message that cannot be posted comes back intact.
+    #[expect(clippy::result_large_err)]
+    fn post(&mut self, port: PortId, message: Message) -> Result<(), (EnqueueError, Message)> {
         let error = match self.ports.get_mut(&port) {
             Some(Port {
                 kind: PortKind::Guest(queue),
             }) => {
+                let charge = message.charge();
+                let size = message.received_size();
                 let growth = queue.growth();
-                if queue.messages.len() < MACH_PORT_QLIMIT_KERNEL as usize
-                    && self.queued_bytes + message.charge() + growth * QUEUE_SLOT_BYTES
-                        <= QUEUED_BYTES_LIMIT
-                {
+                let queueable = queue.messages.len() + queue.reserved_slots
+                    < MACH_PORT_QLIMIT_KERNEL as usize
+                    && self.queued_bytes + charge + growth * QUEUE_SLOT_BYTES <= QUEUED_BYTES_LIMIT;
+                // ipc_mqueue_post: the first waiting receiver takes the message, unless it is
+                // too large for a MACH_RCV_LARGE receiver, which learns only its size, once a
+                // later receiver or the queue takes the message.
+                let takes = |receiver: &Receiver| {
+                    !receiver.large || size + receiver.trailer_size <= receiver.receive_size
+                };
+                let ends = &mut self.ends;
+                let mut too_large = |receiver: &Receiver| {
+                    ends.record(receiver.thread(), MsgWaitEnd::TooLarge(size));
+                };
+                if self.queued_bytes + charge <= QUEUED_BYTES_LIMIT {
+                    if let Some(receiver) = queue.receivers.wake_through(takes, &mut too_large) {
+                        self.queued_bytes += charge;
+                        let seqno = queue.seqno;
+                        queue.seqno = queue.seqno.wrapping_add(1);
+                        let received = MsgWaitEnd::Received(message, seqno, queue.context);
+                        self.ends.record(receiver.thread(), received);
+                        // ipc_mqueue_release_msgcount: the message took no slot.
+                        self.grant_slot(port);
+                        return Ok(());
+                    }
+                    if queueable {
+                        queue.receivers.wake_all(too_large);
+                    }
+                }
+                if queueable {
                     let storage = queue.storage();
                     queue.messages.reserve_exact(growth);
-                    self.queued_bytes += message.charge() + (queue.storage() - storage);
+                    self.queued_bytes += charge + (queue.storage() - storage);
                     queue.messages.push_back(message);
                     return Ok(());
                 }
@@ -768,9 +1005,21 @@ impl IpcSpace {
             }
             _ => EnqueueError::Dead,
         };
-        message.destination = Right::Dead;
-        self.doomed.push_back(message);
-        Err(error)
+        Err((error, message))
+    }
+
+    /// `ipc_mqueue_release_msgcount`: a slot free below a guest port's queue limit goes to
+    /// one blocked sender.
+    fn grant_slot(&mut self, port: PortId) {
+        if let Some(Port {
+            kind: PortKind::Guest(queue),
+        }) = self.ports.get_mut(&port)
+            && queue.messages.len() + queue.reserved_slots < queue.qlimit as usize
+            && let Some(sender) = queue.senders.wake_one()
+        {
+            queue.reserved_slots += 1;
+            self.ends.record(sender.thread(), MsgWaitEnd::Room);
+        }
     }
 
     /// Whether a user message with `payload` bytes ([`payload_charge`]) may
@@ -786,7 +1035,7 @@ impl IpcSpace {
         if self.queued_bytes + payload + queue.growth() * QUEUE_SLOT_BYTES > QUEUED_BYTES_LIMIT {
             return QueueSpace::NoBuffer;
         }
-        let length = queue.messages.len();
+        let length = queue.messages.len() + queue.reserved_slots;
         let kernel_limit = length >= MACH_PORT_QLIMIT_KERNEL as usize;
         if length < queue.qlimit as usize || (send_once && !kernel_limit) {
             QueueSpace::Available
@@ -820,6 +1069,7 @@ impl IpcSpace {
         let storage = queue.storage();
         queue.trim();
         self.queued_bytes -= message.charge() + (storage - queue.storage());
+        self.grant_slot(port);
         Some((message, seqno, context))
     }
 
@@ -841,6 +1091,7 @@ impl IpcSpace {
                 }
                 let port = entry.port.expect("receive rights name a port");
                 Ok(if disposition == msg_type::MAKE_SEND {
+                    self.add_send(port);
                     Right::Send(port)
                 } else {
                     Right::SendOnce(port)
@@ -857,6 +1108,7 @@ impl IpcSpace {
                     return Err(KernReturn::INVALID_RIGHT);
                 }
                 let port = entry.port.expect("send rights name a port");
+                self.add_send(port);
                 if disposition == msg_type::MOVE_SEND {
                     self.drop_urefs(name, 1);
                 }
@@ -888,7 +1140,12 @@ impl IpcSpace {
                         return Err(KernReturn::INVALID_CAPABILITY);
                     }
                     // ipc_port_prepare_move: a moved receive right loses its
-                    // guard, context and sequence number.
+                    // guard, context and sequence number, and its blocked
+                    // receivers end with MACH_RCV_PORT_CHANGED.
+                    let ends = &mut self.ends;
+                    queue.receivers.wake_all(|receiver| {
+                        ends.record(receiver.thread(), MsgWaitEnd::PortChanged);
+                    });
                     queue.guarded = false;
                     queue.strict_guard = false;
                     queue.context = 0;
@@ -963,6 +1220,51 @@ impl IpcSpace {
         }
     }
 
+    /// Take every free name, so the next name allocation fails with `KERN_NO_SPACE`.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn exhaust_names(&mut self) {
+        self.next_index = self.next_index.max(NAME_INDEX_LIMIT - 1);
+        let dead_name = || Entry {
+            port: None,
+            kind: EntryType::DEAD_NAME,
+            urefs: 1,
+        };
+        while self.alloc_name(dead_name()).is_ok() {}
+    }
+
+    /// Charges to the queued-bytes budget outside queues: blocked sends and messages handed to
+    /// receivers.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn unqueued_charge(&self) -> usize {
+        self.queued_bytes - tests::recount(self)
+    }
+
+    /// Entries the ports' wait queues hold room for.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn waiter_capacity(&self) -> usize {
+        self.ports
+            .values()
+            .map(|port| match &port.kind {
+                PortKind::Guest(queue) => queue.receivers.capacity() + queue.senders.capacity(),
+                PortKind::Kernel(_) => 0,
+            })
+            .sum()
+    }
+
+    /// Use up the queued-bytes budget, so the next send fails with `MACH_SEND_NO_BUFFER`;
+    /// returns the bytes taken for [`IpcSpace::return_queued_bytes`].
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn exhaust_queued_bytes(&mut self) -> usize {
+        let taken = QUEUED_BYTES_LIMIT - self.queued_bytes;
+        self.queued_bytes = QUEUED_BYTES_LIMIT;
+        taken
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn return_queued_bytes(&mut self, taken: usize) {
+        self.queued_bytes -= taken;
+    }
+
     /// `ipc_kmsg_copyin_header_rights`: copy in the destination and reply
     /// rights after their checks passed. Either both are copied in or the
     /// space is left unchanged.
@@ -987,6 +1289,8 @@ impl IpcSpace {
                 .filter(|entry| entry.kind.contains(EntryType::SEND) && entry.urefs >= moves)
                 .ok_or(msg_return::SEND_INVALID_DEST)?;
             let port = entry.port.expect("send rights name a port");
+            self.add_send(port);
+            self.add_send(port);
             if moves != 0 {
                 self.drop_urefs(dest_name, moves);
             }
@@ -1000,7 +1304,7 @@ impl IpcSpace {
             let Ok(reply) = self.copyin(reply_name, reply_type) else {
                 // The reply was checked, so only a copyin of the destination
                 // could have invalidated it: undo that copyin.
-                self.restore_entry(dest_name, saved_dest);
+                self.restore_entry(dest_name, saved_dest, Some(destination));
                 return Err(msg_return::SEND_INVALID_REPLY);
             };
             Some(reply)
@@ -1012,13 +1316,15 @@ impl IpcSpace {
         Ok((destination, reply))
     }
 
-    /// Undo a copyin from `name` by restoring its entry as saved before it.
-    /// The rights the copyin produced are dropped without being released.
-    fn restore_entry(&mut self, name: u32, saved: Option<Entry>) {
-        let Some(saved) = saved else {
-            return;
-        };
-        self.insert_name(name, saved);
+    /// Undo a copyin from `name` of `right` by restoring its entry as saved
+    /// before it. The right is dropped without being released.
+    fn restore_entry(&mut self, name: u32, saved: Option<Entry>, right: Option<Right>) {
+        if let Some(saved) = saved {
+            self.insert_name(name, saved);
+        }
+        if let Some(Right::Send(port)) = right {
+            self.drop_send(port);
+        }
     }
 
     /// `ipc_right_copyin_check_reply`: whether `copyin(name, disposition)`
@@ -1057,8 +1363,12 @@ impl IpcSpace {
         entry.urefs -= count;
         if entry.urefs == 0 {
             entry.kind.remove(EntryType::SEND | EntryType::DEAD_NAME);
+            let port = entry.port;
             if entry.kind.is_empty() {
                 self.free_name(name);
+            }
+            if let Some(port) = port {
+                self.check_senders(port);
             }
         }
     }
@@ -1075,6 +1385,26 @@ impl IpcSpace {
         }
         let port = entry.port?;
         Some((port, self.kernel_object(port)?))
+    }
+
+    /// `port_name_to_semaphore`.
+    pub(crate) fn semaphore_for_name(
+        &mut self,
+        name: MachPortName,
+    ) -> Result<super::semaphore::SemaphoreId, KernReturn> {
+        if !port_name_is_valid(name.0) {
+            return Err(KernReturn::INVALID_NAME);
+        }
+        // A right to a dead port is a dead name, which names no object.
+        let entry = self.check(name.0).ok_or(KernReturn::INVALID_NAME)?;
+        let port = entry.port.ok_or(KernReturn::INVALID_NAME)?;
+        if !entry.kind.contains(EntryType::SEND) {
+            return Err(KernReturn::INVALID_RIGHT);
+        }
+        match self.kernel_object(port) {
+            Some(KernelObject::Semaphore(id)) => Ok(id),
+            _ => Err(KernReturn::INVALID_CAPABILITY),
+        }
     }
 
     fn is_task_name(&mut self, name: MachPortName) -> bool {
@@ -1257,7 +1587,7 @@ impl IpcSpace {
     /// (`ipc_entry_alloc_name`), then the port's other name for its send and
     /// receive rights (`ipc_right_reverse`; never for a send-once right,
     /// which always takes an unused name). On failure the caller still owns
-    /// `right`.
+    /// `right`; on success a send right leaves transit.
     fn copyout_name(&mut self, name: u32, right: Right) -> KernReturn {
         if !port_name_is_valid(name) {
             return KernReturn::INVALID_VALUE;
@@ -1294,7 +1624,17 @@ impl IpcSpace {
             // The port's send-and-receive name, or an unused one.
             Some(_) | None => {}
         }
-        let Some(entry) = self.entries.get_mut(&name) else {
+        if let Some(entry) = self.entries.get_mut(&name) {
+            // ipc_right_copyout_any_send / ipc_right_copyout_recv: merge into
+            // the port's send-and-receive name.
+            if kind == EntryType::SEND && entry.kind.contains(EntryType::SEND) {
+                // Pegged at the maximum like XNU.
+                entry.urefs = (entry.urefs + 1).min(MACH_PORT_UREFS_MAX);
+            } else {
+                entry.kind |= kind;
+                entry.urefs += urefs;
+            }
+        } else {
             self.insert_name(
                 name,
                 Entry {
@@ -1303,16 +1643,9 @@ impl IpcSpace {
                     urefs,
                 },
             );
-            return KernReturn::SUCCESS;
-        };
-        // ipc_right_copyout_any_send / ipc_right_copyout_recv: merge into
-        // the port's send-and-receive name.
-        if kind == EntryType::SEND && entry.kind.contains(EntryType::SEND) {
-            // Pegged at the maximum like XNU.
-            entry.urefs = (entry.urefs + 1).min(MACH_PORT_UREFS_MAX);
-        } else {
-            entry.kind |= kind;
-            entry.urefs += urefs;
+        }
+        if kind == EntryType::SEND {
+            self.drop_send(port);
         }
         KernReturn::SUCCESS
     }
@@ -1676,104 +2009,17 @@ impl<P: ShimPlatform> Task<P> {
             return Err(msg_return::SEND_INVALID_DATA);
         }
 
-        let mut ipc = self.global.ipc.lock();
-        // ipc_kmsg_copyin_header_validate
-        if header.bits & !msgh_bits::USER != 0 {
-            return Err(msg_return::SEND_INVALID_HEADER);
-        }
-        let reply_type = msgh_bits::local(header.bits);
-        let reply_name = header.local_port;
-        if reply_type == msg_type::NONE {
-            if reply_name != 0 {
-                return Err(msg_return::SEND_INVALID_HEADER);
-            }
-        } else if !msg_type::is_any_send(reply_type) {
-            return Err(msg_return::SEND_INVALID_HEADER);
-        }
-        match msgh_bits::voucher(header.bits) {
-            msg_type::NONE => {}
-            msg_type::MOVE_SEND | msg_type::COPY_SEND => {
-                // The shim creates no voucher objects, so the lookup in
-                // ipc_kmsg_copyin_header_rights finds none.
-                return Err(msg_return::SEND_INVALID_VOUCHER);
-            }
-            _ => return Err(msg_return::SEND_INVALID_VOUCHER),
-        }
-        let dest_type = msgh_bits::remote(header.bits);
-        let dest_name = header.remote_port;
-        if !msg_type::is_any_send(dest_type) {
-            return Err(msg_return::SEND_INVALID_HEADER);
-        }
-        if !port_name_is_valid(dest_name) {
-            return Err(msg_return::SEND_INVALID_DEST);
-        }
-        if dest_name == reply_name
-            && (dest_type == msg_type::MOVE_SEND_ONCE || reply_type == msg_type::MOVE_SEND_ONCE)
-        {
-            return Err(msg_return::SEND_INVALID_DEST);
-        }
-        // ipc_kmsg_copyin_header_rights
-        let dest_live = ipc
-            .check(dest_name)
-            .is_some_and(|entry| !entry.kind.contains(EntryType::DEAD_NAME));
-        if !dest_live {
-            return Err(msg_return::SEND_INVALID_DEST);
-        }
-        if port_name_is_valid(reply_name) && !ipc.can_copyin(reply_name, reply_type) {
-            return Err(msg_return::SEND_INVALID_REPLY);
-        }
-        let saved_dest = ipc.entries.get(&dest_name).cloned();
-        let saved_reply = ipc.entries.get(&reply_name).cloned();
-        let (destination, reply) =
-            ipc.copyin_header(dest_name, dest_type, reply_name, reply_type)?;
-        let Some(port) = destination.port() else {
-            // Unreachable: a dead destination was rejected above.
-            ipc.restore_entry(reply_name, saved_reply);
-            ipc.restore_entry(dest_name, saved_dest);
-            return Err(msg_return::SEND_INVALID_DEST);
-        };
-        // ipc_mqueue_send: if the message cannot queue, the sender gets its
-        // header rights back (mach_msg_receive_pseudo) and the error.
-        let send_once = matches!(
-            dest_type,
-            msg_type::MOVE_SEND_ONCE | msg_type::MAKE_SEND_ONCE
-        );
         let payload = payload_charge(body.len(), descriptor_count as usize);
-        let space = ipc.queue_space(port, payload, send_once);
-        if !matches!(space, QueueSpace::Available) {
-            ipc.restore_entry(reply_name, saved_reply);
-            ipc.restore_entry(dest_name, saved_dest);
-        }
-        match space {
-            QueueSpace::Available => {}
-            QueueSpace::NoBuffer => return Err(msg_return::SEND_NO_BUFFER),
-            QueueSpace::Full { kernel_limit } => {
-                if options.contains(MachMsgOptions::SEND_TIMEOUT) && timeout == 0 {
-                    return Err(msg_return::SEND_TIMED_OUT);
-                }
-                if kernel_limit {
-                    return Err(msg_return::SEND_NO_BUFFER);
-                }
-                // TODO: a receive wakes no sender blocked on a full queue, so the send waits for its
-                // timeout or an interrupt.
-                drop(ipc);
-                self.log_unsupported_once(
-                    "waking a mach_msg send blocked on a full queue",
-                    0,
-                    format_args!(""),
-                );
-                let cx = self.wait_cx();
-                let cx = if options.contains(MachMsgOptions::SEND_TIMEOUT) {
-                    cx.with_timeout(core::time::Duration::from_millis(u64::from(timeout)))
-                } else {
-                    cx
-                };
-                return Err(match cx.sleep() {
-                    litebox::event::wait::WaitError::TimedOut => msg_return::SEND_TIMED_OUT,
-                    litebox::event::wait::WaitError::Interrupted => msg_return::SEND_INTERRUPTED,
-                });
-            }
-        }
+        let deadline = options
+            .contains(MachMsgOptions::SEND_TIMEOUT)
+            .then(|| self.msg_deadline(timeout));
+        let mut ipc = self.global.ipc.lock();
+        let SendHeader {
+            destination,
+            reply,
+            port,
+            full,
+        } = Self::copyin_send_header(&mut ipc, options, &header, payload, timeout)?;
         let mut message = Message {
             id: header.id,
             complex,
@@ -1846,19 +2092,165 @@ impl<P: ShimPlatform> Task<P> {
             ipc.destroy_message(message);
             return Ok(());
         }
-        if let Some(object) = ipc.kernel_object(port) {
+        // ipc_mqueue_send: a send to a full queue waits with its message, charged to the budget.
+        // Any failure from here returns its rights (mach_msg_receive_pseudo).
+        let mut reserved = 0;
+        let waited = if full == Ok(SendFull::Wait) {
+            reserved = message.charge();
+            ipc.queued_bytes += reserved;
+            let thread = self.thread.guest.id;
+            let (waiter, registered) = self.new_waiter(deadline);
+            ipc.guest_queue_mut(port)
+                .expect("only a guest queue is full")
+                .senders
+                .push(Box::new(waiter));
             drop(ipc);
-            self.kernel_call(object, message);
-            return Ok(());
+            let ended = self.wait_for_wakeup(registered, deadline, || {
+                !self.global.ipc.lock().ends.contains(thread)
+            });
+            ipc = self.global.ipc.lock();
+            match ipc.ends.take(thread) {
+                Some(MsgWaitEnd::Room) => {
+                    if let Some(queue) = ipc.guest_queue_mut(port) {
+                        queue.reserved_slots -= 1;
+                    }
+                    Ok(())
+                }
+                Some(_) => unreachable!("a sender's wait ends with room"),
+                None => {
+                    if let Some(queue) = ipc.guest_queue_mut(port) {
+                        queue.senders.withdraw(thread);
+                    }
+                    Err(if ended == WaitResult::TimedOut {
+                        msg_return::SEND_TIMED_OUT
+                    } else {
+                        msg_return::SEND_INTERRUPTED
+                    })
+                }
+            }
+        } else {
+            full.map(|_| ())
+        };
+        ipc.queued_bytes -= reserved;
+        let (error, message) = if let Err(error) = waited {
+            (error, message)
+        } else {
+            if let Some(object) = ipc.kernel_object(port) {
+                drop(ipc);
+                self.kernel_call(object, message);
+                return Ok(());
+            }
+            match ipc.post(port, message) {
+                Ok(()) => return Ok(()),
+                // A message to a port whose receive right died is destroyed.
+                Err((EnqueueError::Dead, message)) => {
+                    ipc.refuse(message);
+                    ipc.reap();
+                    return Ok(());
+                }
+                // The budget, which a woken sender's queue growth can exceed; the sender's slot
+                // goes on.
+                Err((EnqueueError::Full, message)) => {
+                    ipc.grant_slot(port);
+                    (msg_return::SEND_NO_BUFFER, message)
+                }
+            }
+        };
+        let (header, body, status) = ipc.copyout_pseudo(&header, message);
+        drop(ipc);
+        let mut bytes = header.as_bytes().to_vec();
+        bytes.extend_from_slice(&body);
+        // mach_msg_receive_pseudo ignores this copyout's failure.
+        let _ = UserPtrMut::<u8>::from_usize(data).copy_from_slice::<P>(0, &bytes);
+        Err(error | status)
+    }
+
+    /// `ipc_kmsg_copyin_header` and `ipc_mqueue_send`'s space check. An `Err` keeps the header
+    /// rights; a failed space check comes back in `full`, after the copy-in.
+    fn copyin_send_header(
+        ipc: &mut IpcSpace,
+        options: MachMsgOptions,
+        header: &MachMsgHeader,
+        payload: usize,
+        timeout: u32,
+    ) -> MsgResult<SendHeader> {
+        // ipc_kmsg_copyin_header_validate
+        if header.bits & !msgh_bits::USER != 0 {
+            return Err(msg_return::SEND_INVALID_HEADER);
         }
-        let queued = ipc.enqueue(port, message);
-        ipc.reap();
-        match queued {
-            // A message to a port whose receive right died is destroyed.
-            Ok(()) | Err(EnqueueError::Dead) => Ok(()),
-            // Space was checked above under the same lock.
-            Err(EnqueueError::Full) => Err(msg_return::SEND_NO_BUFFER),
+        let reply_type = msgh_bits::local(header.bits);
+        let reply_name = header.local_port;
+        if reply_type == msg_type::NONE {
+            if reply_name != 0 {
+                return Err(msg_return::SEND_INVALID_HEADER);
+            }
+        } else if !msg_type::is_any_send(reply_type) {
+            return Err(msg_return::SEND_INVALID_HEADER);
         }
+        match msgh_bits::voucher(header.bits) {
+            msg_type::NONE => {}
+            msg_type::MOVE_SEND | msg_type::COPY_SEND => {
+                // The shim creates no vouchers, so ipc_kmsg_copyin_header_rights finds none.
+                return Err(msg_return::SEND_INVALID_VOUCHER);
+            }
+            _ => return Err(msg_return::SEND_INVALID_VOUCHER),
+        }
+        let dest_type = msgh_bits::remote(header.bits);
+        let dest_name = header.remote_port;
+        if !msg_type::is_any_send(dest_type) {
+            return Err(msg_return::SEND_INVALID_HEADER);
+        }
+        if !port_name_is_valid(dest_name) {
+            return Err(msg_return::SEND_INVALID_DEST);
+        }
+        if dest_name == reply_name
+            && (dest_type == msg_type::MOVE_SEND_ONCE || reply_type == msg_type::MOVE_SEND_ONCE)
+        {
+            return Err(msg_return::SEND_INVALID_DEST);
+        }
+        // ipc_kmsg_copyin_header_rights
+        let Some(dest_port) = ipc
+            .check(dest_name)
+            .filter(|entry| !entry.kind.contains(EntryType::DEAD_NAME))
+            .map(|entry| entry.port)
+        else {
+            return Err(msg_return::SEND_INVALID_DEST);
+        };
+        // The byte budget stands in for ipc_kmsg_alloc, which fails before any copy-in.
+        if dest_port.is_some_and(|port| {
+            matches!(ipc.queue_space(port, payload, false), QueueSpace::NoBuffer)
+        }) {
+            return Err(msg_return::SEND_NO_BUFFER);
+        }
+        if port_name_is_valid(reply_name) && !ipc.can_copyin(reply_name, reply_type) {
+            return Err(msg_return::SEND_INVALID_REPLY);
+        }
+        let saved_dest = ipc.entries.get(&dest_name).cloned();
+        let saved_reply = ipc.entries.get(&reply_name).cloned();
+        let (destination, reply) =
+            ipc.copyin_header(dest_name, dest_type, reply_name, reply_type)?;
+        let Some(port) = destination.port() else {
+            // Unreachable: a dead destination was rejected above.
+            ipc.restore_entry(reply_name, saved_reply, reply);
+            ipc.restore_entry(dest_name, saved_dest, Some(destination));
+            return Err(msg_return::SEND_INVALID_DEST);
+        };
+        let send_once = matches!(destination, Right::SendOnce(_));
+        let space = ipc.queue_space(port, payload, send_once);
+        let full = if matches!(space, QueueSpace::Full { .. })
+            && options.contains(MachMsgOptions::SEND_TIMEOUT)
+            && timeout == 0
+        {
+            Err(msg_return::SEND_TIMED_OUT)
+        } else {
+            space.must_wait()
+        };
+        Ok(SendHeader {
+            destination,
+            reply,
+            port,
+            full,
+        })
     }
 
     /// Deliver a kernel-object request and queue its reply on the request's
@@ -1887,6 +2279,34 @@ impl<P: ShimPlatform> Task<P> {
         }
     }
 
+    /// `MACH_RCV_TOO_LARGE` with `MACH_RCV_LARGE` (`mach_msg_receive_too_large`): the message's
+    /// size in the header's size field and, with `MACH_RCV_LARGE_IDENTITY`, the receive name in
+    /// its local port field, each if the buffer covers the field.
+    fn report_too_large(
+        data: usize,
+        options: MachMsgOptions,
+        receive_name: MachPortName,
+        receive_size: u32,
+        message_size: u32,
+    ) -> MsgResult<()> {
+        let mut result = msg_return::RCV_TOO_LARGE;
+        let mut write = |offset: usize, value: u32| {
+            let written = data.checked_add(offset).and_then(|address| {
+                UserPtrMut::<u32>::from_usize(address).write_at_offset::<P>(0, value)
+            });
+            if written.is_none() {
+                result = msg_return::RCV_INVALID_DATA;
+            }
+        };
+        if options.contains(MachMsgOptions::RCV_LARGE_IDENTITY) && receive_size >= 16 {
+            write(12, receive_name.0);
+        }
+        if receive_size >= 8 {
+            write(4, message_size);
+        }
+        Err(result)
+    }
+
     fn mach_msg_receive(
         &self,
         data: usize,
@@ -1897,79 +2317,90 @@ impl<P: ShimPlatform> Task<P> {
     ) -> MsgResult<()> {
         const HEADER: usize = 24;
         let trailer_size = options.trailer_size();
+        let deadline = options
+            .contains(MachMsgOptions::RCV_TIMEOUT)
+            .then(|| self.msg_deadline(timeout));
+        let mut ipc = self.global.ipc.lock();
         // ipc_mqueue_copyin
-        let port = {
-            let mut ipc = self.global.ipc.lock();
-            match ipc.check(receive_name.0) {
-                Some(entry) if entry.kind.contains(EntryType::RECEIVE) => {
-                    entry.port.expect("receive rights name a port")
-                }
-                _ => return Err(msg_return::RCV_INVALID_NAME),
+        let port = match ipc.check(receive_name.0) {
+            Some(entry) if entry.kind.contains(EntryType::RECEIVE) => {
+                entry.port.expect("receive rights name a port")
             }
+            _ => return Err(msg_return::RCV_INVALID_NAME),
         };
-        // A dead port also ends the wait.
-        let has_message = |ipc: &IpcSpace| match ipc.ports.get(&port) {
-            Some(Port {
-                kind: PortKind::Guest(queue),
-            }) => !queue.messages.is_empty(),
-            _ => true,
-        };
-        let cx = self.wait_cx();
-        let cx = if options.contains(MachMsgOptions::RCV_TIMEOUT) {
-            cx.with_timeout(core::time::Duration::from_millis(u64::from(timeout)))
+        // ipc_mqueue_receive
+        let queue = ipc
+            .guest_queue_mut(port)
+            .expect("a receive right names a guest queue");
+        let (message, seqno, context) = if let Some(first) = queue.messages.front() {
+            let message_size = first.received_size();
+            #[cfg(all(test, target_os = "macos"))]
+            self.global
+                .mapping_hook
+                .reach(crate::syscalls::mm::hook::Point::MessageFound);
+            if receive_size < message_size + trailer_size
+                && options.contains(MachMsgOptions::RCV_LARGE)
+            {
+                // The message stays queued.
+                return Self::report_too_large(
+                    data,
+                    options,
+                    receive_name,
+                    receive_size,
+                    message_size,
+                );
+            }
+            ipc.dequeue(port).expect("a message is queued")
         } else {
-            cx
-        };
-        // ipc_mqueue_receive: find and claim a message under one lock hold.
-        let mut ipc = loop {
-            let ipc = self.global.ipc.lock();
-            if has_message(&ipc) {
-                break ipc;
-            }
-            drop(ipc);
-            // A receiver that lost the message does not wait again past its deadline.
-            if cx.deadline().is_some() && cx.remaining_timeout().is_none_or(|left| left.is_zero()) {
+            if options.contains(MachMsgOptions::RCV_TIMEOUT) && timeout == 0 {
                 return Err(msg_return::RCV_TIMED_OUT);
             }
-            // TODO: a send wakes no blocked receiver, so the receive waits for its timeout or an
-            // interrupt.
-            self.log_unsupported_once("waking a blocked mach_msg receive", 0, format_args!(""));
-            match cx.wait_until(|| has_message(&self.global.ipc.lock())) {
-                Ok(()) => {}
-                Err(litebox::event::wait::WaitError::TimedOut) => {
-                    return Err(msg_return::RCV_TIMED_OUT);
+            let thread = self.thread.guest.id;
+            let (waiter, registered) = self.new_waiter(deadline);
+            queue.receivers.push(Receiver {
+                waiter: Box::new(waiter),
+                receive_size,
+                trailer_size,
+                large: options.contains(MachMsgOptions::RCV_LARGE),
+            });
+            drop(ipc);
+            let ended = self.wait_for_wakeup(registered, deadline, || {
+                !self.global.ipc.lock().ends.contains(thread)
+            });
+            ipc = self.global.ipc.lock();
+            match ipc.ends.take(thread) {
+                Some(MsgWaitEnd::Received(message, seqno, context)) => {
+                    ipc.queued_bytes -= message.charge();
+                    (message, seqno, context)
                 }
-                Err(_) => return Err(msg_return::RCV_INTERRUPTED),
-            }
-        };
-        #[cfg(all(test, target_os = "macos"))]
-        self.global
-            .mapping_hook
-            .reach(crate::syscalls::mm::hook::Point::MessageFound);
-        let Some(Port {
-            kind: PortKind::Guest(queue),
-        }) = ipc.ports.get(&port)
-        else {
-            return Err(msg_return::RCV_INVALID_NAME);
-        };
-        let first = queue.messages.front().expect("a message is queued");
-        // Bodies are bounded by MAX_MESSAGE_SIZE at send time.
-        let message_size = u32::try_from(HEADER + first.body.len()).expect("bounded message");
-        if receive_size < message_size + trailer_size {
-            if options.contains(MachMsgOptions::RCV_LARGE) {
-                // The message stays queued; report its size.
-                if receive_size >= 8 {
-                    let size_address = data.checked_add(4).ok_or(msg_return::RCV_INVALID_DATA)?;
-                    let size_field = UserPtrMut::<u32>::from_usize(size_address);
-                    if size_field.write_at_offset::<P>(0, message_size).is_none() {
-                        return Err(msg_return::RCV_INVALID_DATA);
+                Some(MsgWaitEnd::TooLarge(message_size)) => {
+                    drop(ipc);
+                    return Self::report_too_large(
+                        data,
+                        options,
+                        receive_name,
+                        receive_size,
+                        message_size,
+                    );
+                }
+                Some(MsgWaitEnd::PortChanged) => return Err(msg_return::RCV_PORT_CHANGED),
+                Some(MsgWaitEnd::Room) => unreachable!("a receiver's wait ends with a message"),
+                None => {
+                    if let Some(queue) = ipc.guest_queue_mut(port) {
+                        queue.receivers.withdraw(thread);
                     }
+                    return Err(if ended == WaitResult::TimedOut {
+                        msg_return::RCV_TIMED_OUT
+                    } else {
+                        msg_return::RCV_INTERRUPTED
+                    });
                 }
-                return Err(msg_return::RCV_TOO_LARGE);
             }
+        };
+        let message_size = message.received_size();
+        if receive_size < message_size + trailer_size {
             // mach_msg_receive_error: destroy the message, copy out the bare
             // header with the destination right.
-            let (message, _, _) = ipc.dequeue(port).expect("a message is queued");
             let local = ipc.copyout_dest(message.destination);
             let bits = msgh_bits::ports(0, message.destination.received_type());
             let id = message.id;
@@ -2003,8 +2434,6 @@ impl<P: ShimPlatform> Task<P> {
                 msg_return::RCV_INVALID_DATA
             });
         }
-        let (message, seqno, context) = ipc.dequeue(port).expect("a message is queued");
-
         // ipc_kmsg_copyout
         let Message {
             id,
@@ -2089,7 +2518,7 @@ mod tests {
     }
 
     /// `queued_bytes` recomputed from every live queue.
-    fn recount(space: &IpcSpace) -> usize {
+    pub(super) fn recount(space: &IpcSpace) -> usize {
         space
             .ports
             .values()
@@ -2223,14 +2652,7 @@ mod tests {
             space.allocate_receive(MACH_PORT_QLIMIT_DEFAULT, 0),
             Err(KernReturn::RESOURCE_SHORTAGE)
         );
-        assert!(
-            space
-                .kernel_send_right(KernelObject::Semaphore {
-                    policy: 0,
-                    count: 0
-                })
-                .is_err()
-        );
+        assert!(space.kernel_send_right(KernelObject::Semaphore(0)).is_err());
         // Singleton kernel objects do not count against the budget.
         assert!(space.kernel_send_right(KernelObject::Task).is_ok());
     }

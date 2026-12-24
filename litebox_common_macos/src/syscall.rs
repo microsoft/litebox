@@ -75,6 +75,20 @@ pub mod nr {
     pub const CLOSE_NOCANCEL: usize = 399;
     pub const GETENTROPY: usize = 500;
     pub const GETTIMEOFDAY: usize = 116;
+    pub const DISABLE_THREADSIGNAL: usize = 331;
+    pub const PTHREAD_MARKCANCEL: usize = 332;
+    pub const PTHREAD_CANCELED: usize = 333;
+    pub const SEMWAIT_SIGNAL: usize = 334;
+    pub const SEMWAIT_SIGNAL_NOCANCEL: usize = 423;
+}
+
+/// Whether the BSD call `number` (x16) tests for cancellation before it runs: the implemented
+/// calls whose XNU handler starts with `__pthread_testcancel(1)`, not their `_nocancel` twins.
+pub fn is_cancelable_bsd(number: usize) -> bool {
+    matches!(
+        number,
+        nr::READ | nr::WRITE | nr::OPEN | nr::OPENAT | nr::CLOSE | nr::FCNTL
+    )
 }
 
 /// Selector of XNU's AArch64 machine-dependent `platform_syscall` trap
@@ -136,8 +150,11 @@ pub mod mach_trap {
     pub const THREAD_SELF: u32 = 27;
     pub const TASK_SELF: u32 = 28;
     pub const HOST_SELF: u32 = 29;
+    // TODO: semaphore_signal_all (34), semaphore_signal_thread (35) and the `_signal` waits
+    // (37, 39), which no libSystem component calls.
     pub const SEMAPHORE_SIGNAL: u32 = 33;
     pub const SEMAPHORE_WAIT: u32 = 36;
+    pub const SEMAPHORE_TIMEDWAIT: u32 = 38;
     pub const MACH_MSG2: u32 = 47;
     /// `mach_timebase_info(mach_timebase_info_t)`.
     pub const MACH_TIMEBASE_INFO: u32 = 89;
@@ -519,6 +536,21 @@ bitflags::bitflags! {
     }
 }
 
+/// `mach_timespec_t` as the semaphore traps pass it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MachTimespec {
+    pub seconds: u32,
+    pub nanoseconds: i32,
+}
+
+/// `__semwait_signal`'s timeout: relative, or an absolute `CLOCK_REALTIME` time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SemwaitTimeout {
+    pub relative: bool,
+    pub seconds: i64,
+    pub nanoseconds: i32,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum SyscallRequest {
     Exit {
@@ -605,6 +637,23 @@ pub enum SyscallRequest {
         how: SigmaskHow,
         mask: Option<UserPtr<SigSet>>,
         old_mask: Option<UserPtrMut<SigSet>>,
+    },
+    DisableThreadsignal,
+    /// `__pthread_markcancel(thread_port)`.
+    PthreadMarkcancel {
+        thread: MachPortName,
+    },
+    /// `__pthread_canceled(action)`.
+    PthreadCanceled {
+        action: i32,
+    },
+    /// `__semwait_signal` and `__semwait_signal_nocancel`.
+    SemwaitSignal {
+        /// `__semwait_signal`, a cancellation point.
+        cancelable: bool,
+        semaphore: MachPortName,
+        signal: MachPortName,
+        timeout: Option<SemwaitTimeout>,
     },
     /// `bsdthread_register`; libpthread passes its registration data where `syscalls.master`
     /// names `stack_addr_hint` and `targetconc_ptr`.
@@ -813,8 +862,10 @@ pub enum SyscallRequest {
     SemaphoreSignal {
         semaphore: MachPortName,
     },
+    /// `semaphore_wait_trap` and `semaphore_timedwait_trap`.
     SemaphoreWait {
         semaphore: MachPortName,
+        timeout: Option<MachTimespec>,
     },
     SharedRegionCheckNp {
         start_address: UserPtrMut<usize>,
@@ -942,6 +993,14 @@ impl SyscallRequest {
                 }),
                 mach_trap::SEMAPHORE_WAIT => Ok(Self::SemaphoreWait {
                     semaphore: port_arg(0),
+                    timeout: None,
+                }),
+                mach_trap::SEMAPHORE_TIMEDWAIT => Ok(Self::SemaphoreWait {
+                    semaphore: port_arg(0),
+                    timeout: Some(MachTimespec {
+                        seconds: TruncateExt::<u32>::trunc(args[1]),
+                        nanoseconds: int_arg(2),
+                    }),
                 }),
                 mach_trap::MACH_TIMEBASE_INFO => Ok(Self::MachTimebaseInfo {
                     info: UserPtrMut::from_usize(args[0]),
@@ -1033,6 +1092,21 @@ impl SyscallRequest {
                 how: SigmaskHow::from(int_arg(0)),
                 mask: (args[1] != 0).then(|| UserPtr::from_usize(args[1])),
                 old_mask: (args[2] != 0).then(|| UserPtrMut::from_usize(args[2])),
+            },
+            nr::DISABLE_THREADSIGNAL => Self::DisableThreadsignal,
+            nr::PTHREAD_MARKCANCEL => Self::PthreadMarkcancel {
+                thread: port_arg(0),
+            },
+            nr::PTHREAD_CANCELED => Self::PthreadCanceled { action: int_arg(0) },
+            nr::SEMWAIT_SIGNAL | nr::SEMWAIT_SIGNAL_NOCANCEL => Self::SemwaitSignal {
+                cancelable: number == nr::SEMWAIT_SIGNAL,
+                semaphore: port_arg(0),
+                signal: port_arg(1),
+                timeout: (int_arg(2) != 0).then(|| SemwaitTimeout {
+                    relative: int_arg(3) != 0,
+                    seconds: args[4].reinterpret_as_signed() as i64,
+                    nanoseconds: int_arg(5),
+                }),
             },
             nr::BSDTHREAD_REGISTER => Self::BsdthreadRegister {
                 threadstart: args[0],

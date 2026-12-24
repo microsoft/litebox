@@ -16,7 +16,7 @@ use alloc::vec::Vec;
 use litebox_common_macos::{
     KernReturn, TaskParams, VmProtection,
     mach::{MachMsgPortDescriptor, NDR_RECORD, PORT_DESCRIPTOR, mig, msg_type},
-    syscall::{MachPortName, MachVmFlags},
+    syscall::MachVmFlags,
 };
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
@@ -33,6 +33,7 @@ pub(crate) enum ClockId {
 
 /// MIG routine ids (`msgh_id`) served here.
 mod routine {
+    pub const CLOCK_GET_TIME: i32 = 1000;
     pub const HOST_INFO: i32 = 200;
     pub const HOST_GET_CLOCK_SERVICE: i32 = 206;
     pub const MACH_PORTS_LOOKUP: i32 = 3404;
@@ -94,8 +95,10 @@ fn validate_restartable_ranges(ranges: &mut [RestartableRange]) -> KernReturn {
     KernReturn::SUCCESS
 }
 
+/// The bit `SYNC_POLICY_LIFO` adds to `SYNC_POLICY_FIFO` (0).
+const SYNC_POLICY_REVERSED: i32 = 0x2;
 /// `SYNC_POLICY_FIFO | SYNC_POLICY_LIFO | SYNC_POLICY_PREPOST`.
-const SYNC_POLICY_USER_MASK: i32 = 0x2 | 0x4;
+const SYNC_POLICY_USER_MASK: i32 = SYNC_POLICY_REVERSED | 0x4;
 
 /// `VM_RECLAIM_NOT_SUPPORTED`: `err_vm_reclaim(2)`.
 const VM_RECLAIM_NOT_SUPPORTED: i32 = (0x8 << 26) | (1 << 14) | 2;
@@ -277,6 +280,9 @@ impl<P: ShimPlatform> Task<P> {
     /// Every routine served here replies.
     pub(crate) fn serve_mig(&self, object: KernelObject, mut request: Message) -> Message {
         let reply = match (object, request.id) {
+            (KernelObject::Clock(clock), routine::CLOCK_GET_TIME) => {
+                self.mig_clock_get_time(clock, &request)
+            }
             (KernelObject::Host, routine::HOST_INFO) => self.mig_host_info(&request),
             (KernelObject::Host, routine::HOST_GET_CLOCK_SERVICE) => {
                 self.mig_host_get_clock_service(&request)
@@ -330,6 +336,35 @@ impl<P: ShimPlatform> Task<P> {
         };
         self.global.ipc.lock().destroy_message(request);
         reply
+    }
+
+    /// `clock_get_time` (`clock_oldops.c`): uptime for the system clock, time of day for the
+    /// calendar clock, with 32-bit seconds.
+    fn mig_clock_get_time(&self, clock: ClockId, request: &Message) -> Message {
+        if request.complex || !request.body.is_empty() {
+            return error_reply(mig::BAD_ARGUMENTS);
+        }
+        let platform = self.global.platform;
+        let since = match clock {
+            ClockId::System => {
+                let timebase = platform.mach_timebase_info();
+                let nanoseconds = u128::from(platform.mach_absolute_time())
+                    * u128::from(timebase.numer)
+                    / u128::from(timebase.denom.max(1));
+                core::time::Duration::from_nanos(u64::try_from(nanoseconds).unwrap_or(u64::MAX))
+            }
+            ClockId::Calendar => {
+                use litebox_platform::time::{SystemTime as _, TimeProvider};
+                platform
+                    .current_time()
+                    .duration_since(&<P as TimeProvider>::SystemTime::UNIX_EPOCH)
+                    .unwrap_or_default()
+            }
+        };
+        let seconds: u32 = litebox::utils::TruncateExt::trunc(since.as_secs());
+        let mut fields = seconds.to_ne_bytes().to_vec();
+        fields.extend_from_slice(&since.subsec_nanos().to_ne_bytes());
+        kern_reply(KernReturn::SUCCESS, &fields)
     }
 
     fn mig_host_info(&self, request: &Message) -> Message {
@@ -495,7 +530,7 @@ impl<P: ShimPlatform> Task<P> {
             | special_port::RESOURCE_NOTIFY
             | special_port::ACCESS => {
                 let mut ipc = self.global.ipc.lock();
-                if which == special_port::ACCESS && ipc.special_port(which).is_some() {
+                if which == special_port::ACCESS && ipc.has_special_port(which) {
                     // The task access port is never overwritten.
                     KernReturn::NO_ACCESS
                 } else {
@@ -519,16 +554,25 @@ impl<P: ShimPlatform> Task<P> {
         if value < 0 || policy & !SYNC_POLICY_USER_MASK != 0 {
             return error_reply(KernReturn::INVALID_ARGUMENT.raw());
         }
-        match self
+        let reclaimed = self.global.ipc.lock().take_reclaimed_semaphores();
+        let id = {
+            let mut semaphores = self.global.semaphores.lock();
+            for id in reclaimed {
+                semaphores.destroy(id);
+            }
+            semaphores.create(value, policy & SYNC_POLICY_REVERSED != 0)
+        };
+        let right = self
             .global
             .ipc
             .lock()
-            .kernel_send_right(KernelObject::Semaphore {
-                policy,
-                count: value,
-            }) {
+            .kernel_send_right(KernelObject::Semaphore(id));
+        match right {
             Ok(right) => ports_reply(&[Some(right)]),
-            Err(code) => error_reply(code.raw()),
+            Err(code) => {
+                self.global.semaphores.lock().destroy(id);
+                error_reply(code.raw())
+            }
         }
     }
 
@@ -538,18 +582,20 @@ impl<P: ShimPlatform> Task<P> {
             (true, [(_, right)]) if request.body.len() == 16 => *right,
             _ => return error_reply(mig::BAD_ARGUMENTS),
         };
-        let mut ipc = self.global.ipc.lock();
-        let code = match right {
-            Some(Right::Send(port))
-                if matches!(
-                    ipc.kernel_object(port),
-                    Some(KernelObject::Semaphore { .. })
-                ) =>
-            {
-                ipc.destroy_port(port);
+        // semaphore_destroy deactivates the semaphore; its port lives until no-senders.
+        let destroyed = match right {
+            Some(Right::Send(port)) => match self.global.ipc.lock().kernel_object(port) {
+                Some(KernelObject::Semaphore(id)) => Some(id),
+                _ => None,
+            },
+            _ => None,
+        };
+        let code = match destroyed {
+            Some(id) => {
+                self.global.semaphores.lock().destroy(id);
                 KernReturn::SUCCESS
             }
-            _ => KernReturn::INVALID_ARGUMENT,
+            None => KernReturn::INVALID_ARGUMENT,
         };
         kern_reply(code, &[])
     }
@@ -635,46 +681,5 @@ impl<P: ShimPlatform> Task<P> {
             Ok(address) => kern_reply(KernReturn::SUCCESS, &(address as u64).to_ne_bytes()),
             Err(code) => error_reply(code.raw()),
         }
-    }
-
-    pub(crate) fn sys_semaphore_signal(&self, semaphore: MachPortName) -> KernReturn {
-        let mut ipc = self.global.ipc.lock();
-        let Some((port, KernelObject::Semaphore { policy, count })) =
-            ipc.object_for_send_name(semaphore)
-        else {
-            return KernReturn::INVALID_ARGUMENT;
-        };
-        ipc.set_kernel_object(
-            port,
-            KernelObject::Semaphore {
-                policy,
-                count: count.saturating_add(1),
-            },
-        );
-        KernReturn::SUCCESS
-    }
-
-    pub(crate) fn sys_semaphore_wait(&self, semaphore: MachPortName) -> KernReturn {
-        let mut ipc = self.global.ipc.lock();
-        let Some((port, KernelObject::Semaphore { policy, count })) =
-            ipc.object_for_send_name(semaphore)
-        else {
-            return KernReturn::INVALID_ARGUMENT;
-        };
-        if count > 0 {
-            ipc.set_kernel_object(
-                port,
-                KernelObject::Semaphore {
-                    policy,
-                    count: count - 1,
-                },
-            );
-            return KernReturn::SUCCESS;
-        }
-        drop(ipc);
-        // TODO: a signal wakes no waiter, so the wait lasts until an interrupt aborts it.
-        self.log_unsupported_once("waking a blocked semaphore_wait", 0, format_args!(""));
-        let _ = self.wait_cx().sleep();
-        KernReturn::ABORTED
     }
 }
