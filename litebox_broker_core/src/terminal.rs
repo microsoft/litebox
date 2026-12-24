@@ -52,7 +52,8 @@ pub trait TerminalEventSink: Send + Sync {
 /// `WouldBlock`, and the endpoint later publishes its readiness.
 pub trait TerminalEndpoint: ReadinessSource {
     /// Reads processed input into the start of `output` (see
-    /// [`crate::transfer`]), returning zero at end-of-file.
+    /// [`crate::transfer`]), returning zero at end-of-file, or failing with
+    /// [`ReadError::PeerClosed`] once a paired endpoint's peer has closed.
     fn read(&self, output: &mut dyn ReadBuffer) -> Result<usize, ReadError>;
 
     /// Processes and queues output from the start of `input` (see
