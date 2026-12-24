@@ -101,6 +101,10 @@ impl File {
         Ok(self.state.handle_path(Caller::new(process))?.map(Some))
     }
 
+    pub(crate) fn is_terminal(&self) -> bool {
+        self.terminal.is_some()
+    }
+
     pub(crate) fn terminal_control(
         &self,
         operation: TerminalOperation,
@@ -1216,6 +1220,10 @@ where
         let read = match read {
             Ok(read) => read,
             Err(ReadError::WouldBlock) => return Err(BrokerError::would_block(nonblocking)),
+            // TODO: `BrokerError::PeerClosed` is overloaded, so callers must also check
+            // `File::is_terminal`. Let callers tell a pending read from a new one (EIO vs.
+            // end-of-file) here instead, so `PeerClosed` is mapped in one place.
+            Err(ReadError::PeerClosed) => return Err(BrokerError::PeerClosed),
             Err(ReadError::Broker(error)) => return Err(error),
             Err(error) => return Ok(Err(file_read_error(error))),
         };
@@ -1693,7 +1701,10 @@ pub fn read(
         return Err(BrokerError::ResourceExhausted);
     }
     let file = file(process, handle, ObjectRights::WAIT)?;
-    file.read(output, offset)
+    match file.read(output, offset) {
+        Err(BrokerError::PeerClosed) if file.is_terminal() => Ok(Ok(0)),
+        result => result,
+    }
 }
 
 /// Writes bytes to a broker-owned open file.
@@ -2608,9 +2619,11 @@ fn file_read_error(error: ReadError) -> FileError {
     match error {
         ReadError::NotAFile => FileError::NotFile,
         ReadError::NotForReading => FileError::NotForReading,
-        ReadError::ClosedFd | ReadError::Io | ReadError::WouldBlock | ReadError::Broker(_) => {
-            FileError::Io
-        }
+        ReadError::ClosedFd
+        | ReadError::Io
+        | ReadError::WouldBlock
+        | ReadError::PeerClosed
+        | ReadError::Broker(_) => FileError::Io,
     }
 }
 
@@ -2921,6 +2934,70 @@ mod tests {
                 FileMode::RWXU
             );
         }
+    }
+
+    #[test]
+    fn pty_hangup_fails_pending_reads_but_not_new_reads() {
+        use crate::fs::devices::Devices;
+        use crate::random::TestRandomProvider;
+        use crate::test_support::TestStdioProvider;
+        use litebox_broker_protocol::fd::FdIoMode;
+
+        let devices = Devices::new(
+            InodeAllocators::new().next(),
+            Arc::new(TestStdioProvider::default()),
+            Arc::new(TestRandomProvider),
+        );
+        let resolver = Resolver::<TestPlatform, _>::new(devices);
+        let (_broker, process, sink) = broker_with_rights(Arc::new(resolver), ObjectRights::all());
+        let open_device = |path| {
+            open(
+                &process,
+                None,
+                path,
+                FileUser::ROOT,
+                FileAccessMode::ReadWrite,
+                FileOpenFlags::NO_CONTROLLING_TERMINAL,
+                FileMode::empty(),
+                &sink,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let manager = open_device("/ptmx");
+        assert_eq!(
+            terminal_control(
+                &process,
+                manager,
+                TerminalOperation::SetSubsidiaryLock(false)
+            ),
+            Ok(Ok(TerminalResponse::Done))
+        );
+        let subsidiary = open_device("/pts/0");
+        let fd = install_file(&process, subsidiary, &sink);
+        let task = process.initial_task().unwrap();
+        let read = |target| {
+            task.fd_io(target, &mut [0; 1], FdIoMode::Read, false)
+                .unwrap()
+        };
+        let pending = || {
+            let FdResponse::WouldBlock { retry, .. } = read(fd.into()) else {
+                panic!("expected a blocked subsidiary read");
+            };
+            FdIoTarget::Retry(retry)
+        };
+
+        // A canonical EOF also wakes a pending read, but is not a hangup.
+        let first = pending();
+        assert_eq!(write(&process, manager, b"\x04", None), Ok(Ok(1)));
+        assert_eq!(read(first), FdResponse::Io(0));
+
+        let blocked = pending();
+        process.close_object_reference(manager).unwrap();
+        assert_eq!(super::read(&process, subsidiary, &mut [0], None), Ok(Ok(0)));
+        assert_eq!(read(fd.into()), FdResponse::Io(0));
+        assert_eq!(read(blocked), FdResponse::FileFailed(FileError::Io));
+        assert_eq!(read(fd.into()), FdResponse::Io(0));
     }
 
     #[test]

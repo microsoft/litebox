@@ -859,7 +859,14 @@ impl BrokerTask<'_> {
             match if write {
                 fs_file.write(&&*buffer, file.offset, self.file_size_limit())
             } else {
-                fs_file.read(&mut buffer, file.offset)
+                match fs_file.read(&mut buffer, file.offset) {
+                    // A pseudo-terminal hangup aborts a pending read, but new reads see EOF.
+                    Err(BrokerError::PeerClosed) if fs_file.is_terminal() => match target {
+                        FdIoTarget::Retry(_) => Ok(Err(FileError::Io)),
+                        FdIoTarget::Number { .. } => Ok(Ok(0)),
+                    },
+                    result => result,
+                }
             } {
                 Ok(Ok(count)) => {
                     transferred = u32::try_from(count).map_err(|_| BrokerError::Internal)?;
