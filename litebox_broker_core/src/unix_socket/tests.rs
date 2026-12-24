@@ -2356,6 +2356,71 @@ fn readiness_sinks_may_release_cycles_that_hang_up_their_socket() {
     assert_eq!(fixture.references(), 0);
 }
 
+/// A sink that holds its next delivery once armed until released, and
+/// records the last readiness delivered to it.
+#[derive(Default)]
+struct HoldNextDelivery {
+    armed: core::sync::atomic::AtomicBool,
+    entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    delivered: Mutex<Option<ReadinessFlags>>,
+}
+
+impl ReadinessSink for HoldNextDelivery {
+    fn max_tracked_objects(&self) -> usize {
+        1
+    }
+
+    fn publish(&self, _: ObjectHandle, ready: ReadinessFlags) -> Result<()> {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            let entered = self.entered.lock().take().unwrap();
+            entered.send(()).unwrap();
+            let release = self.release.lock().take().unwrap();
+            release.recv().unwrap();
+        }
+        *self.delivered.lock() = Some(ready);
+        Ok(())
+    }
+
+    fn republish(&self, handle: ObjectHandle, ready: ReadinessFlags) -> Result<()> {
+        self.publish(handle, ready)
+    }
+
+    fn retire(&self, _: ObjectHandle) {}
+}
+
+#[test]
+fn sends_deliver_their_readiness_while_another_publication_is_underway() {
+    let fixture = Fixture::new();
+    let process = &fixture.process;
+    let (sender, reader) = fixture.pair(SocketType::Stream);
+    let hold = Arc::new(HoldNextDelivery::default());
+    let sink: Arc<dyn ReadinessSink> = hold.clone();
+    process.watch_fd(handle_of(process, reader), &sink).unwrap();
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    *hold.entered.lock() = Some(entered_tx);
+    *hold.release.lock() = Some(release_rx);
+    hold.armed.store(true, Ordering::SeqCst);
+    let socket = fixture.socket(reader).upgrade().unwrap();
+    let timeout = std::time::Duration::from_secs(30);
+    std::thread::scope(|scope| {
+        // A publication of the empty reader, held before it is delivered.
+        scope.spawn(move || socket.publish());
+        entered.recv_timeout(timeout).unwrap();
+        let (sent_tx, sent) = std::sync::mpsc::channel();
+        let hold = &hold;
+        scope.spawn(move || {
+            assert_eq!(Fixture::send_objects(process, sender, b"x", &[]), Ok(1));
+            sent_tx.send(*hold.delivered.lock()).unwrap();
+        });
+        let early = sent.recv_timeout(std::time::Duration::from_millis(100));
+        release.send(()).unwrap();
+        let delivered = early.or_else(|_| sent.recv_timeout(timeout)).unwrap();
+        assert!(delivered.is_some_and(|ready| ready.contains(ReadinessFlags::READ)));
+    });
+}
+
 /// Sends `data` with the descriptors `fds` through the operation the
 /// protocol dispatches, which keeps a blocked send's descriptors for its
 /// retry.

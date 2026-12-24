@@ -21,11 +21,13 @@
 //! 4. the broker's charge for queued data.
 //!
 //! A socket's readiness watchers are locked while no other lock is held, and
-//! publishing reads the socket's state under them. Publishing also delivers
-//! readiness to sinks under them, and a sink may drop the last hold on a
-//! carried socket, which runs the collector and may publish other sockets.
-//! Sockets are therefore published, and waiting senders woken, only once
-//! every other lock is released. Operations call the file service, and drop files and
+//! publishing reads the socket's state and delivers it to sinks under them.
+//! A sink may drop the last hold on a carried socket, which runs the
+//! collector and may tear sockets down, so publications after releases never
+//! wait for a delivery underway, while an operation's publication does, so
+//! the operation completes with its readiness delivered. Sockets are
+//! therefore published, and waiting senders woken, only once every other
+//! lock is released. Operations call the file service, and drop files and
 //! carried objects, without holding any lock.
 //!
 //! Readiness reaches every reference's registration from the moment the
@@ -35,7 +37,7 @@
 use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use hashbrown::HashMap;
 use litebox_broker_protocol::ObjectHandle;
@@ -78,6 +80,13 @@ const DATAGRAM_OVERHEAD: usize = 256;
 /// Bytes charged to a listener for each connection waiting in its backlog,
 /// which holds no reference until accepted.
 const CONNECTION_OVERHEAD: usize = 256;
+
+/// [`Socket::publication`] when no publication is being delivered.
+const IDLE: u8 = 0;
+/// [`Socket::publication`] while a publication is being delivered.
+const DELIVERING: u8 = 1;
+/// [`Socket::publication`] while a delivery must repeat.
+const STALE: u8 = 2;
 
 /// Bytes charged for each object reference a queued message carries.
 const OBJECT_OVERHEAD: usize = 256;
@@ -1289,7 +1298,7 @@ impl UnixSockets {
             completed
         };
         for wakeups in wakeups {
-            wakeups.wake();
+            wakeups.wake_with(|socket| socket.publish_after_release());
         }
         let mut teardown = Teardown::default();
         for queue in discarded {
@@ -1789,10 +1798,9 @@ struct Socket {
     incoming: Channel<Queue, Socket>,
     /// Registrations that receive the socket's readiness.
     watchers: Mutex<ReadinessWatchers>,
-    /// Zero unless a publication is being delivered, which repeats while
-    /// publications are requested after it reads readiness. Only one is
-    /// delivered at a time, so the last one reflects the latest state.
-    publish_requests: AtomicUsize,
+    /// Whether a publication is being delivered, and whether it must repeat
+    /// because a release changed the socket after it read readiness.
+    publication: AtomicU8,
     /// Number of references to the socket that messages carry, whether
     /// queued, being sent, or being received, which changes only under the
     /// registry lock.
@@ -1865,11 +1873,11 @@ impl Queue {
         carried.chain(datagrams)
     }
 
-    /// Calls `f` with every object the queued messages carry.
-    fn for_each_object(&self, mut f: impl FnMut(&InFlightObject)) {
+    /// Returns every object the queued messages carry.
+    fn objects(&self) -> impl Iterator<Item = &InFlightObject> {
         let carried = self.carried.iter().flat_map(|carried| &carried.objects);
         let datagrams = self.datagrams.iter().flat_map(|datagram| &datagram.objects);
-        carried.chain(datagrams).for_each(&mut f);
+        carried.chain(datagrams)
     }
 }
 
@@ -1960,33 +1968,59 @@ impl Socket {
             }),
             incoming: Channel::new(Queue::default(), CAPACITY),
             watchers: Mutex::new(ReadinessWatchers::default()),
-            publish_requests: AtomicUsize::new(0),
+            publication: AtomicU8::new(IDLE),
             in_flight_refs: AtomicUsize::new(0),
             holders: AtomicUsize::new(0),
         }
     }
 
-    /// Publishes the socket's readiness after a change that may affect it.
-    ///
-    /// A sink may release objects whose teardown changes this socket again,
-    /// so a publication requested while another is being delivered, even from
-    /// within it, is left for that delivery to repeat once it ends.
+    /// Publishes the socket's readiness after an operation changed it, once
+    /// any delivery underway ends, so it is delivered before the operation
+    /// completes.
     fn publish(self: &Arc<Self>) {
-        if self.publish_requests.fetch_add(1, Ordering::SeqCst) != 0 {
-            return;
+        while self
+            .publication
+            .compare_exchange_weak(IDLE, DELIVERING, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            core::hint::spin_loop();
         }
-        // TODO: under sustained concurrent publications the delivering caller
-        // keeps repeating deliveries for others and may not return for a long
-        // time; bound this with a hand-off that still delivers the last state.
+        self.deliver();
+    }
+
+    /// Publishes the socket's readiness after releasing an object changed it.
+    ///
+    /// A sink receiving this socket's readiness may release the object, so
+    /// rather than wait for a delivery underway, this leaves it to repeat.
+    fn publish_after_release(self: &Arc<Self>) {
+        let mut state = self.publication.load(Ordering::SeqCst);
+        while state != STALE {
+            let next = if state == IDLE { DELIVERING } else { STALE };
+            match self.publication.compare_exchange_weak(
+                state,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(IDLE) => return self.deliver(),
+                Ok(_) => return,
+                Err(current) => state = current,
+            }
+        }
+    }
+
+    /// Delivers the socket's readiness, repeating while publications after
+    /// releases left it stale.
+    fn deliver(self: &Arc<Self>) {
         loop {
-            let requests = self.publish_requests.load(Ordering::SeqCst);
+            self.publication.store(DELIVERING, Ordering::SeqCst);
             self.watchers.lock().publish(self.readiness());
             if self
-                .publish_requests
-                .compare_exchange(requests, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .publication
+                .compare_exchange(DELIVERING, IDLE, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
             {
-                break;
+                return;
             }
         }
     }
@@ -2615,8 +2649,8 @@ impl Socket {
             channel.shut();
             channel.wake()
         };
-        wakeups.wake();
-        self.publish();
+        wakeups.wake_with(|socket| socket.publish_after_release());
+        self.publish_after_release();
     }
 
     /// Discards the data queued for the socket, returning it for the caller
@@ -2639,18 +2673,16 @@ impl Socket {
         held: &mut Vec<Arc<Socket>>,
     ) -> Result<()> {
         self.for_each_with_backlog(held, |socket| {
-            let mut result = Ok(());
-            socket.incoming.lock().queue.for_each_object(|object| {
-                if let Some(socket) = &object.socket
-                    && result.is_ok()
-                {
-                    result = keys
-                        .try_reserve(1)
-                        .map(|()| keys.push(key_of(socket)))
-                        .map_err(|_| BrokerError::OutOfMemory);
-                }
-            });
-            result
+            let channel = socket.incoming.lock();
+            for socket in channel
+                .queue
+                .objects()
+                .filter_map(|object| object.socket.as_ref())
+            {
+                keys.try_reserve(1).map_err(|_| BrokerError::OutOfMemory)?;
+                keys.push(key_of(socket));
+            }
+            Ok(())
         })
     }
 
@@ -2753,7 +2785,7 @@ impl Socket {
             }
             Connection::None | Connection::Connected { .. } => {}
         }
-        wakeups.wake();
+        wakeups.wake_with(|socket| socket.publish_after_release());
     }
 }
 

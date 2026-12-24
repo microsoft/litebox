@@ -547,6 +547,27 @@ static void test_reachable_socket_cycle(void) {
     close(channel[1]);
 }
 
+static void test_plain_reads_release_socket_cycles(void) {
+    int cycle[2], pair[2], pipe_fds[2];
+    socket_pair(SOCK_DGRAM, cycle);
+    socket_pair(SOCK_STREAM, pair);
+    TEST_ASSERT(pipe(pipe_fds) == 0, "pipe");
+    int sent[2] = {cycle[1], pipe_fds[1]};
+    TEST_ASSERT(send_fds(cycle[0], "x", sent, 2) == 1, "send the receiver to itself");
+    TEST_ASSERT(send_fds(pair[0], "y", &cycle[1], 1) == 1, "pass the receiver");
+    close(pipe_fds[1]);
+    close(cycle[1]);
+    close(cycle[0]);
+    TEST_ASSERT(pipe_open(pipe_fds[0]), "the passed receiver keeps the cycle");
+    char buffer[4];
+    TEST_ASSERT(read(pair[1], buffer, sizeof(buffer)) == 1 && buffer[0] == 'y', "read");
+    close(pair[0]);
+    close(pair[1]);
+    // The read discarded the receiver's last reference from outside the cycle.
+    TEST_ASSERT(eventually(reads_eof, pipe_fds[0]), "the cycle is collected");
+    close(pipe_fds[0]);
+}
+
 static int hung_up(int fd) {
     struct pollfd entry = {.fd = fd, .events = POLLIN};
     return poll(&entry, 1, 0) == 1 && (entry.revents & POLLHUP);
@@ -782,6 +803,7 @@ int main(void) {
     test_polling_a_passed_descriptor();
     test_sockets_sent_over_themselves();
     test_reachable_socket_cycle();
+    test_plain_reads_release_socket_cycles();
     test_listeners_sent_over_their_backlogs();
     test_other_descriptor_kinds();
     test_peeking_a_datagram_passes_its_descriptors();
