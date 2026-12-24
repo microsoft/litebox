@@ -14,15 +14,18 @@
 //!
 //! 0. the broker's registry of carried sockets, which also serializes the
 //!    collector;
-//! 1. one socket's readiness watchers;
-//! 2. one socket's state, or two in address order while one connects to the
+//! 1. one socket's state, or two in address order while one connects to the
 //!    other;
-//! 3. the broker's registry of names;
-//! 4. one socket's incoming channel;
-//! 5. the broker's charge for queued data.
+//! 2. the broker's registry of names;
+//! 3. one socket's incoming channel;
+//! 4. the broker's charge for queued data.
 //!
-//! Sockets are published, and waiting senders woken, only once every other
-//! lock is released. Operations call the file service, and drop files and
+//! A socket's readiness watchers are locked while no other lock is held, and
+//! publishing reads the socket's state under them. Publishing also delivers
+//! readiness to sinks under them, and a sink may drop the last hold on a
+//! carried socket, which runs the collector and may publish other sockets.
+//! Sockets are therefore published, and waiting senders woken, only once
+//! every other lock is released. Operations call the file service, and drop files and
 //! carried objects, without holding any lock.
 //!
 //! Readiness reaches every reference's registration from the moment the
@@ -847,7 +850,7 @@ fn send(
     // to be rare, so scan after enqueue instead of tracking potential cycles
     // through receivers and listener backlogs. Queuing N sockets can cost O(N^2).
     if carries_socket && carrying.is_empty() {
-        socket.sockets.collect_possible_garbage();
+        socket.sockets.force_collection();
     }
     result
 }
@@ -1163,7 +1166,7 @@ impl Drop for SocketHold {
         if self.0.holders.fetch_sub(1, Ordering::SeqCst) == 1
             && self.0.in_flight_refs.load(Ordering::SeqCst) != 0
         {
-            self.0.sockets.collect_possible_garbage();
+            self.0.sockets.force_collection();
         }
     }
 }
@@ -1242,9 +1245,9 @@ impl UnixSockets {
     }
 
     /// Reclaims garbage even if no discarded reference flagged it.
-    fn collect_possible_garbage(&self) {
+    fn force_collection(&self) {
         self.in_flight.lock().maybe_garbage = true;
-        self.collect_garbage();
+        self.collect_if_needed();
     }
 
     /// Reclaims the carried sockets that only messages queued in such sockets
@@ -1264,7 +1267,7 @@ impl UnixSockets {
     /// meanwhile, and a peek that gives a process a reference to a carried
     /// socket first waits for the lock. The sockets this finds thus stay
     /// unreachable while it runs.
-    fn collect_garbage(&self) {
+    fn collect_if_needed(&self) {
         while self.collect_garbage_pass() {}
     }
 
@@ -1546,7 +1549,7 @@ impl Carrying {
             if charge.is_none() && !collected {
                 // Garbage may hold the references the limits count.
                 collected = true;
-                registry.collect_possible_garbage();
+                registry.force_collection();
                 charge = InFlightCharge::new(registry, sender);
             }
             let Some(charge) = charge else {
@@ -1589,7 +1592,7 @@ impl Drop for Carrying {
         });
         self.objects.clear();
         if let Some(registry) = registry {
-            registry.collect_garbage();
+            registry.collect_if_needed();
         }
     }
 }
@@ -1685,7 +1688,7 @@ impl Delivery {
             }
             let kind = grant.read().transferred_fd_kind()?;
             let pending = process.reserve_fds::<1>(options.cloexec).ok()?;
-            let handle = process.create_transferred_reference(grant).ok()?;
+            let handle = process.create_reference_from_grant(grant).ok()?;
             let ([fd], installed) = pending
                 .install(process, process, [(handle, kind)], readiness)
                 .ok()?;
@@ -1723,7 +1726,7 @@ impl Delivery {
         }
         let truncated = installed.len() < count;
         if truncated && taken {
-            process.core.unix_sockets.collect_garbage();
+            process.core.unix_sockets.collect_if_needed();
         }
         (installed, truncated)
     }
@@ -1735,7 +1738,7 @@ impl Delivery {
         if taken {
             // The discarded references may have been all that reached a
             // carried socket, as their release noted.
-            registry.collect_garbage();
+            registry.collect_if_needed();
         }
     }
 }
@@ -1786,9 +1789,9 @@ struct Socket {
     incoming: Channel<Queue, Socket>,
     /// Registrations that receive the socket's readiness.
     watchers: Mutex<ReadinessWatchers>,
-    /// Publications requested since the delivering one last read readiness,
-    /// or zero if none is being delivered. Only one is delivered at a time,
-    /// so the last one reflects the latest state.
+    /// Zero unless a publication is being delivered, which repeats while
+    /// publications are requested after it reads readiness. Only one is
+    /// delivered at a time, so the last one reflects the latest state.
     publish_requests: AtomicUsize,
     /// Number of references to the socket that messages carry, whether
     /// queued, being sent, or being received, which changes only under the
@@ -2140,7 +2143,7 @@ impl Socket {
             self.set_datagram_peer(&mut state, target, peer_name)
         };
         drop(discarded);
-        self.sockets.collect_garbage();
+        self.sockets.collect_if_needed();
         wakeups.wake();
         self.publish();
         Ok(())
@@ -2411,7 +2414,7 @@ impl Socket {
             (channel.wake(), discarded)
         };
         drop(discarded);
-        self.sockets.collect_garbage();
+        self.sockets.collect_if_needed();
         wakeups.wake();
         self.publish();
         Err(UnixSocketError::ConnectionRefused)
@@ -2703,7 +2706,7 @@ impl Socket {
         if teardown.run() {
             // The discarded messages may have held the last references from
             // outside a cycle.
-            self.sockets.collect_garbage();
+            self.sockets.collect_if_needed();
         }
     }
 

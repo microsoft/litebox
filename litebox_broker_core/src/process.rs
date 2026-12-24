@@ -3335,10 +3335,10 @@ impl BrokerProcess {
             .core
             .policy
             .principal_object_rights(self.caller_credential)?;
-        self.create_transferred_reference(ObjectGrant::new(object, rights))
+        self.create_reference_from_grant(ObjectGrant::new(object, rights))
     }
 
-    pub(crate) fn create_transferred_reference(&self, object: ObjectGrant) -> Result<ObjectHandle> {
+    pub(crate) fn create_reference_from_grant(&self, object: ObjectGrant) -> Result<ObjectHandle> {
         let mut process_references = self.references.lock();
         self.prepare_process_references(&mut process_references, 1)?;
         let mut references = self.core.references.write();
@@ -3426,7 +3426,7 @@ impl BrokerProcess {
         if !target_rights.contains(source.rights) {
             return Err(BrokerError::PolicyDenied);
         }
-        self.create_transferred_reference(source)
+        self.create_reference_from_grant(source)
     }
 
     /// Returns the object `handle` refers to, and the reference's rights.

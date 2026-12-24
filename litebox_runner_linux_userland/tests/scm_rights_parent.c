@@ -633,6 +633,38 @@ static void test_peeking_a_datagram_passes_its_descriptors(void) {
     close(pair[1]);
 }
 
+static void test_truncated_peeks_leave_descriptors_queued(void) {
+    int pair[2];
+    socket_pair(SOCK_DGRAM, pair);
+    int pipe_fds[2];
+    TEST_ASSERT(pipe(pipe_fds) == 0, "pipe");
+    int carried[2];
+    socket_pair(SOCK_STREAM, carried);
+    int fds[2] = {pipe_fds[1], carried[0]};
+    TEST_ASSERT(send_fds(pair[0], "x", fds, 2) == 1, "send two descriptors");
+    close(pipe_fds[1]);
+    close(carried[0]);
+    struct received peeked = recv_fds(pair[1], 0, MSG_PEEK | MSG_DONTWAIT);
+    TEST_ASSERT(peeked.length == 1 && peeked.count == 0 && (peeked.flags & MSG_CTRUNC),
+                "a peek without room truncates");
+    peeked = recv_fds(pair[1], CMSG_LEN(sizeof(int)), MSG_PEEK | MSG_DONTWAIT);
+    TEST_ASSERT(peeked.length == 1 && peeked.count == 1 && (peeked.flags & MSG_CTRUNC),
+                "a peek with room for one truncates");
+    close(peeked.fds[0]);
+    struct received received = recv_fds(pair[1], CMSG_SPACE(sizeof(int) * 2), MSG_DONTWAIT);
+    TEST_ASSERT(received.length == 1 && received.count == 2 && !(received.flags & MSG_CTRUNC),
+                "the receive passes both");
+    TEST_ASSERT(pipe_open(pipe_fds[0]) && !reads_eof(carried[1]), "both stay open");
+    close(received.fds[0]);
+    close(received.fds[1]);
+    TEST_ASSERT(reads_eof(pipe_fds[0]), "the first was the write end");
+    TEST_ASSERT(reads_eof(carried[1]), "the second was the socket");
+    close(pipe_fds[0]);
+    close(carried[1]);
+    close(pair[0]);
+    close(pair[1]);
+}
+
 static void test_queued_descriptors_are_released(void) {
     // When the receiver closes.
     int pair[2];
@@ -753,6 +785,7 @@ int main(void) {
     test_listeners_sent_over_their_backlogs();
     test_other_descriptor_kinds();
     test_peeking_a_datagram_passes_its_descriptors();
+    test_truncated_peeks_leave_descriptors_queued();
     test_queued_descriptors_are_released();
     test_invalid_control_messages();
     printf("All SCM_RIGHTS tests passed.\n");

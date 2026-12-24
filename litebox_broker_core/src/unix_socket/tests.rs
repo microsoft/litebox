@@ -2134,30 +2134,45 @@ fn closing_a_socket_collects_the_garbage_its_messages_reached() {
     assert_eq!(fixture.queued(), (0, 0));
 }
 
-#[test]
-fn collection_rechecks_cycles_when_discarding_a_queue_wakes_a_sender() {
-    struct CloseOnWritable(Mutex<Option<OpenFile>>);
+/// A sink that releases a file once its object becomes writable, and records
+/// the last readiness delivered to it.
+struct ReleaseOnWritable {
+    file: Mutex<Option<OpenFile>>,
+    delivered: Mutex<Option<ReadinessFlags>>,
+}
 
-    impl ReadinessSink for CloseOnWritable {
-        fn max_tracked_objects(&self) -> usize {
-            1
+impl ReleaseOnWritable {
+    fn new(file: OpenFile) -> Self {
+        Self {
+            file: Mutex::new(Some(file)),
+            delivered: Mutex::new(None),
         }
+    }
+}
 
-        fn publish(&self, _: ObjectHandle, ready: ReadinessFlags) -> Result<()> {
-            if ready.contains(ReadinessFlags::WRITE) {
-                let file = self.0.lock().take();
-                drop(file);
-            }
-            Ok(())
-        }
-
-        fn republish(&self, handle: ObjectHandle, ready: ReadinessFlags) -> Result<()> {
-            self.publish(handle, ready)
-        }
-
-        fn retire(&self, _: ObjectHandle) {}
+impl ReadinessSink for ReleaseOnWritable {
+    fn max_tracked_objects(&self) -> usize {
+        1
     }
 
+    fn publish(&self, _: ObjectHandle, ready: ReadinessFlags) -> Result<()> {
+        *self.delivered.lock() = Some(ready);
+        if ready.contains(ReadinessFlags::WRITE) {
+            let file = self.file.lock().take();
+            drop(file);
+        }
+        Ok(())
+    }
+
+    fn republish(&self, handle: ObjectHandle, ready: ReadinessFlags) -> Result<()> {
+        self.publish(handle, ready)
+    }
+
+    fn retire(&self, _: ObjectHandle) {}
+}
+
+#[test]
+fn collection_rechecks_cycles_when_discarding_a_queue_wakes_a_sender() {
     let fixture = Fixture::new();
     let process = &fixture.process;
     let (sender, reader) = fixture.pair(SocketType::Datagram);
@@ -2166,7 +2181,7 @@ fn collection_rechecks_cycles_when_discarding_a_queue_wakes_a_sender() {
     Fixture::send_objects(process, sender, &vec![0; CAPACITY], &[reader, carried]).unwrap();
     assert!(!fixture.readiness(sender).contains(ReadinessFlags::WRITE));
     let file = open_file(process, carried).unwrap();
-    let sink: Arc<dyn ReadinessSink> = Arc::new(CloseOnWritable(Mutex::new(Some(file))));
+    let sink: Arc<dyn ReadinessSink> = Arc::new(ReleaseOnWritable::new(file));
     process.watch_fd(handle_of(process, sender), &sink).unwrap();
     fixture.close(carried);
     assert!(!fixture.hung_up(peer));
@@ -2282,7 +2297,7 @@ fn references_in_flight_are_limited_per_sender() {
 fn peeking_past_the_object_limit_keeps_the_objects_queued() {
     let fixture = Fixture::new();
     let process = &fixture.process;
-    // A socket sent over itself, which only its queue then reaches.
+    // A socket sent over itself.
     let (sender, reader) = fixture.pair(SocketType::Datagram);
     let (carried, carried_peer) = fixture.pair(SocketType::Stream);
     assert_eq!(
@@ -2305,28 +2320,6 @@ fn peeking_past_the_object_limit_keeps_the_objects_queued() {
 
 #[test]
 fn readiness_sinks_may_release_cycles_that_hang_up_their_socket() {
-    struct ReleaseOnWritable(Mutex<Option<OpenFile>>);
-
-    impl ReadinessSink for ReleaseOnWritable {
-        fn max_tracked_objects(&self) -> usize {
-            1
-        }
-
-        fn publish(&self, _: ObjectHandle, ready: ReadinessFlags) -> Result<()> {
-            if ready.contains(ReadinessFlags::WRITE) {
-                let file = self.0.lock().take();
-                drop(file);
-            }
-            Ok(())
-        }
-
-        fn republish(&self, handle: ObjectHandle, ready: ReadinessFlags) -> Result<()> {
-            self.publish(handle, ready)
-        }
-
-        fn retire(&self, _: ObjectHandle) {}
-    }
-
     let fixture = Fixture::new();
     let process = &fixture.process;
     let (watched, peer) = fixture.pair(SocketType::Stream);
@@ -2338,7 +2331,8 @@ fn readiness_sinks_may_release_cycles_that_hang_up_their_socket() {
         Ok(1)
     );
     let file = open_file(process, reader).unwrap();
-    let sink: Arc<dyn ReadinessSink> = Arc::new(ReleaseOnWritable(Mutex::new(Some(file))));
+    let release = Arc::new(ReleaseOnWritable::new(file));
+    let sink: Arc<dyn ReadinessSink> = release.clone();
     process
         .watch_fd(handle_of(process, watched), &sink)
         .unwrap();
@@ -2357,6 +2351,8 @@ fn readiness_sinks_may_release_cycles_that_hang_up_their_socket() {
         .recv_timeout(std::time::Duration::from_secs(30))
         .expect("a publication that hangs up its own socket deadlocked");
     assert!(fixture.hung_up(watched));
+    let delivered = *release.delivered.lock();
+    assert!(delivered.is_some_and(|ready| ready.contains(ReadinessFlags::HANGUP)));
     assert_eq!(fixture.references(), 0);
 }
 
