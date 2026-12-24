@@ -429,14 +429,17 @@ impl<Platform: ShimPlatform> Task<Platform> {
     pub(crate) fn create_broker_thread(
         &self,
     ) -> Result<litebox::thread::Thread, litebox::thread::CreateError> {
-        let source = ThreadId(
+        let current = ThreadId(
             u32::try_from(self.thread_object.thread_id())
                 .expect("Windows thread IDs originate from the broker"),
         );
-        self.global.litebox.create_thread_with_io(CloneIo {
-            source: IoTarget::Thread(source),
-            ..CloneIo::SHARE
-        })
+        self.global.litebox.create_thread_with_io(
+            current.0,
+            CloneIo {
+                source: IoTarget::Thread(current),
+                ..CloneIo::SHARE
+            },
+        )
     }
 
     #[expect(

@@ -369,7 +369,9 @@ mod tests {
             .create_process(CallerCredential::Unauthenticated)
             .unwrap();
         let memory = super::issue_shared_memory_id(&parent).unwrap();
-        let child = parent.create_child(parent.pid_namespace(), false).unwrap();
+        let child = parent
+            .create_test_child(parent.pid_namespace(), false)
+            .unwrap();
         Fixture {
             broker,
             parent,

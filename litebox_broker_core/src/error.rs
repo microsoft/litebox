@@ -4,6 +4,7 @@
 use thiserror::Error;
 
 use litebox_broker_protocol::error::ErrorCode;
+use litebox_broker_protocol::security::SecurityError;
 use litebox_platform::buffer::Fault;
 
 /// Broker authority error category.
@@ -38,6 +39,9 @@ pub enum BrokerError {
     InvalidArgument,
     #[error("descriptor is being installed")]
     DescriptorBusy,
+    /// The model refuses a root process's initial security.
+    #[error("invalid root security: {0}")]
+    InvalidRootSecurity(SecurityError),
 }
 
 impl BrokerError {
@@ -75,7 +79,9 @@ impl From<BrokerError> for ErrorCode {
             BrokerError::OutOfMemory => Self::OutOfMemory,
             BrokerError::UnsupportedOperation => Self::UnsupportedOperation,
             BrokerError::TooManyOpenFiles => Self::TooManyOpenFiles,
-            BrokerError::InvalidArgument => Self::InvalidArgument,
+            BrokerError::InvalidArgument | BrokerError::InvalidRootSecurity(_) => {
+                Self::InvalidArgument
+            }
             BrokerError::DescriptorBusy => Self::DescriptorBusy,
         }
     }

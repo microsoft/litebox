@@ -116,7 +116,7 @@ pub(super) fn run(
         let control_socket_path = socket_dir.path().join("broker.sock");
         let control_listener = UnixListener::bind(&control_socket_path)?;
         control_listener.set_nonblocking(true)?;
-        crate::with_in_process_root(&core, pid_namespace, fs, terminal, |root| {
+        crate::with_in_process_root(&args, &core, pid_namespace, fs, terminal, |root| {
             run_runner_in_process(
                 &args,
                 control_socket_path.as_os_str(),

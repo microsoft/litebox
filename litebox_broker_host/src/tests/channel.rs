@@ -10,7 +10,10 @@ use litebox_broker_protocol::message::{
     BrokerHandshakeRequest, BrokerHandshakeResponse, BrokerOperation, BrokerRequest,
     BrokerResponse, BrokerResult,
 };
-use litebox_broker_protocol::shared_buffer::{SHARED_BUFFER_LAYOUT, SHARED_BUFFER_POOL_SIZE};
+use litebox_broker_protocol::process::{ProcessStartupData, ProcessStartupDescriptor};
+use litebox_broker_protocol::shared_buffer::{
+    SHARED_BUFFER_LAYOUT, SHARED_BUFFER_POOL_SIZE, SharedBufferSequence, SharedBufferSlotIndex,
+};
 use litebox_broker_protocol::{
     BROKER_PROTOCOL_VERSION, ProcessId, ProtocolVersion, RequestId, ThreadId,
 };
@@ -26,6 +29,11 @@ use crate::{BrokerHostError, ConnectionTermination, Result, setup_connection};
 
 fn root_process_id(id: u32) -> ProcessId {
     ProcessId(id)
+}
+
+/// The presentation map descriptor of a test root, whose security has none.
+fn empty_presentation() -> SharedBufferSequence {
+    SharedBufferSequence::new(&[SharedBufferSlotIndex(1)], 0).unwrap()
 }
 
 #[test]
@@ -120,6 +128,56 @@ fn setup_associates_the_given_process() {
 }
 
 #[test]
+fn setup_delivers_the_root_presentation() {
+    let (mut broker, _) = test_broker();
+    broker.root_security.presentation = std::vec![1, 2, 3];
+    let root = broker
+        .create_process(CallerCredential::Unauthenticated)
+        .unwrap();
+    let mut channel = FakeHostControlChannel::new(
+        std::vec::Vec::from([Ok(HostReceive::Message(BrokerHandshakeRequest {
+            protocol_version: BROKER_PROTOCOL_VERSION,
+        }))]),
+        std::vec::Vec::new(),
+    );
+    let shared_buffers = Arc::new(test_shared_buffers());
+    let association = setup_connection(
+        &root,
+        Some(ProcessStartupData {
+            payload: std::vec![4, 5],
+        }),
+        &mut channel,
+        Arc::clone(&shared_buffers),
+        test_readiness_sink(),
+        |_| Ok(()),
+    )
+    .unwrap()
+    .unwrap();
+    let [
+        BrokerHandshakeResponse::Negotiated {
+            presentation,
+            startup: Some(ProcessStartupDescriptor { buffer: startup }),
+            ..
+        },
+    ] = channel.handshake_responses[..]
+    else {
+        panic!("unexpected handshake: {:?}", channel.handshake_responses);
+    };
+    let read = |sequence: SharedBufferSequence| {
+        let mut received = std::vec![0; sequence.length() as usize];
+        shared_buffers
+            .read_sequence(sequence, 0, &mut received)
+            .unwrap();
+        received
+    };
+    // The presentation is delivered beside the startup data, not in place of it.
+    assert_eq!(read(presentation), [1, 2, 3]);
+    assert_eq!(read(startup), [4, 5]);
+    association.activate_process().unwrap();
+    association.finish();
+}
+
+#[test]
 fn test_channel_negotiates_routes_one_request_and_returns_peer_closed() {
     let (broker, _) = test_broker();
     let mut channel = FakeHostControlChannel::new(
@@ -142,6 +200,7 @@ fn test_channel_negotiates_routes_one_request_and_returns_peer_closed() {
             broker_protocol_version: BROKER_PROTOCOL_VERSION,
             process_id: root_process_id(1),
             initial_thread_id: ThreadId(2),
+            presentation: empty_presentation(),
             startup: None,
         }
     );
@@ -183,6 +242,7 @@ fn test_channel_retries_after_version_mismatch() {
                 broker_protocol_version: BROKER_PROTOCOL_VERSION,
                 process_id: root_process_id(1),
                 initial_thread_id: ThreadId(2),
+                presentation: empty_presentation(),
                 startup: None,
             }
         ]
@@ -257,6 +317,7 @@ fn test_channel_rejects_handshake_request_after_negotiation() {
             broker_protocol_version: BROKER_PROTOCOL_VERSION,
             process_id: root_process_id(1),
             initial_thread_id: ThreadId(2),
+            presentation: empty_presentation(),
             startup: None,
         }]
     );

@@ -21,6 +21,7 @@ use litebox_broker_core::{
 };
 use litebox_broker_host::{ProcessLauncher, default_host_names};
 use litebox_broker_protocol::process::{CpuTime, ProcessExitStatus, ProcessStartupData};
+use litebox_broker_protocol::security::RootSecurity;
 
 use crate::runner::{
     ChildConnection, RunnerCompletion, RunnerConfig, RunnerInstance, RunnerProcess,
@@ -176,6 +177,7 @@ impl UserlandProcessLauncher {
         pid_namespace: Arc<PidNamespace>,
         fs: Arc<dyn FileService>,
         terminal: Option<Arc<dyn TerminalEndpoint>>,
+        root_security: RootSecurity,
     ) -> IoResult<ExitStatus> {
         let launcher = Self::new(config.without_initial_arguments());
         let process = core
@@ -186,6 +188,7 @@ impl UserlandProcessLauncher {
                 &launcher.job,
                 default_host_names(),
                 terminal,
+                root_security,
             )
             .map_err(broker_io_error)?;
         drop(fs);

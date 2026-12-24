@@ -83,10 +83,15 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform> {
     /// parent is this process, or this process's parent if `request.sibling`
     /// is set. With `request.inherit_segment_attachments`, the child, which
     /// inherits this process's address space, starts with its segment
-    /// attachments.
+    /// attachments. The child's initial thread holds a copy of the credential
+    /// of `request.creator`, the thread of this process that allocates it, and
+    /// the child is discarded if that thread exits or is taken over while the
+    /// child is still pending.
     ///
     /// Fails with [`ProcessError::InvalidChild`] if the child's namespace has
-    /// ended, with [`ProcessError::Busy`] if this process already holds as
+    /// ended, `request.creator` is not a thread of this process, or that
+    /// thread exits or is taken over before the child is recorded, with
+    /// [`ProcessError::Busy`] if this process already holds as
     /// many pending children as it may, and with
     /// [`ProcessError::ResourceExhausted`] at a process limit,
     /// a namespace count or nesting limit, or if a segment cannot count the
@@ -626,13 +631,13 @@ mod tests {
 
         drop(
             litebox
-                .allocate_child_process(AllocateChildRequest::default())
+                .allocate_child_process(AllocateChildRequest::new(ThreadId(2)))
                 .unwrap(),
         );
         assert_eq!(cancels.load(Ordering::SeqCst), 1);
 
         let child = litebox
-            .allocate_child_process(AllocateChildRequest::default())
+            .allocate_child_process(AllocateChildRequest::new(ThreadId(2)))
             .unwrap();
         child.exit(ProcessExitStatus::Exited { code: 0 }).unwrap();
         drop(child);

@@ -43,6 +43,7 @@ use litebox_broker_core::stdio::{StdioOutputStream, StdioProvider, StdioProvider
 use litebox_broker_core::{ObjectRights, PolicyEngine};
 use litebox_broker_in_process::InProcessBrokerBuilder;
 use litebox_common_linux::program_startup::{InheritedCwd, PendingSignalQueues};
+use litebox_common_linux::root_security::{self, GuestFlavor, PosixDomains};
 use litebox_common_linux::signal::SigSet;
 use litebox_common_linux::{PtRegs, TaskParams};
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
@@ -177,8 +178,16 @@ fn run(
     )
     .build(platform)
     .map_err(|error| describe("cannot start the broker", &error))?;
+    let root_security = root_security::posix_root_security(
+        GuestFlavor::Linux,
+        PosixDomains::DEFAULT,
+        GUEST_UID,
+        GUEST_GID,
+        &[],
+    )
+    .map_err(|error| describe("cannot build the root security", &error))?;
     let (litebox, process_id, initial_thread) = broker
-        .create_root_process()
+        .create_root_process(root_security)
         .map_err(|error| describe("cannot create the process", &error))?;
     let pid = i32::try_from(process_id.0).map_err(|_| "the process ID is not a pid_t")?;
     let shim =

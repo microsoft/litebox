@@ -590,6 +590,11 @@ mod tests {
             broker_protocol_version: BROKER_PROTOCOL_VERSION,
             process_id: litebox_broker_protocol::ProcessId(1),
             initial_thread_id: litebox_broker_protocol::ThreadId(2),
+            presentation: litebox_broker_protocol::shared_buffer::SharedBufferSequence::new(
+                &[litebox_broker_protocol::shared_buffer::SharedBufferSlotIndex(1)],
+                0,
+            )
+            .unwrap(),
             startup: None,
         })
         .unwrap();

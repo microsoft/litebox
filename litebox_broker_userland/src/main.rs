@@ -40,6 +40,8 @@ use litebox_broker_core::{
 use litebox_broker_protocol::fs::{FileMode as Mode, FileUser as UserInfo};
 #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
 use litebox_broker_protocol::process::PidNamespaceOptions;
+#[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
+use litebox_broker_protocol::security::RootSecurity;
 use litebox_broker_protocol::socket::Port;
 #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
 use litebox_broker_protocol::vsock_socket::VsockCid;
@@ -54,6 +56,8 @@ use litebox_broker_userland::publish::{InboundInterception, Publishing};
 use litebox_broker_userland::publish::{Publish, parse_ipv4_cidr};
 use litebox_broker_userland::random::UserlandRandomProvider;
 use litebox_broker_userland::stdio::UserlandStdioProvider;
+#[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
+use litebox_common_linux::root_security;
 use litebox_platform::sync::RawSyncPrimitivesProvider;
 
 #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
@@ -245,28 +249,34 @@ struct CliArgs {
         conflicts_with = "in_process_runner"
     )]
     runner_user: Option<(u32, u32)>,
-    /// The POSIX user ID a POSIX guest's root process runs as, both real and effective, which
-    /// the broker passes to its runner as `--guest-uid`; without it, the runner chooses. User 0 is
-    /// guest root, with the privileges LiteBox grants root, such as creating PID namespaces, and
-    /// none on the host (see `--runner-user`). Provisional until the guest credential model is
-    /// designed.
+    /// The POSIX user ID a POSIX guest's root process runs as, both real and effective; 1000
+    /// without it. User 0 is guest root, with the privileges LiteBox grants root, such as creating
+    /// PID namespaces, and none on the host (see `--runner-user`).
     #[arg(
         long,
         value_name = "UID",
-        requires_all = ["unstable", "guest_gid"],
+        requires = "guest_gid",
         value_parser = clap::value_parser!(u32).range(..i64::from(u32::MAX))
     )]
     guest_uid: Option<u32>,
-    /// The POSIX group ID a POSIX guest's root process runs as, both real and effective, which
-    /// the broker passes to its runner as `--guest-gid`. Provisional until the guest credential
-    /// model is designed.
+    /// The POSIX group ID a POSIX guest's root process runs as, both real and effective; 1000
+    /// without it.
     #[arg(
         long,
         value_name = "GID",
-        requires_all = ["unstable", "guest_uid"],
+        requires = "guest_uid",
         value_parser = clap::value_parser!(u32).range(..i64::from(u32::MAX))
     )]
     guest_gid: Option<u32>,
+    /// The supplementary POSIX group IDs of a POSIX guest's root process, comma-separated; none
+    /// without it.
+    #[arg(
+        long,
+        value_name = "GID,...",
+        value_delimiter = ',',
+        value_parser = clap::value_parser!(u32).range(..i64::from(u32::MAX))
+    )]
+    guest_groups: Vec<u32>,
     /// Tar archive to mount as the broker-owned initial file system.
     ///
     /// The archive is mapped into memory rather than copied, so it must not be modified while the
@@ -605,6 +615,8 @@ fn runner_command_arguments(
 /// ones. The processes the root starts get their users from it.
 fn root_runner_arguments(args: &CliArgs) -> Vec<OsString> {
     let mut arguments = Vec::new();
+    // The broker holds the root's credential (see `guest_root_security`), but runners still
+    // present their own ids until their shims read the broker's.
     if let (Some(uid), Some(gid)) = (args.guest_uid, args.guest_gid) {
         for (option, id) in [("--guest-uid", uid), ("--guest-gid", gid)] {
             arguments.extend([OsString::from(option), OsString::from(id.to_string())]);
@@ -612,6 +624,24 @@ fn root_runner_arguments(args: &CliArgs) -> Vec<OsString> {
     }
     arguments.extend(args.runner_arguments.iter().cloned());
     arguments
+}
+
+/// The root process's security: a Linux guest's, with the guest ids the arguments name, or the
+/// default ones.
+#[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
+fn guest_root_security(args: &CliArgs) -> Result<RootSecurity, Box<dyn Error>> {
+    let (uid, gid) = args
+        .guest_uid
+        .zip(args.guest_gid)
+        .unwrap_or((root_security::DEFAULT_UID, root_security::DEFAULT_GID));
+    root_security::posix_root_security(
+        root_security::GuestFlavor::Linux,
+        root_security::PosixDomains::DEFAULT,
+        uid,
+        gid,
+        &args.guest_groups,
+    )
+    .map_err(|error| format!("invalid guest ids: {error}").into())
 }
 
 #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
@@ -648,6 +678,7 @@ fn run_runner_instance(
         pid_namespace,
         fs,
         terminal,
+        guest_root_security(args)?,
     )?;
     if !runner_status.success() {
         return Err(IoError::other(format!("runner exited with {runner_status}")).into());
@@ -655,11 +686,13 @@ fn run_runner_instance(
     Ok(())
 }
 
-/// Creates the in-process runner's root process, in a new job, and runs `run`
-/// with it, ending it once `run` returns. The runner's host-guaranteed control
-/// channel authenticates as this process.
+/// Creates the in-process runner's root process, in a new job, with the security the
+/// arguments name (see [`guest_root_security`]), and runs `run` with it, ending it once
+/// `run` returns. The runner's host-guaranteed control channel authenticates as
+/// this process.
 #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
 fn with_in_process_root(
+    args: &CliArgs,
     core: &Arc<BrokerCore>,
     pid_namespace: Arc<PidNamespace>,
     fs: Arc<dyn FileService>,
@@ -673,6 +706,7 @@ fn with_in_process_root(
         &Job::new(None),
         litebox_broker_host::default_host_names(),
         terminal,
+        guest_root_security(args)?,
     )?;
     let result = run(&root);
     // A failed association, such as one whose worker panicked, keeps the root's IDs from reuse.
@@ -882,6 +916,62 @@ mod cli_tests {
         ));
         assert!(writable.path().join("new").is_dir());
         assert_eq!(std::fs::read_dir(read_only.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
+    #[test]
+    fn cli_guest_ids_build_the_root_security() {
+        let parse = |extra: &[&str]| {
+            CliArgs::try_parse_from(
+                ["litebox-broker-userland"]
+                    .iter()
+                    .chain(extra)
+                    .chain(&["--runner", "runner", "guest"]),
+            )
+        };
+        let root_security_of =
+            |extra: &[&str]| guest_root_security(&parse(extra).unwrap()).unwrap();
+        assert_eq!(
+            root_security_of(&[]),
+            root_security::default_posix_root_security(root_security::GuestFlavor::Linux)
+        );
+        assert_eq!(
+            root_security_of(&[
+                "--guest-uid",
+                "0",
+                "--guest-gid",
+                "5",
+                "--guest-groups",
+                "7,3,7"
+            ]),
+            root_security::posix_root_security(
+                root_security::GuestFlavor::Linux,
+                root_security::PosixDomains::DEFAULT,
+                0,
+                5,
+                &[3, 7],
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            root_security_of(&["--guest-groups", "4"]),
+            root_security::posix_root_security(
+                root_security::GuestFlavor::Linux,
+                root_security::PosixDomains::DEFAULT,
+                root_security::DEFAULT_UID,
+                root_security::DEFAULT_GID,
+                &[4],
+            )
+            .unwrap()
+        );
+
+        let error = parse(&["--guest-uid", "0"]).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        let error = parse(&["--guest-groups", "1,4294967295"]).unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
     }
 
     #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]

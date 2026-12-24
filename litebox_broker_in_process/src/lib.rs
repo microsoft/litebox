@@ -47,7 +47,7 @@ use litebox_broker_core::{
 };
 use litebox_broker_host::{BrokerHostError, in_process::InProcessBrokerSetup};
 use litebox_broker_local::{BrokerLocal, BrokerLocalError};
-use litebox_broker_protocol::{ProcessId, process::HostNames};
+use litebox_broker_protocol::{ProcessId, process::HostNames, security::RootSecurity};
 use litebox_broker_transport::shared_memory::OnDemandSharedMemory;
 use litebox_platform::time::TimeProvider;
 use thiserror::Error;
@@ -212,11 +212,13 @@ where
     /// Creates a root process without a controlling terminal, and returns a
     /// [`LiteBox`] connected to it, with its process ID and initial thread.
     ///
-    /// The process starts in the root PID namespace, with the root file system
-    /// and the configured host names. Requests execute on the calling thread
-    /// and readiness is dispatched to the LiteBox synchronously.
+    /// The process starts in the root PID namespace, with the root file system,
+    /// the configured host names, and the credential and presentation map of
+    /// `root_security`. Requests execute on the calling thread and readiness is
+    /// dispatched to the LiteBox synchronously.
     pub fn create_root_process(
         &self,
+        root_security: RootSecurity,
     ) -> Result<(LiteBox<Platform>, ProcessId, Thread), InProcessBrokerError> {
         let process = self.core.create_process(
             CallerCredential::HostGuaranteed,
@@ -225,6 +227,7 @@ where
             &self.job,
             self.host_names.clone(),
             None,
+            root_security,
         )?;
         let setup = InProcessBrokerSetup::with_shared_memory(
             process,

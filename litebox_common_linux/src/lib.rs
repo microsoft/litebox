@@ -28,6 +28,7 @@ pub mod loader;
 pub mod mm;
 pub mod program_startup;
 pub mod proxy_environment;
+pub mod root_security;
 pub mod signal;
 mod guest_vector_state {
     cfg_if::cfg_if! {

@@ -61,7 +61,7 @@ pub(super) fn run(
         debug_assert!(args.unstable);
         let control_pipe = unique_control_pipe_name();
         let control_listener = WindowsNamedPipeListener::bind(&control_pipe)?;
-        crate::with_in_process_root(&core, pid_namespace, fs, None, |root| {
+        crate::with_in_process_root(&args, &core, pid_namespace, fs, None, |root| {
             run_runner_in_process(
                 &args,
                 &control_pipe,

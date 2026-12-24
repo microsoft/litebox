@@ -2214,6 +2214,7 @@ fn test_broker_with_policy(
         fs: Arc::new(crate::fs::UnsupportedFileService),
         job: crate::job::Job::new(None),
         host_names: litebox_broker_protocol::process::HostNames::default(),
+        root_security: crate::test_support::test_root_security(),
     }
 }
 

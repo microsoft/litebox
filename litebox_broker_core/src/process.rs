@@ -10,6 +10,7 @@ use core::any::Any;
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+use crate::credential::CredentialObject;
 use crate::fs::FileService;
 use crate::job::Job;
 use crate::key::SessionKeyring;
@@ -32,6 +33,7 @@ use crate::pid_namespace::PerNamespaceIds;
 use crate::process_group::ProcessGroup;
 use litebox_broker_protocol::fd::{GuestFd, IoTarget};
 use litebox_broker_protocol::readiness::ReadinessFlags;
+use litebox_broker_protocol::security::{CommitScope, Credential, CredentialRef, SecurityError};
 use litebox_broker_protocol::signal::MAX_SIGNAL;
 use litebox_broker_protocol::{ObjectHandle, ProcessId, ThreadId};
 use spin::{Mutex, Once, rwlock::RwLock};
@@ -189,13 +191,6 @@ struct IoState {
     fs: Arc<FsState>,
 }
 
-struct ProcessThread {
-    ids: PerNamespaceIds,
-    io: IoState,
-    // The leader uses its process's inodes, not its internal thread ID.
-    worker: Option<WorkerKey>,
-}
-
 /// A nonleader thread's identity. A held task directory must not follow TID reuse.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct WorkerKey {
@@ -215,7 +210,6 @@ impl WorkerKey {
         self.procfs_id + 1
     }
 }
-
 /// The process and I/O state selected for one request. The state stays alive without holding
 /// the process's thread lock during filesystem, descriptor or provider operations.
 pub struct BrokerTask<'a> {
@@ -343,6 +337,40 @@ pub(crate) struct BrokerThreadInfo {
     initial: bool,
 }
 
+/// One live broker thread, owned by its process's thread table.
+struct ProcessThread {
+    /// The thread's IDs in its process's namespace and every namespace above.
+    ids: PerNamespaceIds,
+    /// The thread's procfs identity, or `None` for its process's initial
+    /// thread, which uses its process's inodes, not its internal thread ID.
+    worker: Option<WorkerKey>,
+    /// Distinguishes this thread from every other thread its process has had,
+    /// including earlier ones with its ID. A thread that takes another's
+    /// credential (see [`BrokerProcess::take_over_initial_thread`]) gets a new
+    /// serial.
+    serial: u64,
+    /// The credential object the thread holds, which other threads may share.
+    ///
+    /// Lock order: the process's thread table, then this lock, then the
+    /// object's. No lock but the object's is taken while it is held.
+    credential: Mutex<Arc<CredentialObject>>,
+    /// The thread's descriptor table and working directory, which other
+    /// threads may share.
+    io: IoState,
+}
+
+impl ProcessThread {
+    /// Whether this is its process's initial thread.
+    fn is_initial(&self) -> bool {
+        self.worker.is_none()
+    }
+
+    /// Returns the credential object the thread holds.
+    fn credential(&self) -> Arc<CredentialObject> {
+        Arc::clone(&self.credential.lock())
+    }
+}
+
 /// Removes threads of one process from the namespaces' thread registries.
 ///
 /// `thread_ids` holds each thread's IDs. A thread is registered under its ID
@@ -458,6 +486,9 @@ pub struct BrokerProcess {
     // Pending fd handles are usable only via the creator's association until handoff; typed
     // shim clients borrow them and never issue Drop RPCs.
     pending_fd_access: Option<(ProcessKey, Arc<AtomicBool>)>,
+    /// Descriptor-table calls its creator is running on this pending child,
+    /// plus [`DETACHED`] once the thread that allocated it exits or is taken
+    /// over.
     pending_fd_calls: AtomicUsize,
     /// Blocking opens awaiting a peer, keyed by the caller's object handle.
     pub(crate) pending_opens: Mutex<HashMap<ObjectHandle, crate::fd::PendingOpen>>,
@@ -468,6 +499,8 @@ pub struct BrokerProcess {
     /// namespace above; the thread registry of each of those namespaces
     /// describes the thread with a [`BrokerThreadInfo`].
     threads: Mutex<HashMap<ThreadId, ProcessThread>>,
+    /// The serial of this process's next thread (see [`ProcessThread::serial`]).
+    next_thread_serial: AtomicU64,
     /// IDs of the threads that ended with this process, which stay allocated
     /// until teardown decides whether they can be reused.
     ended_thread_ids: Mutex<Vec<PerNamespaceIds>>,
@@ -501,6 +534,9 @@ pub struct BrokerProcess {
     ///
     /// No other lock is taken while this one is held but the names' own.
     host_names: Mutex<Arc<SharedHostNames>>,
+    /// The presentation map of the root this process descends from, which
+    /// the broker never interprets.
+    presentation: Arc<[u8]>,
 }
 
 /// A process's resource limits and the host action that enforces them.
@@ -776,10 +812,27 @@ struct BrokerProcessState {
 /// A child retained until its parent requests startup.
 struct PendingChild {
     process: Arc<BrokerProcess>,
+    /// The serial of the creator's thread that allocated the child, whose exit
+    /// or take-over discards it.
+    creator_serial: u64,
     /// Memory image the child starts from, once written.
     image: Option<ChildImage>,
     /// Connection the child's runner associates through.
     connection: Option<Box<dyn Any + Send>>,
+}
+
+/// Set in a pending child's descriptor-table call count once the thread that
+/// allocated it exits or is taken over. The child then stays listed, but no
+/// pending-child request can address it, and it is discarded once no call on
+/// it remains.
+const DETACHED: usize = 1 << (usize::BITS - 1);
+
+impl PendingChild {
+    /// Whether the thread that allocated this child has exited or been taken
+    /// over. Set under the creator's state lock.
+    fn is_detached(&self) -> bool {
+        self.process.pending_fd_calls.load(Ordering::Relaxed) & DETACHED != 0
+    }
 }
 
 /// Broker-visible status of one process.
@@ -857,13 +910,14 @@ impl BrokerProcess {
     /// and session and with its
     /// resource limits, while a root process leads its own group and session
     /// and starts without limits. Either way, it uses the host names
-    /// `host_names`.
+    /// `host_names` and presentation map `presentation`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         core: Arc<BrokerCore>,
         fs: Arc<dyn FileService>,
         job: Arc<Job>,
         host_names: Arc<SharedHostNames>,
+        presentation: Arc<[u8]>,
         ids: Arc<PerNamespaceIds>,
         key: ProcessKey,
         parent: Option<&Arc<BrokerProcess>>,
@@ -931,6 +985,7 @@ impl BrokerProcess {
             pending_fd_calls: AtomicUsize::new(0),
             pending_opens: Mutex::new(HashMap::new()),
             threads: Mutex::new(HashMap::new()),
+            next_thread_serial: AtomicU64::new(0),
             ended_thread_ids: Mutex::new(Vec::new()),
             reserved_pipe_capacity: Arc::new(AtomicUsize::new(0)),
             unix_socket_bytes: Arc::new(AtomicUsize::new(0)),
@@ -946,6 +1001,7 @@ impl BrokerProcess {
                 enforcement: None,
             }),
             host_names: Mutex::new(host_names),
+            presentation,
         }
     }
 
@@ -988,22 +1044,24 @@ impl BrokerProcess {
             .expect("broker process creation did not initialize its initial thread ID")
     }
 
-    /// Creates this process's initial thread.
+    /// Creates this process's initial thread, holding `credential`.
     ///
     /// # Panics
     ///
     /// Panics if called twice, or if the shared ID allocator violates its
     /// range or uniqueness invariants.
-    pub(crate) fn create_initial_thread(&self) -> Result<()> {
+    pub(crate) fn create_initial_thread(&self, credential: Arc<CredentialObject>) -> Result<()> {
         assert!(
             self.initial_thread_id.get().is_none(),
             "broker process initial thread was created twice"
         );
-        self.init_thread(IoState::default())
+        self.init_thread(IoState::default(), credential)
     }
 
-    fn init_thread(&self, io: IoState) -> Result<()> {
-        let thread_id = self.add_thread(true, io)?;
+    /// Creates this process's initial thread with I/O state `io`, holding
+    /// `credential`.
+    fn init_thread(&self, io: IoState, credential: Arc<CredentialObject>) -> Result<()> {
+        let thread_id = self.add_thread(true, io, |_| Ok(credential))?;
         self.initial_thread_id.call_once(|| thread_id);
         Ok(())
     }
@@ -1042,6 +1100,13 @@ impl BrokerProcess {
         self.caller_credential
     }
 
+    /// Returns the presentation map of the root this process descends from,
+    /// which every process the root starts receives unchanged when it connects.
+    #[must_use]
+    pub fn presentation(&self) -> &[u8] {
+        &self.presentation
+    }
+
     /// Returns the broker core this process is on.
     #[must_use]
     pub const fn core(&self) -> &Arc<BrokerCore> {
@@ -1066,29 +1131,23 @@ impl BrokerProcess {
             .ok_or(BrokerError::PeerClosed)
     }
 
-    #[cfg(test)]
-    pub(crate) fn create_child(
-        &self,
-        pid_namespace: &Arc<PidNamespace>,
-        sibling: bool,
-    ) -> Result<Arc<Self>> {
-        self.create_child_with_io(pid_namespace, sibling, CloneIo::default())
-    }
-
     /// Creates one child of this process and its initial thread, with IDs in
     /// `pid_namespace`, which is this process's namespace or nested in it, in
-    /// this process's job, with its file service, credential and host names.
+    /// this process's job, with its file service, caller credential, host
+    /// names and presentation map. The initial thread holds `credential`, and
+    /// shares or copies the I/O state of the thread `io` selects, as `io` says.
     ///
     /// With `sibling`, the child's parent is this process's parent, and this
     /// returns `PolicyDenied` if it has none. Either way, this process owns the
     /// child until it starts. Returns `PeerClosed` if this process's owner
     /// died, it exited or its job is terminating. If initial-thread creation
     /// fails, the child is discarded before the error is returned.
-    fn create_child_with_io(
+    fn create_child(
         &self,
         pid_namespace: &Arc<PidNamespace>,
         sibling: bool,
         io: CloneIo,
+        credential: Arc<CredentialObject>,
     ) -> Result<Arc<BrokerProcess>> {
         let source = self.select_thread(io.source)?;
         // Snapshot the creator's file service, even for a sibling, without holding the process tree
@@ -1127,6 +1186,7 @@ impl BrokerProcess {
                     &fs,
                     &self.job,
                     &host_names,
+                    &self.presentation,
                     Some(&parent),
                     Some(&this),
                 )
@@ -1145,16 +1205,41 @@ impl BrokerProcess {
             } else {
                 source.copy_files(Some(&child))?
             };
-            child.init_thread(IoState {
-                files,
-                fs: source.clone_fs(io.share_fs),
-            })
+            child.init_thread(
+                IoState {
+                    files,
+                    fs: source.clone_fs(io.share_fs),
+                },
+                credential,
+            )
         })();
         if let Err(error) = started {
             child.discard(error);
             return Err(error);
         }
         Ok(child)
+    }
+
+    /// Creates a child as [`Self::create_child`] does, whose initial thread
+    /// holds a copy of this process's initial thread's credential.
+    #[cfg(test)]
+    pub(crate) fn create_test_child(
+        &self,
+        pid_namespace: &Arc<PidNamespace>,
+        sibling: bool,
+    ) -> Result<Arc<BrokerProcess>> {
+        // Reads the credential directly, since `read_credential` refuses a process
+        // that has not started.
+        let credential = self
+            .threads
+            .lock()
+            .get(&self.initial_thread_id())
+            .filter(|thread| thread.is_initial())
+            .ok_or(BrokerError::UnknownObject)?
+            .credential
+            .lock()
+            .copy();
+        self.create_child(pid_namespace, sibling, CloneIo::default(), credential)
     }
 
     /// Applies a set of namespace changes to this process or its pending
@@ -1430,13 +1515,25 @@ impl BrokerProcess {
     /// options nested in this process's, which returns `UnsupportedOperation`
     /// if this process's children already go to another namespace. Its parent
     /// is this process, or with `request.sibling` this process's parent, and this
-    /// returns `PolicyDenied` if it has none. Its job, file service,
-    /// credential, group, session, limits and host names are this process's
-    /// either way.
+    /// returns `PolicyDenied` if it has none. Its job, file service, caller
+    /// credential, group, session, limits, host names and presentation map are
+    /// this process's either way.
+    ///
+    /// `request.creator` is the allocating thread of this process (an ID in its
+    /// own namespace), else this returns `UnknownObject`, as it does if that
+    /// thread exits or is taken over before the child is recorded. The child's
+    /// initial thread holds a copy of that thread's credential, a new object only
+    /// it holds, which this process reaches as
+    /// [`CredentialRef::PendingChild`] until it takes the child for startup
+    /// (see [`Self::take_child_process`]). The child is
+    /// discarded if the creating thread exits or another thread takes it over
+    /// first.
+    ///
     /// The returned IDs are in this process's namespace, plus the child's
     /// process ID in its own namespace.
     pub fn allocate_child_process(&self, request: AllocateChildRequest) -> Result<ProcessIdentity> {
         let AllocateChildRequest {
+            creator,
             new_pid_namespace,
             sibling,
             inherit_segment_attachments,
@@ -1449,6 +1546,12 @@ impl BrokerProcess {
         if !self.core.policy.process_duplication_enabled() {
             return Err(BrokerError::PolicyDenied);
         }
+        let (creator_serial, credential) = {
+            let threads = self.threads.lock();
+            let thread = threads.get(&creator).ok_or(BrokerError::UnknownObject)?;
+            // Under the thread's credential lock, so the copy is of the object it holds.
+            (thread.serial, thread.credential.lock().copy())
+        };
         {
             let state = self.state.lock();
             if !self.accepts_operations(&state) {
@@ -1463,11 +1566,21 @@ impl BrokerProcess {
             Some(options) => self.new_nested_pid_namespace(options)?,
             None => self.children_namespace(),
         };
-        let child = self.create_child_with_io(&pid_namespace, sibling, io)?;
+        let child = self.create_child(&pid_namespace, sibling, io, credential)?;
         let result = {
             let mut state = self.state.lock();
             if !self.accepts_operations(&state) {
                 Err(BrokerError::PeerClosed)
+            } else if self
+                .threads
+                .lock()
+                .get(&creator)
+                .is_none_or(|thread| thread.serial != creator_serial)
+            {
+                // The creating thread exited or was taken over meanwhile, so the
+                // copy may hold a credential it no longer has, and its exit or
+                // take-over discards only the pending children recorded before.
+                Err(BrokerError::UnknownObject)
             } else if !self.may_add_pending_child(&state) {
                 Err(BrokerError::WouldBlock)
             } else if state.pending_children.try_reserve(1).is_err() {
@@ -1496,6 +1609,7 @@ impl BrokerProcess {
                     if identity.is_ok() {
                         state.pending_children.push(PendingChild {
                             process: Arc::clone(&child),
+                            creator_serial,
                             image: None,
                             connection: None,
                         });
@@ -1721,10 +1835,16 @@ impl BrokerProcess {
         io: IoTarget,
         f: impl FnOnce(BrokerTask<'_>) -> core::result::Result<R, E>,
     ) -> core::result::Result<R, E> {
-        struct InFlight<'a>(&'a AtomicUsize);
+        struct InFlight<'a> {
+            creator: &'a BrokerProcess,
+            child: &'a BrokerProcess,
+        }
         impl Drop for InFlight<'_> {
             fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::Release);
+                // The last call on a detached child makes it discardable.
+                if self.child.pending_fd_calls.fetch_sub(1, Ordering::AcqRel) == DETACHED + 1 {
+                    self.creator.discard_detached_children();
+                }
             }
         }
         let Some(pid) = io.pending_child() else {
@@ -1734,8 +1854,32 @@ impl BrokerProcess {
             child.pending_fd_calls.fetch_add(1, Ordering::Relaxed);
             Arc::clone(child)
         })?;
-        let _in_flight = InFlight(&child.pending_fd_calls);
+        let _in_flight = InFlight {
+            creator: self,
+            child: &child,
+        };
         f(child.initial_task()?)
+    }
+
+    /// Discards the detached pending children (see [`DETACHED`]) on which no
+    /// descriptor-table call remains.
+    ///
+    /// One caller removes each child under the state lock and discards it after unlocking;
+    /// no other caller finds it after that. A child stays pending until it fails, so its
+    /// mount view never becomes joinable.
+    fn discard_detached_children(&self) {
+        loop {
+            let pending = {
+                let mut state = self.state.lock();
+                let Some(index) = state.pending_children.iter().position(|pending| {
+                    pending.process.pending_fd_calls.load(Ordering::Acquire) == DETACHED
+                }) else {
+                    return;
+                };
+                state.pending_children.swap_remove(index)
+            };
+            pending.process.discard(BrokerError::PeerClosed);
+        }
     }
 
     /// Whether this process's creator hasn't started it yet, and so may still replace its
@@ -1821,10 +1965,11 @@ impl BrokerProcess {
             .pending_children
             .iter()
             .position(|pending| {
-                pending
-                    .process
-                    .process_id_in_namespace(self.pid_namespace())
-                    == Some(child_process_id)
+                !pending.is_detached()
+                    && pending
+                        .process
+                        .process_id_in_namespace(self.pid_namespace())
+                        == Some(child_process_id)
             })
             .ok_or(BrokerError::UnknownObject)?;
         let child = &state.pending_children[index].process;
@@ -3165,27 +3310,48 @@ impl BrokerProcess {
         Ok(duplicates)
     }
 
+    /// Creates a thread as [`Self::create_thread_with_io`] does, sharing its
+    /// creator's I/O state.
     #[cfg(test)]
-    pub(crate) fn create_thread(&self) -> Result<ThreadId> {
-        self.create_thread_with_io(CloneIo::SHARE)
+    pub(crate) fn create_thread(&self, creator: ThreadId) -> Result<ThreadId> {
+        let io = CloneIo {
+            source: IoTarget::Thread(creator),
+            ..CloneIo::SHARE
+        };
+        self.create_thread_with_io(creator, io)
     }
 
-    /// Creates a broker thread belonging to this process.
+    /// Creates a broker thread belonging to this process, created by its
+    /// thread `creator` (an ID in this process's own namespace), whose
+    /// credential object it shares, with the I/O state `io` selects.
     ///
-    /// Returns `ResourceExhausted` once this process's job has as many threads
-    /// as its soft limit on [`ResourceKind::Tasks`].
+    /// Returns `UnknownObject` if this process has no thread `creator`, and
+    /// `ResourceExhausted` once this process's job has as many threads as
+    /// this process's soft limit on [`ResourceKind::Tasks`].
     ///
     /// # Panics
     ///
     /// Panics if the shared ID allocator violates its range or uniqueness
     /// invariants.
-    pub fn create_thread_with_io(&self, io: CloneIo) -> Result<ThreadId> {
+    pub fn create_thread_with_io(&self, creator: ThreadId, io: CloneIo) -> Result<ThreadId> {
         let task = self.select_thread(io.source)?;
         let state = task.clone_io(io.share_files, io.share_fs)?;
-        self.add_thread(false, state)
+        self.add_thread(false, state, |threads| {
+            threads
+                .get(&creator)
+                .map(ProcessThread::credential)
+                .ok_or(BrokerError::UnknownObject)
+        })
     }
 
-    fn add_thread(&self, initial: bool, io: IoState) -> Result<ThreadId> {
+    /// Adds a thread with I/O state `io`, holding the credential object
+    /// `credential` returns, given this process's locked thread table.
+    fn add_thread(
+        &self,
+        initial: bool,
+        io: IoState,
+        credential: impl FnOnce(&HashMap<ThreadId, ProcessThread>) -> Result<Arc<CredentialObject>>,
+    ) -> Result<ThreadId> {
         // Creating a thread fails once the thread count reaches this
         // process's soft limit on tasks, which a new process copies from its
         // creator. The count is the job's, so jobs don't use one another's
@@ -3193,6 +3359,7 @@ impl BrokerProcess {
         let max_tasks = self.resource_limits.lock().limits.tasks.soft();
         let max_tasks = usize::try_from(max_tasks).unwrap_or(usize::MAX);
         let mut threads = self.threads.lock();
+        let credential = credential(&threads)?;
         if threads.len() >= self.core.limits.max_threads_per_process {
             return Err(BrokerError::ResourceExhausted);
         }
@@ -3263,10 +3430,15 @@ impl BrokerProcess {
                 .next_procfs_id
                 .fetch_add(WorkerKey::PROCFS_IDS, Ordering::Relaxed),
         });
+        let thread = ProcessThread {
+            ids,
+            worker,
+            serial: self.next_thread_serial.fetch_add(1, Ordering::Relaxed),
+            credential: Mutex::new(credential),
+            io,
+        };
         assert!(
-            threads
-                .insert(thread_id, ProcessThread { ids, io, worker })
-                .is_none(),
+            threads.insert(thread_id, thread).is_none(),
             "the ID allocator returned an occupied thread ID"
         );
         Ok(thread_id)
@@ -3274,23 +3446,164 @@ impl BrokerProcess {
 
     /// Records broker thread exit after its local task teardown completes.
     ///
-    /// Signals sent to the thread that this process has yet to take are
-    /// dropped.
+    /// The thread drops its credential object, and the pending children it
+    /// allocated are discarded with their credentials; one that calls are
+    /// still using is discarded once the last of them ends. Signals sent to the
+    /// thread that this process has yet to take are dropped.
     pub fn exit_thread(&self, thread_id: ThreadId) -> Result<()> {
+        self.remove_thread(thread_id, None)
+    }
+
+    /// Lets thread `thread_id` take over this process's initial thread, as
+    /// when a thread that is not the initial one replaces the process image
+    /// and continues under the initial thread's ID.
+    ///
+    /// Atomically, the initial thread takes thread `thread_id`'s credential
+    /// object in place of its own, and thread `thread_id` exits (see
+    /// [`Self::exit_thread`]). The pending children either thread allocated
+    /// are discarded.
+    ///
+    /// Returns `InvalidArgument` if `thread_id` is the initial thread, and
+    /// `UnknownObject` if this process has no thread `thread_id` or no longer
+    /// has its initial thread.
+    pub fn take_over_initial_thread(&self, thread_id: ThreadId) -> Result<()> {
+        self.remove_thread(thread_id, Some(self.initial_thread_id()))
+    }
+
+    /// Removes thread `thread_id` from this process, and discards the pending
+    /// children it allocated. With a `successor`, which must be this process's
+    /// initial thread, the successor first takes the thread's credential
+    /// object, and the pending children the successor allocated are discarded
+    /// too.
+    ///
+    /// The thread table and the pending children change under the state lock
+    /// together, so no request sees the thread gone or taken over while a
+    /// pending child it allocated is still addressable. A child a call is
+    /// still using is discarded when the last such call ends.
+    ///
+    /// Fails only with `UnknownObject`, or `InvalidArgument` if `successor`
+    /// is the thread itself, changing nothing.
+    fn remove_thread(&self, thread_id: ThreadId, successor: Option<ThreadId>) -> Result<()> {
+        let state = self.state.lock();
         let mut threads = self.threads.lock();
-        let thread = threads
-            .remove(&thread_id)
-            .ok_or(BrokerError::UnknownObject)?;
+        let thread = threads.get(&thread_id).ok_or(BrokerError::UnknownObject)?;
+        let (serial, credential) = (thread.serial, thread.credential());
+        let successor_serial = match successor {
+            Some(successor_id) => {
+                // An ID can be reused once its thread exits, so check that the
+                // successor is still the initial thread.
+                let successor = threads
+                    .get_mut(&successor_id)
+                    .filter(|successor| successor.is_initial())
+                    .ok_or(BrokerError::UnknownObject)?;
+                if successor_id == thread_id {
+                    return Err(BrokerError::InvalidArgument);
+                }
+                *successor.credential.lock() = credential;
+                // A new serial, so no child the successor is still allocating
+                // gets recorded with the credential it held before.
+                let next = self.next_thread_serial.fetch_add(1, Ordering::Relaxed);
+                Some(core::mem::replace(&mut successor.serial, next))
+            }
+            None => None,
+        };
+        for pending in &state.pending_children {
+            if pending.creator_serial == serial || successor_serial == Some(pending.creator_serial)
+            {
+                pending
+                    .process
+                    .pending_fd_calls
+                    .fetch_or(DETACHED, Ordering::AcqRel);
+            }
+        }
+        let thread = threads.remove(&thread_id).ok_or(BrokerError::Internal)?;
         unregister_threads(core::slice::from_ref(&thread.ids));
         // Under the thread table lock, so no signal for the thread arrives later,
         // and before its IDs can be reused.
         self.signals.discard_signals_of_thread(thread_id);
         let retries = self.fd_retries.lock().remove_thread(thread_id);
         drop(threads);
+        drop(state);
         drop(retries);
         self.uncount_threads(1);
         thread.ids.release();
+        self.discard_detached_children();
         Ok(())
+    }
+
+    /// Runs `f` on the credential object reference of `holder`: a thread of this process
+    /// (an ID in its own namespace), or the initial thread of a pending child
+    /// this process created, while the holder stays in place.
+    ///
+    /// Errors as [`Self::read_credential`] documents.
+    fn with_credential_holder<R>(
+        &self,
+        holder: CredentialRef,
+        f: impl FnOnce(&Mutex<Arc<CredentialObject>>) -> R,
+    ) -> Result<R> {
+        match holder {
+            CredentialRef::Thread(thread_id) => {
+                let state = self.state.lock();
+                if !self.accepts_operations(&state) {
+                    return Err(BrokerError::PeerClosed);
+                }
+                let threads = self.threads.lock();
+                let thread = threads.get(&thread_id).ok_or(BrokerError::UnknownObject)?;
+                Ok(f(&thread.credential))
+            }
+            CredentialRef::PendingChild(child_process_id) => {
+                // The state lock keeps the child pending meanwhile.
+                let mut state = self.state.lock();
+                let child = &self.pending_child(&mut state, child_process_id)?.process;
+                let threads = child.threads.lock();
+                let thread = threads
+                    .get(&child.initial_thread_id())
+                    .ok_or(BrokerError::Internal)?;
+                Ok(f(&thread.credential))
+            }
+        }
+    }
+
+    /// Returns the credential `holder` holds (see [`Self::commit_credential`]
+    /// for the holders).
+    ///
+    /// Returns `PeerClosed` if this process is not running (it has not
+    /// started, or is ending) or the pending child no longer awaits startup,
+    /// and `UnknownObject` if this process has no such holder, a pending
+    /// child whose creating thread exited or was taken over included.
+    pub fn read_credential(&self, holder: CredentialRef) -> Result<Arc<Credential>> {
+        self.with_credential_holder(holder, |held| held.lock().credential())
+    }
+
+    /// Replaces the credential `holder` holds with `credential`.
+    ///
+    /// `holder` is a thread of this process (an ID in its own namespace) or
+    /// [`CredentialRef::PendingChild`], the initial thread of a pending child
+    /// this process created. With [`CommitScope::Holder`] only the holder takes
+    /// the new credential, in a new object, while other threads sharing its old
+    /// object keep it. With [`CommitScope::Shared`] the object itself changes,
+    /// so every thread sharing it does. A pending child's initial thread is the
+    /// only holder of its object, so both scopes act alike there.
+    ///
+    /// The change is checked against the credential the holder has when it
+    /// lands (see [`Credential::validate_change`]), so a caller that computes
+    /// `credential` from an earlier read serializes its own changes to the
+    /// holder's credential. Fails with the model's refusal, changing nothing,
+    /// and returns `UnknownObject` or `PeerClosed` as [`Self::read_credential`]
+    /// does.
+    pub fn commit_credential(
+        &self,
+        holder: CredentialRef,
+        scope: CommitScope,
+        credential: Credential,
+    ) -> Result<core::result::Result<(), SecurityError>> {
+        self.with_credential_holder(holder, |held| {
+            let mut held = held.lock();
+            match scope {
+                CommitScope::Holder => CredentialObject::repoint(&mut held, credential),
+                CommitScope::Shared => held.replace(credential),
+            }
+        })
     }
 
     /// Stops counting `count` of this process's threads against its job's
@@ -4279,7 +4592,7 @@ mod tests {
     };
     use litebox_broker_protocol::fd::{
         DirectoryReadMode, FdFileOperation, FdIoMode, FdKind, FdPollState, FdResponse, GuestFd,
-        PidfdWaitTarget,
+        IoTarget, PidfdWaitTarget,
     };
     use litebox_broker_protocol::fs::{
         FileAccessMode, FileError, FileMode, FileOpenFlags, FileSeekWhence, FileStatusFlags,
@@ -4323,7 +4636,9 @@ mod tests {
 
     /// Creates a starting child of `parent`.
     fn child_of(parent: &BrokerProcess) -> Arc<BrokerProcess> {
-        parent.create_child(parent.pid_namespace(), false).unwrap()
+        parent
+            .create_test_child(parent.pid_namespace(), false)
+            .unwrap()
     }
 
     /// Starts `process` if it is starting, then has it exit with
@@ -4461,7 +4776,7 @@ mod tests {
         let child_sink = readiness_sink();
         let (reader, writer) = crate::pipe::create(&parent, 4, 2, FileOpenFlags::NONE).unwrap();
         let identity = parent
-            .allocate_child_process(AllocateChildRequest::default())
+            .allocate_child_process(AllocateChildRequest::new(parent.initial_thread_id()))
             .unwrap();
         // Sharing only the write end still lets the child wake the parent's reader.
         let child_writer = parent
@@ -4540,7 +4855,7 @@ mod tests {
         let child_sink = readiness_sink();
         let event = create_event(&parent, 0, FileOpenFlags::NONE, false).unwrap();
         let identity = parent
-            .allocate_child_process(AllocateChildRequest::default())
+            .allocate_child_process(AllocateChildRequest::new(parent.initial_thread_id()))
             .unwrap();
         let child_event = parent
             .duplicate_object_references_to_child(
@@ -4630,7 +4945,7 @@ mod tests {
             .unwrap();
         parent.complete_start().unwrap();
         let child_id = parent
-            .allocate_child_process(AllocateChildRequest::default())
+            .allocate_child_process(AllocateChildRequest::new(parent.initial_thread_id()))
             .unwrap()
             .process_id;
         parent
@@ -4703,7 +5018,7 @@ mod tests {
             .unwrap();
         parent.complete_start().unwrap();
         let child_id = parent
-            .allocate_child_process(AllocateChildRequest::default())
+            .allocate_child_process(AllocateChildRequest::new(parent.initial_thread_id()))
             .unwrap()
             .process_id;
         let child = parent.take_child_process(child_id).unwrap();
@@ -5101,7 +5416,7 @@ mod tests {
         )
         .unwrap();
         let child = child_of(&parent);
-        let nested_child = parent.create_child(&nested_namespace, false).unwrap();
+        let nested_child = parent.create_test_child(&nested_namespace, false).unwrap();
         let signals = [&child, &nested_child].map(|process| {
             process.complete_start().unwrap();
             open_signals(process).0
@@ -5145,7 +5460,7 @@ mod tests {
         let sibling_id = creator
             .allocate_child_process(AllocateChildRequest {
                 sibling: true,
-                ..AllocateChildRequest::default()
+                ..AllocateChildRequest::new(creator.initial_thread_id())
             })
             .unwrap()
             .process_id;
@@ -5179,7 +5494,7 @@ mod tests {
         let first_id = root
             .allocate_child_process(AllocateChildRequest {
                 new_pid_namespace: Some(PidNamespaceOptions::new(true, true)),
-                ..AllocateChildRequest::default()
+                ..AllocateChildRequest::new(root.initial_thread_id())
             })
             .unwrap()
             .process_id;
@@ -5225,7 +5540,7 @@ mod tests {
 
         // A new process has none.
         let child_id = parent
-            .allocate_child_process(AllocateChildRequest::default())
+            .allocate_child_process(AllocateChildRequest::new(parent.initial_thread_id()))
             .unwrap()
             .process_id;
         assert_eq!(parent.get_parent_exit_signal(child_id), Ok(0));
@@ -5523,7 +5838,7 @@ mod tests {
             .unwrap();
         parent.complete_start().unwrap();
         assert_eq!(
-            parent.allocate_child_process(AllocateChildRequest::default()),
+            parent.allocate_child_process(AllocateChildRequest::new(parent.initial_thread_id())),
             Err(BrokerError::PolicyDenied)
         );
     }
@@ -5546,14 +5861,14 @@ mod tests {
             .unwrap();
         parent.complete_start().unwrap();
         let first = parent
-            .allocate_child_process(AllocateChildRequest::default())
+            .allocate_child_process(AllocateChildRequest::new(parent.initial_thread_id()))
             .unwrap();
         let second = parent
-            .allocate_child_process(AllocateChildRequest::default())
+            .allocate_child_process(AllocateChildRequest::new(parent.initial_thread_id()))
             .unwrap();
         assert_ne!(first.process_id, second.process_id);
         assert_eq!(
-            parent.allocate_child_process(AllocateChildRequest::default()),
+            parent.allocate_child_process(AllocateChildRequest::new(parent.initial_thread_id())),
             Err(BrokerError::WouldBlock)
         );
         assert_eq!(parent.references.lock().handles, []);
@@ -5578,7 +5893,7 @@ mod tests {
         ));
         // Started children no longer count against the pending limit.
         parent
-            .allocate_child_process(AllocateChildRequest::default())
+            .allocate_child_process(AllocateChildRequest::new(parent.initial_thread_id()))
             .unwrap();
     }
 
@@ -5627,7 +5942,7 @@ mod tests {
         // A pending child starts with its creator's limits, which its creator
         // can change separately from its own.
         let child_id = parent
-            .allocate_child_process(AllocateChildRequest::default())
+            .allocate_child_process(AllocateChildRequest::new(parent.initial_thread_id()))
             .unwrap()
             .process_id;
         assert_eq!(
@@ -5686,7 +6001,7 @@ mod tests {
             .unwrap();
         root.complete_start().unwrap();
         let child_id = root
-            .allocate_child_process(AllocateChildRequest::default())
+            .allocate_child_process(AllocateChildRequest::new(root.initial_thread_id()))
             .unwrap()
             .process_id;
         assert_eq!(
@@ -5753,7 +6068,7 @@ mod tests {
 
         // A pending child shares its creator's names until it takes a copy.
         let child_id = root
-            .allocate_child_process(AllocateChildRequest::default())
+            .allocate_child_process(AllocateChildRequest::new(root.initial_thread_id()))
             .unwrap()
             .process_id;
         assert_eq!(root.get_host_names(child_id), Ok(root_names));
@@ -5786,7 +6101,7 @@ mod tests {
         let sibling_id = child
             .allocate_child_process(AllocateChildRequest {
                 sibling: true,
-                ..AllocateChildRequest::default()
+                ..AllocateChildRequest::new(child.initial_thread_id())
             })
             .unwrap()
             .process_id;
@@ -5823,27 +6138,33 @@ mod tests {
                 ResourceLimit::new(2, hard).unwrap(),
             )
             .unwrap();
-        let thread = parent.create_thread().unwrap();
-        assert_eq!(parent.create_thread(), Err(BrokerError::ResourceExhausted));
+        let thread = parent.create_thread(parent.initial_thread_id()).unwrap();
+        assert_eq!(
+            parent.create_thread(parent.initial_thread_id()),
+            Err(BrokerError::ResourceExhausted)
+        );
         assert_eq!(
             parent
-                .allocate_child_process(AllocateChildRequest::default())
+                .allocate_child_process(AllocateChildRequest::new(parent.initial_thread_id()))
                 .err(),
             Some(BrokerError::ResourceExhausted)
         );
 
         parent.exit_thread(thread).unwrap();
         let child_id = parent
-            .allocate_child_process(AllocateChildRequest::default())
+            .allocate_child_process(AllocateChildRequest::new(parent.initial_thread_id()))
             .unwrap()
             .process_id;
-        assert_eq!(parent.create_thread(), Err(BrokerError::ResourceExhausted));
+        assert_eq!(
+            parent.create_thread(parent.initial_thread_id()),
+            Err(BrokerError::ResourceExhausted)
+        );
         parent.cancel_child_process(child_id).unwrap();
         parent
             .set_resource_limit(parent_id, ResourceKind::Tasks, ResourceLimit::UNLIMITED)
             .unwrap();
-        parent.create_thread().unwrap();
-        parent.create_thread().unwrap();
+        parent.create_thread(parent.initial_thread_id()).unwrap();
+        parent.create_thread(parent.initial_thread_id()).unwrap();
     }
 
     #[test]
@@ -5934,13 +6255,13 @@ mod tests {
         parent.complete_start().unwrap();
         let (signals, _) = open_signals(&parent);
         let process_id = parent
-            .allocate_child_process(AllocateChildRequest::default())
+            .allocate_child_process(AllocateChildRequest::new(parent.initial_thread_id()))
             .unwrap()
             .process_id;
         let child = parent.with_pending_child(process_id, Arc::clone).unwrap();
         assert_eq!(
             parent
-                .allocate_child_process(AllocateChildRequest::default())
+                .allocate_child_process(AllocateChildRequest::new(parent.initial_thread_id()))
                 .map(|_| ()),
             Err(BrokerError::WouldBlock)
         );
@@ -5978,8 +6299,76 @@ mod tests {
         assert!(!broker.pid_namespace.is_registered(process_id));
         // The pending slot is free again.
         parent
-            .allocate_child_process(AllocateChildRequest::default())
+            .allocate_child_process(AllocateChildRequest::new(parent.initial_thread_id()))
             .unwrap();
+    }
+
+    #[test]
+    fn detached_pending_child_is_discarded_once_its_last_call_ends() {
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
+                .with_process_duplication_enabled(true),
+        )
+        .build()
+        .unwrap();
+        let parent = broker
+            .create_process(CallerCredential::Unauthenticated)
+            .unwrap();
+        parent.complete_start().unwrap();
+        let creator = parent.create_thread(parent.initial_thread_id()).unwrap();
+        let allocate = || {
+            parent
+                .allocate_child_process(AllocateChildRequest::new(creator))
+                .unwrap()
+                .process_id
+        };
+        let process_id = allocate();
+        let idle_id = allocate();
+        let child = parent.with_pending_child(process_id, Arc::clone).unwrap();
+        let idle = parent.with_pending_child(idle_id, Arc::clone).unwrap();
+
+        parent
+            .with_fd_target(IoTarget::PendingChild(process_id), |_| {
+                parent
+                    .with_fd_target(IoTarget::PendingChild(process_id), |_| {
+                        parent.exit_thread(creator).unwrap();
+                        Ok::<_, BrokerError>(())
+                    })
+                    .unwrap();
+                // The outer call keeps the child pending, though no pending-child request
+                // reaches it, while its idle sibling is discarded.
+                assert_eq!(child.startup_result(), None);
+                assert!(child.is_pending());
+                assert_eq!(idle.startup_result(), Some(Err(BrokerError::PeerClosed)));
+                assert!(idle.is_released());
+                assert_eq!(
+                    parent.take_child_process(process_id).err(),
+                    Some(BrokerError::UnknownObject)
+                );
+                assert_eq!(
+                    parent.with_fd_target(IoTarget::PendingChild(process_id), |_| Ok::<
+                        _,
+                        BrokerError,
+                    >(
+                        ()
+                    )),
+                    Err(BrokerError::UnknownObject)
+                );
+                Ok::<_, BrokerError>(())
+            })
+            .unwrap();
+
+        assert_eq!(child.startup_result(), Some(Err(BrokerError::PeerClosed)));
+        assert!(child.is_released());
+        assert!(parent.state.lock().pending_children.is_empty());
+        drop(child);
+        assert!(
+            !broker
+                .pid_namespace
+                .id_allocator
+                .lock()
+                .is_allocated(process_id.0)
+        );
     }
 
     #[test]
@@ -6001,7 +6390,7 @@ mod tests {
             .unwrap();
         parent.complete_start().unwrap();
         let process_id = parent
-            .allocate_child_process(AllocateChildRequest::default())
+            .allocate_child_process(AllocateChildRequest::new(parent.initial_thread_id()))
             .unwrap()
             .process_id;
         parent
@@ -6015,7 +6404,7 @@ mod tests {
 
         let fs = Arc::downgrade(&child.file_service().unwrap());
         let second_id = parent
-            .allocate_child_process(AllocateChildRequest::default())
+            .allocate_child_process(AllocateChildRequest::new(parent.initial_thread_id()))
             .unwrap()
             .process_id;
         let second = broker.pid_namespace.registered_process(second_id).unwrap();
@@ -6061,7 +6450,7 @@ mod tests {
         parent.complete_start().unwrap();
         let (signals, sink) = open_signals(&parent);
         let process_id = parent
-            .allocate_child_process(AllocateChildRequest::default())
+            .allocate_child_process(AllocateChildRequest::new(parent.initial_thread_id()))
             .unwrap()
             .process_id;
         let changes = lifecycle.changes.load(Ordering::Relaxed);
@@ -6127,7 +6516,7 @@ mod tests {
         };
 
         let process_id = parent
-            .allocate_child_process(AllocateChildRequest::default())
+            .allocate_child_process(AllocateChildRequest::new(parent.initial_thread_id()))
             .unwrap()
             .process_id;
         assert_eq!(
@@ -6164,7 +6553,7 @@ mod tests {
         // A child cancelled or started without its connection drops it.
         for cancel in [true, false] {
             let process_id = parent
-                .allocate_child_process(AllocateChildRequest::default())
+                .allocate_child_process(AllocateChildRequest::new(parent.initial_thread_id()))
                 .unwrap()
                 .process_id;
             connect(process_id, 4).unwrap();
@@ -6212,7 +6601,7 @@ mod tests {
             .unwrap();
         parent.complete_start().unwrap();
         let process_id = parent
-            .allocate_child_process(AllocateChildRequest::default())
+            .allocate_child_process(AllocateChildRequest::new(parent.initial_thread_id()))
             .unwrap()
             .process_id;
         let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -6297,7 +6686,7 @@ mod tests {
                 .unwrap();
             parent.complete_start().unwrap();
             let child = parent
-                .allocate_child_process(AllocateChildRequest::default())
+                .allocate_child_process(AllocateChildRequest::new(parent.initial_thread_id()))
                 .unwrap()
                 .process_id;
             (parent, child)
@@ -6359,7 +6748,7 @@ mod tests {
             .unwrap();
         parent.complete_start().unwrap();
         let identity = parent
-            .allocate_child_process(AllocateChildRequest::default())
+            .allocate_child_process(AllocateChildRequest::new(parent.initial_thread_id()))
             .unwrap();
 
         parent.handle_owner_death();
@@ -6384,7 +6773,7 @@ mod tests {
             .unwrap();
         parent.complete_start().unwrap();
         let child_id = parent
-            .allocate_child_process(AllocateChildRequest::default())
+            .allocate_child_process(AllocateChildRequest::new(parent.initial_thread_id()))
             .unwrap()
             .process_id;
         let child = broker
@@ -6432,7 +6821,7 @@ mod tests {
 
         // A child that fails to start also releases them while its parent still holds it.
         let identity = parent
-            .allocate_child_process(AllocateChildRequest::default())
+            .allocate_child_process(AllocateChildRequest::new(parent.initial_thread_id()))
             .unwrap();
         parent
             .duplicate_object_references_to_child(identity.process_id, &[first], &sink)
@@ -6459,7 +6848,7 @@ mod tests {
         let first = broker
             .create_process(CallerCredential::Unauthenticated)
             .unwrap();
-        let thread = first.create_thread().unwrap();
+        let thread = first.create_thread(first.initial_thread_id()).unwrap();
         let second = broker
             .create_process(CallerCredential::Unauthenticated)
             .unwrap();
@@ -6481,7 +6870,9 @@ mod tests {
             .create_process(CallerCredential::Unauthenticated)
             .unwrap();
         parent.complete_start().unwrap();
-        let child = parent.create_child(parent.pid_namespace(), false).unwrap();
+        let child = parent
+            .create_test_child(parent.pid_namespace(), false)
+            .unwrap();
         let shutdowns = Arc::new(AtomicUsize::new(0));
         let shutdown_count = Arc::clone(&shutdowns);
         child.install_shutdown(Arc::new(move || {
@@ -6510,7 +6901,7 @@ mod tests {
         parent.handle_owner_death();
 
         assert!(matches!(
-            parent.create_child(parent.pid_namespace(), false),
+            parent.create_test_child(parent.pid_namespace(), false),
             Err(BrokerError::PeerClosed)
         ));
     }
@@ -6526,7 +6917,7 @@ mod tests {
             .create_process(CallerCredential::Unauthenticated)
             .unwrap();
         root.complete_start().unwrap();
-        let parent = root.create_child(root.pid_namespace(), false).unwrap();
+        let parent = root.create_test_child(root.pid_namespace(), false).unwrap();
         parent.complete_start().unwrap();
 
         let (locked_sender, locked_receiver) = std::sync::mpsc::sync_channel(0);
@@ -6631,7 +7022,7 @@ mod tests {
         let process = broker
             .create_process(CallerCredential::Unauthenticated)
             .unwrap();
-        let first = process.create_thread().unwrap();
+        let first = process.create_thread(process.initial_thread_id()).unwrap();
         let namespace = process.pid_namespace();
         let held = process.worker_key(namespace, first).unwrap();
         assert_eq!(process.worker_id(held, namespace), Some(first));
@@ -6639,7 +7030,10 @@ mod tests {
         process.exit_thread(first).unwrap();
         assert!(process.workers(namespace).is_empty());
 
-        assert_eq!(process.create_thread().unwrap(), first);
+        assert_eq!(
+            process.create_thread(process.initial_thread_id()).unwrap(),
+            first
+        );
         assert_eq!(process.worker_id(held, namespace), None);
     }
 
@@ -6656,7 +7050,7 @@ mod tests {
         let second = broker
             .create_process(CallerCredential::Unauthenticated)
             .unwrap();
-        let thread = first.create_thread().unwrap();
+        let thread = first.create_thread(first.initial_thread_id()).unwrap();
 
         assert_eq!(second.exit_thread(thread), Err(BrokerError::UnknownObject));
         assert_eq!(first.exit_thread(thread), Ok(()));
@@ -6674,7 +7068,7 @@ mod tests {
             .unwrap();
         root.complete_start().unwrap();
         let child = child_of(&root);
-        let thread = child.create_thread().unwrap();
+        let thread = child.create_thread(child.initial_thread_id()).unwrap();
 
         assert_eq!(
             root.thread_info(root.initial_thread_id()),
@@ -6706,7 +7100,7 @@ mod tests {
         // Threads of a process that exits without clean retirement end too,
         // though their IDs stay allocated.
         let child = child_of(&root);
-        let thread = child.create_thread().unwrap();
+        let thread = child.create_thread(child.initial_thread_id()).unwrap();
         child.complete_start().unwrap();
         child.retire(false);
         child.complete_exit(EXITED, CpuTime::default()).unwrap();
@@ -6727,10 +7121,13 @@ mod tests {
         let second = broker
             .create_process(CallerCredential::Unauthenticated)
             .unwrap();
-        let first_thread = first.create_thread().unwrap();
-        assert_eq!(first.create_thread(), Err(BrokerError::ResourceExhausted));
+        let first_thread = first.create_thread(first.initial_thread_id()).unwrap();
+        assert_eq!(
+            first.create_thread(first.initial_thread_id()),
+            Err(BrokerError::ResourceExhausted)
+        );
 
-        let second_thread = second.create_thread().unwrap();
+        let second_thread = second.create_thread(second.initial_thread_id()).unwrap();
         assert!(matches!(
             broker.create_process(CallerCredential::Unauthenticated),
             Err(BrokerError::ResourceExhausted)
@@ -6782,7 +7179,7 @@ mod tests {
             .create_process(CallerCredential::Unauthenticated)
             .unwrap();
         let process_id = process.id();
-        let thread_id = process.create_thread().unwrap();
+        let thread_id = process.create_thread(process.initial_thread_id()).unwrap();
         assert_eq!(broker.core.active_thread_count.load(Ordering::Relaxed), 2);
         let registered = broker
             .pid_namespace
@@ -6802,7 +7199,12 @@ mod tests {
             .create_process(CallerCredential::Unauthenticated)
             .unwrap();
         assert_eq!(replacement.id(), process_id);
-        assert_eq!(replacement.create_thread().unwrap(), thread_id);
+        assert_eq!(
+            replacement
+                .create_thread(replacement.initial_thread_id())
+                .unwrap(),
+            thread_id
+        );
     }
 
     #[test]
@@ -6818,7 +7220,7 @@ mod tests {
             .create_process(CallerCredential::Unauthenticated)
             .unwrap();
         let process_id = process.id();
-        let thread_id = process.create_thread().unwrap();
+        let thread_id = process.create_thread(process.initial_thread_id()).unwrap();
 
         drop(process);
         assert_eq!(broker.core.active_thread_count.load(Ordering::Relaxed), 2);
@@ -6827,7 +7229,7 @@ mod tests {
             .create_process(CallerCredential::Unauthenticated)
             .unwrap();
         assert_eq!(
-            replacement.create_thread(),
+            replacement.create_thread(replacement.initial_thread_id()),
             Err(BrokerError::ResourceExhausted)
         );
         // Their IDs are never reused.
@@ -6852,9 +7254,9 @@ mod tests {
             .create_process(CallerCredential::Unauthenticated)
             .unwrap();
         process.complete_start().unwrap();
-        let thread_id = process.create_thread().unwrap();
+        let thread_id = process.create_thread(process.initial_thread_id()).unwrap();
         let child_id = process
-            .allocate_child_process(AllocateChildRequest::default())
+            .allocate_child_process(AllocateChildRequest::new(process.initial_thread_id()))
             .unwrap()
             .process_id;
         let child = process.with_pending_child(child_id, Arc::clone).unwrap();
@@ -6880,8 +7282,12 @@ mod tests {
         let replacement = broker
             .create_process(CallerCredential::Unauthenticated)
             .unwrap();
-        replacement.create_thread().unwrap();
-        replacement.create_thread().unwrap();
+        replacement
+            .create_thread(replacement.initial_thread_id())
+            .unwrap();
+        replacement
+            .create_thread(replacement.initial_thread_id())
+            .unwrap();
         // Their IDs are never reused.
         let mut ids = broker.pid_namespace.id_allocator.lock();
         while let Ok(id) = ids.allocate() {
@@ -6901,8 +7307,10 @@ mod tests {
             .create_process(CallerCredential::Unauthenticated)
             .unwrap();
         parent.complete_start().unwrap();
-        let child = parent.create_child(parent.pid_namespace(), false).unwrap();
-        let thread_id = child.create_thread().unwrap();
+        let child = parent
+            .create_test_child(parent.pid_namespace(), false)
+            .unwrap();
+        let thread_id = child.create_thread(child.initial_thread_id()).unwrap();
         assert_eq!(broker.core.active_thread_count.load(Ordering::Relaxed), 3);
 
         parent.handle_owner_death();
@@ -6932,7 +7340,7 @@ mod tests {
             .create_process(CallerCredential::Unauthenticated)
             .unwrap();
         process.complete_start().unwrap();
-        process.create_thread().unwrap();
+        process.create_thread(process.initial_thread_id()).unwrap();
 
         process.complete_exit(EXITED, CpuTime::default()).unwrap();
         assert_eq!(broker.core.active_thread_count.load(Ordering::Relaxed), 0);
@@ -6943,7 +7351,9 @@ mod tests {
         let replacement = broker
             .create_process(CallerCredential::Unauthenticated)
             .unwrap();
-        replacement.create_thread().unwrap();
+        replacement
+            .create_thread(replacement.initial_thread_id())
+            .unwrap();
     }
 
     #[test]
@@ -8073,7 +8483,7 @@ mod tests {
 
         // A pending child that its creator cancels.
         let identity = root
-            .allocate_child_process(AllocateChildRequest::default())
+            .allocate_child_process(AllocateChildRequest::new(root.initial_thread_id()))
             .unwrap();
         let cancelled = root
             .with_pending_child(identity.process_id, Arc::clone)
@@ -8111,7 +8521,7 @@ mod tests {
         let identity = root
             .allocate_child_process(AllocateChildRequest {
                 new_pid_namespace: Some(PidNamespaceOptions::new(true, false)),
-                ..AllocateChildRequest::default()
+                ..AllocateChildRequest::new(root.initial_thread_id())
             })
             .unwrap();
         let first = root.take_child_process(identity.process_id).unwrap();
@@ -8200,7 +8610,7 @@ mod tests {
         let identity = root
             .allocate_child_process(AllocateChildRequest {
                 new_pid_namespace: Some(PidNamespaceOptions::default()),
-                ..AllocateChildRequest::default()
+                ..AllocateChildRequest::new(root.initial_thread_id())
             })
             .unwrap();
         let nested = root.take_child_process(identity.process_id).unwrap();

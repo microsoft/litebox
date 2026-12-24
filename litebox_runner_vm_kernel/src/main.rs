@@ -45,8 +45,10 @@ use alloc::vec::Vec;
 use core::panic::PanicInfo;
 use litebox_bootloader::Kernel;
 use litebox_broker_protocol::process::PidNamespaceOptions;
+use litebox_broker_protocol::security::RootSecurity;
 use litebox_broker_smoltcp::Ipv4Config;
 use litebox_broker_vm_kernel::{policy, share};
+use litebox_common_linux::root_security::{self, GuestFlavor, PosixDomains};
 use litebox_common_vm_abi::program::ExitStatus;
 use litebox_hal::{power, serial, serial_println};
 use litebox_platform_vm_kernel::VmKernel;
@@ -95,7 +97,10 @@ fn kernel_main(kernel: Kernel) -> ! {
     } else {
         PidNamespaceOptions::default()
     };
-    let runner_args = guest_user_args(&kernel);
+    let guest_ids = guest_ids(&kernel);
+    // Init's runner still takes the IDs too, until the shims read the broker's credential.
+    let runner_args = guest_user_args(guest_ids);
+    let root_security = guest_root_security(guest_ids, &guest_groups(&kernel));
     let pod_archive = kernel.boot_info.cmdline_value(init::POD_ARCHIVE_KEY) == Some("1");
     let network = devices.network();
     let ipv4 = payload
@@ -142,6 +147,7 @@ fn kernel_main(kernel: Kernel) -> ! {
         pid_namespace,
         wall_clock,
         events: devices,
+        root_security,
     });
     scheduler.start_broker(&broker);
     #[cfg(debug_assertions)]
@@ -176,35 +182,79 @@ fn kernel_main(kernel: Kernel) -> ! {
     power::exit(status == Ok(ExitStatus::Exited { code: 0 }))
 }
 
-/// The arguments of init's runner for the guest user that the command line gives, if any (see
+/// The POSIX user and group IDs of init that the command line gives, if any (see
 /// [`init::GUEST_UID_KEY`]).
 ///
 /// # Panics
 ///
 /// If the command line gives only one of the IDs, or one that is not a number below `u32::MAX`.
-fn guest_user_args(kernel: &Kernel) -> Vec<CString> {
+fn guest_ids(kernel: &Kernel) -> Option<(u32, u32)> {
     let id = |key: &str| {
         let value = kernel.boot_info.cmdline_value(key)?;
-        let id = value
-            .parse::<u32>()
-            .ok()
-            .filter(|&id| id != u32::MAX)
-            .unwrap_or_else(|| panic!("{key}={value}: not a valid ID"));
-        Some(id)
+        Some(parse_id(value).unwrap_or_else(|| panic!("{key}={value}: not a valid ID")))
     };
     match (id(init::GUEST_UID_KEY), id(init::GUEST_GID_KEY)) {
-        (Some(uid), Some(gid)) => [("--guest-uid", uid), ("--guest-gid", gid)]
-            .into_iter()
-            .flat_map(|(option, id)| [option.into(), id.to_string()])
-            .map(|arg| CString::new(arg).expect("an option or a number has no NUL"))
-            .collect(),
-        (None, None) => Vec::new(),
+        (Some(uid), Some(gid)) => Some((uid, gid)),
+        (None, None) => None,
         _ => panic!(
             "{} and {} go together",
             init::GUEST_UID_KEY,
             init::GUEST_GID_KEY
         ),
     }
+}
+
+/// The POSIX supplementary groups of init that the command line gives (see
+/// [`init::GUEST_GROUPS_KEY`]); none without the key or with an empty value.
+///
+/// # Panics
+///
+/// If a group is not a number below `u32::MAX`.
+fn guest_groups(kernel: &Kernel) -> Vec<u32> {
+    match kernel.boot_info.cmdline_value(init::GUEST_GROUPS_KEY) {
+        None | Some("") => Vec::new(),
+        Some(value) => value
+            .split(',')
+            .map(|group| {
+                parse_id(group).unwrap_or_else(|| {
+                    panic!(
+                        "{}={value}: {group:?} is not a valid ID",
+                        init::GUEST_GROUPS_KEY
+                    )
+                })
+            })
+            .collect(),
+    }
+}
+
+/// A POSIX ID: a decimal number below `u32::MAX`, which POSIX reserves.
+fn parse_id(value: &str) -> Option<u32> {
+    value.parse::<u32>().ok().filter(|&id| id != u32::MAX)
+}
+
+/// The arguments of init's runner for the guest IDs `ids`, if any.
+fn guest_user_args(ids: Option<(u32, u32)>) -> Vec<CString> {
+    let Some((uid, gid)) = ids else {
+        return Vec::new();
+    };
+    [("--guest-uid", uid), ("--guest-gid", gid)]
+        .into_iter()
+        .flat_map(|(option, id)| [option.into(), id.to_string()])
+        .map(|arg| CString::new(arg).expect("an option or a number has no NUL"))
+        .collect()
+}
+
+/// The security of init's process, a Linux guest's, which runs as `ids` (by default
+/// [`root_security::DEFAULT_UID`] and [`root_security::DEFAULT_GID`]) with the supplementary
+/// groups `groups`.
+///
+/// # Panics
+///
+/// If the security is invalid, e.g., with more than [`root_security::MAX_GROUPS`] distinct groups.
+fn guest_root_security(ids: Option<(u32, u32)>, groups: &[u32]) -> RootSecurity {
+    let (uid, gid) = ids.unwrap_or((root_security::DEFAULT_UID, root_security::DEFAULT_GID));
+    root_security::posix_root_security(GuestFlavor::Linux, PosixDomains::DEFAULT, uid, gid, groups)
+        .unwrap_or_else(|error| panic!("init's root security: {error}"))
 }
 
 /// Runs the OP-TEE tests of `payload` (see the crate's docs), and powers off.
@@ -231,6 +281,7 @@ fn run_optee(
         pid_namespace: PidNamespaceOptions::default(),
         wall_clock,
         events: devices,
+        root_security: root_security::default_posix_root_security(GuestFlavor::Linux),
     });
     scheduler.start_broker(&broker);
     let mut service = service::optee::Optee::new(
