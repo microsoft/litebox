@@ -1,12 +1,14 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+mod systemd;
+
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
 use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::path::{Component, Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec};
 use rustix::fs::{Mode, OFlags, openat};
@@ -14,7 +16,10 @@ use rustix::io::Errno;
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 
 use super::{STOP_TIMEOUT, StateDir, vm};
-use crate::spec::Plan;
+use crate::spec::{
+    Plan,
+    cgroup::{Cgroup, Target},
+};
 use crate::{Result, internal};
 
 const ROOT: &str = "/sys/fs/cgroup";
@@ -28,12 +33,21 @@ pub(super) fn check() -> io::Result<()> {
     Ok(())
 }
 
+fn record(state: &StateDir, path: &Path) -> io::Result<()> {
+    let ino = Path::new(ROOT).join(path).metadata()?.ino();
+    let daemon = state.daemon_dir();
+    let temporary = daemon.join("cgroup.new");
+    fs::write(&temporary, serde_json::to_vec(&(path, ino))?)?;
+    fs::rename(temporary, daemon.join("cgroup"))
+}
+
 pub(super) fn create(state: &StateDir, plan: &Plan, ram: Option<u64>) -> Result<Option<File>> {
     let Some(config) = &plan.cgroup else {
         return Ok(None);
     };
-    let files = &config.files;
-    let path = &config.path;
+    let Target::Path(path) = &config.target else {
+        return Ok(None);
+    };
     let dir = Path::new(ROOT).join(path);
     let parent = dir.parent().expect("a cgroup leaf");
     let failed = |err| internal(format!("cannot create cgroup {}: {err}", dir.display()));
@@ -41,22 +55,34 @@ pub(super) fn create(state: &StateDir, plan: &Plan, ram: Option<u64>) -> Result<
     fs::create_dir(&dir).map_err(failed)?;
 
     // A crash before publication can leave an empty leaf, not tasks.
-    let daemon = state.daemon_dir();
-    let temporary = daemon.join("cgroup.new");
-    dir.metadata()
-        .and_then(|meta| fs::write(&temporary, serde_json::to_vec(&(path, meta.ino()))?))
-        .and_then(|()| fs::rename(&temporary, daemon.join("cgroup")))
-        .map_err(|err| {
-            let _ = fs::remove_dir(&dir);
-            let _ = fs::remove_file(temporary);
-            failed(err)
-        })?;
+    record(state, path).map_err(|err| {
+        let _ = fs::remove_dir(&dir);
+        failed(err)
+    })?;
 
-    let controllers: HashSet<_> = files
+    apply(
+        Path::new(ROOT),
+        path,
+        config,
+        plan.resources.memory.and(ram),
+    )?;
+    OpenOptions::new()
+        .write(true)
+        .open(dir.join("cgroup.procs"))
+        .map(Some)
+        .map_err(failed)
+}
+
+fn apply(root: &Path, path: &Path, config: &Cgroup, limited_ram: Option<u64>) -> Result<()> {
+    let dir = root.join(path);
+    let parent = dir.parent().expect("a cgroup leaf");
+    let failed = |err| internal(format!("cannot configure cgroup {}: {err}", dir.display()));
+    let controllers: HashSet<_> = config
+        .files
         .iter()
         .filter_map(|(name, _)| name.split('.').next())
         .collect();
-    let mut ancestor = PathBuf::from(ROOT);
+    let mut ancestor = root.to_owned();
     for name in path {
         // Another Create may have made this parent without enabling our controllers.
         if !controllers.is_empty()
@@ -87,9 +113,9 @@ pub(super) fn create(state: &StateDir, plan: &Plan, ram: Option<u64>) -> Result<
             fs::write(kind, "threaded").map_err(failed)?;
         }
     }
-    let vm_max = ram.map(|mib| ((mib + vm::VMM_OVERHEAD_MIB) << 20).to_string());
-    for (name, value) in files {
-        let value = if name == "memory.max" && plan.resources.memory.is_some() {
+    let vm_max = limited_ram.map(|mib| ((mib + vm::VMM_OVERHEAD_MIB) << 20).to_string());
+    for (name, value) in &config.files {
+        let value = if name == "memory.max" {
             vm_max.as_ref().unwrap_or(value)
         } else {
             value
@@ -120,11 +146,82 @@ pub(super) fn create(state: &StateDir, plan: &Plan, ram: Option<u64>) -> Result<
             )));
         }
     }
-    OpenOptions::new()
-        .write(true)
-        .open(dir.join("cgroup.procs"))
-        .map(Some)
-        .map_err(failed)
+    Ok(())
+}
+
+pub(super) fn start_scope(state: &StateDir, plan: &Plan, ram: Option<u64>, pid: u32) -> Result<()> {
+    let Some(
+        config @ Cgroup {
+            target: Target::Scope { slice, unit },
+            ..
+        },
+    ) = &plan.cgroup
+    else {
+        return Err(internal("missing systemd scope"));
+    };
+    let failed = |err| {
+        internal(format!(
+            "cannot start systemd scope {unit} in {slice}: {err}"
+        ))
+    };
+    systemd::start(unit, slice, pid).map_err(failed)?;
+    // Not from the names, which systemd escapes.
+    let membership = fs::read_to_string(format!("/proc/{pid}/cgroup")).map_err(failed)?;
+    let scope = membership
+        .lines()
+        .find_map(|line| line.strip_prefix("0::/"))
+        .map(Path::new)
+        .filter(|path| path.components().all(|c| matches!(c, Component::Normal(_))))
+        .ok_or_else(|| internal(format!("guardian {pid} is in {membership:?}")))?;
+    // systemd can reapply its own settings to the scope, but not to the delegated subtree.
+    let root = Path::new(ROOT).join(scope);
+    let leaf = root.join("pod");
+    fs::create_dir(&leaf).map_err(failed)?;
+    record(state, &scope.join("pod")).map_err(failed)?;
+    fs::write(leaf.join("cgroup.procs"), pid.to_string()).map_err(failed)?;
+    apply(
+        &root,
+        Path::new("pod"),
+        config,
+        plan.resources.memory.and(ram),
+    )?;
+    let properties = relative(&leaf, config)?;
+    if !properties.is_empty() {
+        systemd::set(unit, &properties).map_err(failed)?;
+    }
+    Ok(())
+}
+
+/// The scope's properties for the settings that only count among siblings, which `leaf` lacks, as
+/// the kernel parsed them.
+fn relative(leaf: &Path, config: &Cgroup) -> Result<Vec<(&'static str, u64)>> {
+    let mut properties = Vec::new();
+    for (name, _) in &config.files {
+        let (property, file) = match name.as_str() {
+            "cpu.weight" | "cpu.weight.nice" => ("CPUWeight", "cpu.weight"),
+            "cpu.idle" => ("CPUWeight", "cpu.idle"),
+            "memory.low" => ("MemoryLow", "memory.low"),
+            "memory.min" => ("MemoryMin", "memory.min"),
+            "io.weight" => ("IOWeight", "io.weight"),
+            _ => continue,
+        };
+        let content = fs::read_to_string(leaf.join(file))
+            .map_err(|err| internal(format!("cannot read {file}: {err}")))?;
+        let value = content.trim();
+        let value = match (file, value) {
+            // systemd's weight for idle is 0.
+            ("cpu.idle", "1") => 0,
+            ("cpu.idle", _) => continue,
+            (_, "max") => u64::MAX,
+            _ => value
+                .strip_prefix("default ")
+                .unwrap_or(value)
+                .parse()
+                .map_err(|err| internal(format!("{file} is {value:?}: {err}")))?,
+        };
+        properties.push((property, value));
+    }
+    Ok(properties)
 }
 
 impl StateDir {
@@ -144,7 +241,15 @@ impl StateDir {
         {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        destroy(&Path::new(ROOT).join(path), ino)?;
+        let dir = Path::new(ROOT).join(path);
+        if let Err(err) = destroy(&dir, ino) {
+            // systemd removes an emptied scope's leaf, perhaps meanwhile.
+            match dir.metadata() {
+                Ok(meta) if meta.ino() != ino => (),
+                Err(gone) if gone.kind() == io::ErrorKind::NotFound => (),
+                _ => return Err(err),
+            }
+        }
         fs::remove_file(record)
     }
 }
@@ -229,8 +334,9 @@ fn destroy(dir: &Path, ino: u64) -> io::Result<()> {
         // A fork can keep `populated` set across the parent's exit. Rescan on that exit too.
         let mut fds = vec![PollFd::new(&events, PollFlags::PRI)];
         fds.extend(pinned.iter().map(|(_, fd)| PollFd::new(fd, PollFlags::IN)));
-        let left = Timespec::try_from(deadline.saturating_duration_since(Instant::now())).ok();
-        match rustix::event::poll(&mut fds, left.as_ref()) {
+        // The kernel delays frequent notifications, and drops them if systemd removes the leaf.
+        let recheck = Timespec::try_from(Duration::from_millis(20)).expect("in range");
+        match rustix::event::poll(&mut fds, Some(&recheck)) {
             Ok(_) | Err(Errno::INTR) => (),
             Err(err) => return Err(err.into()),
         }
