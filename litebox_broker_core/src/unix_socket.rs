@@ -1975,6 +1975,9 @@ impl Socket {
         if self.publish_requests.fetch_add(1, Ordering::SeqCst) != 0 {
             return;
         }
+        // TODO: under sustained concurrent publications the delivering caller
+        // keeps repeating deliveries for others and may not return for a long
+        // time; bound this with a hand-off that still delivers the last state.
         loop {
             let requests = self.publish_requests.load(Ordering::SeqCst);
             self.watchers.lock().publish(self.readiness());
