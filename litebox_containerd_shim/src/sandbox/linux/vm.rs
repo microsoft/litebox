@@ -105,9 +105,9 @@ pub fn check(vmm: Vmm, plan: &Plan) -> Result<()> {
             )));
         }
     }
-    if plan.interception != crate::spec::Interception::default() {
+    if plan.interception.inbound.is_some() {
         return Err(unsupported(
-            "the VM backend intercepts no connections yet (io.litebox.intercept.*)",
+            "the VM backend does not support inbound interception yet",
         ));
     }
     Ok(())
@@ -199,13 +199,18 @@ pub fn guardian_arguments(
         )));
     }
     let runner = program("LITEBOX_VM_RUNNER", RUNNER);
-    let mut policy = policy(&plan.egress, &plan.publish, &plan.ingress);
+    let mut policy = policy(plan);
     let network = match attachment {
         Some(link) => {
             policy.push_str("publish tcp *\npublish udp *\n");
             NetworkDevice::Tap(link)
         }
-        None if policy.is_empty() => NetworkDevice::None,
+        None if plan.publish.is_empty()
+            && plan.egress == Egress::default()
+            && plan.ingress == Ingress::default() =>
+        {
+            NetworkDevice::None
+        }
         None => NetworkDevice::Nat(&plan.publish),
     };
     let kernel_binds = if binds.is_empty() {
@@ -255,23 +260,25 @@ pub fn guardian_arguments(
     Ok(vm.memory_mib)
 }
 
-/// The payload's `policy` (see `litebox_broker_vm_kernel`'s docs): `egress`'s rules, the guest
-/// ports of `publish`, and `ingress`'s sources, a line each.
-fn policy(egress: &Egress, publish: &[Publish], ingress: &Ingress) -> String {
+/// The payload's `policy` (see `litebox_broker_vm_kernel`'s docs), one rule per line.
+fn policy(plan: &Plan) -> String {
     let mut policy = String::new();
-    for (protocol, destinations) in [("tcp", &egress.tcp), ("udp", &egress.udp)] {
+    for (protocol, destinations) in [("tcp", &plan.egress.tcp), ("udp", &plan.egress.udp)] {
         for destination in destinations {
             writeln!(policy, "egress {protocol} {destination}").expect("a `String` takes it");
         }
     }
-    for rule in publish {
+    for rule in &plan.publish {
         let (protocol, port) = (rule.protocol, rule.guest_port);
         writeln!(policy, "publish {protocol} {port}").expect("a `String` takes it");
     }
-    for (protocol, sources) in [("tcp", &ingress.tcp), ("udp", &ingress.udp)] {
+    for (protocol, sources) in [("tcp", &plan.ingress.tcp), ("udp", &plan.ingress.udp)] {
         for source in sources {
             writeln!(policy, "ingress {protocol} {source}").expect("a `String` takes it");
         }
+    }
+    if let Some(port) = plan.interception.outbound {
+        writeln!(policy, "intercept outbound {port}").expect("a `String` takes it");
     }
     policy
 }
@@ -504,14 +511,15 @@ mod tests {
                 "io.litebox.egress.udp": "10.0.2.3/32:53",
                 "io.litebox.publish.udp": "5353:53",
                 "io.litebox.ingress.udp": "10.0.0.0/8",
+                "io.litebox.intercept.outbound": "15001",
             },
         }))
         .unwrap();
         let plan = crate::spec::plan(&spec).unwrap();
         assert_eq!(
-            policy(&plan.egress, &plan.publish, &plan.ingress),
+            policy(&plan),
             "egress tcp 10.1.0.0/16:80-81\negress tcp 0.0.0.0/0:443\negress udp 10.0.2.3/32:53\n\
-             publish udp 53\ningress udp 10.0.0.0/8\n"
+             publish udp 53\ningress udp 10.0.0.0/8\nintercept outbound 15001\n"
         );
     }
 }

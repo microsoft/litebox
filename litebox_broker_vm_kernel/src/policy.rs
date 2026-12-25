@@ -18,8 +18,7 @@ use litebox_broker_smoltcp::{Publishing, Served};
 /// Why [`parse`] rejected a `policy`.
 #[derive(Debug)]
 pub enum PolicyError {
-    /// Line `line` (from 1) is not `egress`, `publish` or `ingress`, `tcp` or
-    /// `udp`, and a value.
+    /// Line `line` (from 1) is not a valid policy rule.
     Line { line: usize },
     /// The value on line `line`, `value`, is not its rule's `form`.
     Value {
@@ -38,10 +37,7 @@ pub enum PolicyError {
 impl fmt::Display for PolicyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Line { line } => write!(
-                f,
-                "line {line} is not `egress`, `publish` or `ingress`, `tcp` or `udp`, and a value"
-            ),
+            Self::Line { line } => write!(f, "invalid network policy rule on line {line}"),
             Self::Value {
                 line,
                 value,
@@ -60,6 +56,8 @@ impl core::error::Error for PolicyError {}
 pub struct Policy {
     /// The guest network, and the `egress` destinations.
     pub sockets: SocketPolicy,
+    /// The outbound TCP proxy's loopback port, if configured.
+    pub outbound_interception: Option<u16>,
     /// The `publish` ports, and their `ingress` sources.
     pub publishing: Publishing,
 }
@@ -69,6 +67,7 @@ impl Default for Policy {
     fn default() -> Self {
         Self {
             sockets: SocketPolicy::guest_network(),
+            outbound_interception: None,
             publishing: Publishing::default(),
         }
     }
@@ -82,6 +81,7 @@ impl Default for Policy {
 pub fn parse(policy: &[u8]) -> Result<Policy, PolicyError> {
     let (mut tcp, mut udp) = (Vec::new(), Vec::new());
     let mut publishing = Publishing::default();
+    let mut outbound = None;
     for (index, text) in policy.split(|&byte| byte == b'\n').enumerate() {
         let line = index + 1;
         if text.is_empty() {
@@ -95,11 +95,6 @@ pub fn parse(policy: &[u8]) -> Result<Policy, PolicyError> {
         else {
             return Err(PolicyError::Line { line });
         };
-        let tcp_rule = match protocol {
-            "tcp" => true,
-            "udp" => false,
-            _ => return Err(PolicyError::Line { line }),
-        };
         let invalid = |form| {
             move |reason| PolicyError::Value {
                 line,
@@ -107,6 +102,15 @@ pub fn parse(policy: &[u8]) -> Result<Policy, PolicyError> {
                 form,
                 reason,
             }
+        };
+        if kind == "intercept" && protocol == "outbound" && outbound.is_none() {
+            outbound = Some(parse_port(value).map_err(invalid("PORT"))?);
+            continue;
+        }
+        let tcp_rule = match protocol {
+            "tcp" => true,
+            "udp" => false,
+            _ => return Err(PolicyError::Line { line }),
         };
         match kind {
             "egress" => {
@@ -153,6 +157,7 @@ pub fn parse(policy: &[u8]) -> Result<Policy, PolicyError> {
         })?;
     Ok(Policy {
         sockets,
+        outbound_interception: outbound,
         publishing,
     })
 }
@@ -283,6 +288,8 @@ mod tests {
             policy.udp_destination_rules(),
             Some(&[rule([10, 0, 2, 1], 32, 53, 53)][..])
         );
+        let intercepted = parse(b"intercept outbound 15001").unwrap();
+        assert_eq!(intercepted.sockets, SocketPolicy::guest_network());
     }
 
     #[test]
@@ -304,6 +311,7 @@ mod tests {
             (b"egress tcp 10.0.2.100/32:7 extra", 1),
             (b"\negress tcp \xff", 2),
             (b"publish icmp 80", 1),
+            (b"intercept outbound 15001\nintercept outbound 15002", 2),
         ] {
             assert!(
                 matches!(parse(policy), Err(PolicyError::Line { line }) if line == bad),

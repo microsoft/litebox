@@ -151,6 +151,7 @@ pub(super) struct Queued {
     pub(super) process: Option<ProcessKey>,
     /// The destination it connected to: the accepted socket's address.
     local: SocketAddrV4,
+    original_destination: Option<SocketAddrV4>,
     lease: GuestSourceLease,
 }
 
@@ -889,6 +890,7 @@ pub(super) struct Accepted {
     pub(super) id: u64,
     pub(super) snapshot: Arc<AtomicU32>,
     pub(super) local_address: SocketAddrV4,
+    pub(super) original_destination: Option<SocketAddrV4>,
     pub(super) guest_source_lease: GuestSourceLease,
 }
 
@@ -907,6 +909,7 @@ impl Stack {
         id: u64,
         address: SocketAddrV4,
         lease: Option<GuestSourceLease>,
+        original_destination: Option<SocketAddrV4>,
     ) -> Result<SocketConnectionStatus, PlatformConnectError> {
         let unchanged = PlatformConnectError::PeerUnchanged(BrokerError::Internal);
         let process = self.entries.get(&id).ok_or(unchanged)?.process;
@@ -924,14 +927,15 @@ impl Stack {
                 return Ok(tcp.status);
             }
         };
+        // The source lease follows the original route, not the proxy's loopback address.
         let source = binding
-            .source_address_for_destination(destination)
+            .source_address_for_destination(original_destination.unwrap_or(destination))
             .ok_or(unchanged)?;
         let result = if self.ipv4.guest().is_internal(destination) {
             let lease = lease
                 .filter(|lease| lease.source_address() == source)
                 .ok_or(unchanged)?;
-            self.connect_internal(process, destination, lease)?
+            self.connect_internal(process, destination, lease, original_destination)?
         } else {
             drop(lease);
             self.connect_external(id, source, destination)?
@@ -960,6 +964,7 @@ impl Stack {
         process: ProcessKey,
         destination: SocketAddrV4,
         lease: GuestSourceLease,
+        original_destination: Option<SocketAddrV4>,
     ) -> Result<Result<Phase, SocketError>, PlatformConnectError> {
         // Until accepted, the connection is the connecting process's: the
         // listener's side of it costs a socket.
@@ -993,6 +998,7 @@ impl Stack {
             pending: Pending::Guest(pair),
             process: Some(process),
             local: destination,
+            original_destination,
             lease,
         });
         Ok(Ok(Phase::Internal(pair, 0)))
@@ -1159,6 +1165,7 @@ impl Stack {
                             },
                             process: None,
                             local,
+                            original_destination: None,
                             lease: GuestSourceLease::external(client),
                         });
                         count += 1;
@@ -1255,6 +1262,7 @@ impl Stack {
             id,
             snapshot,
             local_address: queued.local,
+            original_destination: queued.original_destination,
             guest_source_lease: queued.lease,
         }))
     }

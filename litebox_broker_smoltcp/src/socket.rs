@@ -143,7 +143,7 @@ impl PlatformSocket for SmoltcpSocket {
                     }),
                     local_address: accepted.local_address,
                     guest_source_lease: accepted.guest_source_lease,
-                    original_destination: None,
+                    original_destination: accepted.original_destination,
                 })
             }
             SocketOutcome::Failed(error) => SocketOutcome::Failed(error),
@@ -155,16 +155,14 @@ impl PlatformSocket for SmoltcpSocket {
         address: SocketAddrV4,
         guest_source_lease: Option<GuestSourceLease>,
         _egress: SocketEgressVerdict,
-        // TODO: pick the source for it and keep it with the connection, should the VM kernel's
-        // broker intercept connections; it never sets the interception port.
-        _original_destination: Option<SocketAddrV4>,
+        original_destination: Option<SocketAddrV4>,
     ) -> Result<SocketConnectionStatus, PlatformConnectError> {
         self.run(|stack| {
             let unchanged = PlatformConnectError::PeerUnchanged(BrokerError::Internal);
             if let Kind::Udp(_) = stack.parts(self.id).map_err(|_| unchanged)?.0 {
                 return stack.connect_udp(self.id, address);
             }
-            stack.connect_tcp(self.id, address, guest_source_lease)
+            stack.connect_tcp(self.id, address, guest_source_lease, original_destination)
         })
     }
 

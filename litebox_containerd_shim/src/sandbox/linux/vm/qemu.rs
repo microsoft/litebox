@@ -5,9 +5,9 @@
 //! guardian's, bridges its vsock device. QEMU is `qemu-system-x86_64` unless `LITEBOX_QEMU` names
 //! it; the daemon is next to this executable unless `LITEBOX_VHOST_DEVICE_VSOCK` names it.
 //!
-//! Without a pod TAP, a nonempty `policy` enables QEMU's user network, which NATs sockets as far as
-//! the egress rules let them (see [`Egress`](crate::spec::Egress)), and forwards the published
-//! ports (`hostfwd`). QEMU's NAT keeps
+//! Without a pod TAP, egress or ingress rules or published ports enable QEMU's user network.
+//! It NATs sockets as far as the egress rules let them (see [`Egress`](crate::spec::Egress))
+//! and forwards the published ports (`hostfwd`). QEMU's NAT keeps
 //! one destination per guest UDP port, the last: an unconnected UDP socket that sends to 10.0.2.1
 //! or 10.0.2.3 and to other destinations may lose the replies of those it sent to earlier. It
 //! reports no ICMP errors: a connected guest UDP socket gets no `ECONNREFUSED`, and a datagram that

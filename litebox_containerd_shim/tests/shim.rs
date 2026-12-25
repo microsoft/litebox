@@ -3182,6 +3182,7 @@ fn a_container_with_a_small_memory_limit_runs(backend: Backend) {
 fn qemu_takes_the_cpu_quota_and_prefers_kvm() {
     let mut shim = Shim::launch(Backend::Vm, &process(&["guest", "exit", "0"]));
     shim.configure(|spec| {
+        spec["annotations"] = serde_json::json!({"io.litebox.intercept.outbound": "15001"});
         spec["linux"]["resources"] = serde_json::json!({
             "cpu": {"quota": 50_000, "period": 200_000},
             "unified": {"cpu.max": "200000 100000"}
@@ -3199,7 +3200,7 @@ fn qemu_takes_the_cpu_quota_and_prefers_kvm() {
     assert_eq!(option(b"-smp").as_deref(), Some(&*2.min(host).to_string()));
     let accel: &[&[u8]] = &[b"-accel", b"kvm", b"-accel", b"tcg"];
     assert!(args.windows(4).any(|window| window == accel), "{args:?}");
-    // Without egress rules, no network device.
+    // Interception alone needs no network device.
     assert_eq!(option(b"-netdev"), None, "{args:?}");
     assert_eq!(shim.start("").unwrap(), qemu);
     assert_eq!(shim.wait(""), 0);

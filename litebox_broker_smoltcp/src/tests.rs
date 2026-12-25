@@ -32,7 +32,7 @@ use litebox_broker_protocol::fs::FileOpenFlags;
 use litebox_broker_protocol::socket::{
     AddressFamily, CreateSocketRequest, IpProtocol, Ipv4Address, MAX_UDP_DATAGRAM_SIZE, Port,
     ReceiveFlags, ReceiveFromFlags, SendFlags, ShutdownMode, SocketConnectionStatus, SocketError,
-    SocketOutcome, SocketType,
+    SocketOptionName, SocketOptionValue, SocketOutcome, SocketType,
 };
 use litebox_platform::buffer::Fault;
 use smoltcp::iface::{Config, Interface, SocketSet};
@@ -374,6 +374,23 @@ impl Test {
         ipv4: Ipv4Config,
         policy: &SocketPolicy,
     ) -> Self {
+        Self::with_policy(
+            link,
+            limits,
+            publishing,
+            ipv4,
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
+                .with_socket_policy(*policy),
+        )
+    }
+
+    fn with_policy(
+        link: Option<&'static dyn Network>,
+        limits: &BrokerCoreLimits,
+        publishing: Publishing,
+        ipv4: Ipv4Config,
+        policy: PolicyEngine,
+    ) -> Self {
         let clock = Arc::new(ManualTimerProvider::default());
         // Not at the clock's origin.
         clock.advance(Duration::from_secs(1));
@@ -386,13 +403,10 @@ impl Test {
             ipv4,
             random,
         ));
-        let broker = TestBrokerBuilder::new(
-            PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
-                .with_socket_policy(*policy),
-        )
-        .with_socket_provider(provider.clone())
-        .build()
-        .unwrap();
+        let broker = TestBrokerBuilder::new(policy)
+            .with_socket_provider(provider.clone())
+            .build()
+            .unwrap();
         Self {
             clock,
             provider,
@@ -423,6 +437,19 @@ impl Test {
             self.sink.clone(),
         )
         .unwrap()
+    }
+
+    fn accept(
+        &self,
+        process: &BrokerProcess,
+        listener: ObjectHandle,
+    ) -> core_socket::AcceptedBrokerSocket {
+        let Ok(SocketOutcome::Completed(client)) =
+            core_socket::accept(process, listener, FileOpenFlags::NONE, self.sink.clone())
+        else {
+            panic!("accept failed")
+        };
+        client
     }
 
     /// The last readiness published for `handle`.
@@ -489,11 +516,7 @@ fn pair(test: &Test, destination: [u8; 4]) -> Pair {
         Ok(SocketOutcome::Completed(SocketConnectionStatus::Connected))
     );
     assert_eq!(test.published(listener), Some(ReadinessFlags::READ));
-    let SocketOutcome::Completed(accepted) =
-        core_socket::accept(&server, listener, FileOpenFlags::NONE, test.sink.clone()).unwrap()
-    else {
-        panic!("accept failed");
-    };
+    let accepted = test.accept(&server, listener);
     let local = core_socket::status(&client, connector)
         .unwrap()
         .local_address
@@ -600,6 +623,53 @@ fn guest_tcp_connections_carry_data_and_half_close() {
         pair.server.close_object_reference(pair.listener).unwrap();
         test.provider.poll();
     }
+}
+
+#[test]
+fn a_diverted_connection_keeps_its_route_and_destination_without_granting_egress() {
+    let proxy = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 15001);
+    let test = Test::with_policy(
+        None,
+        &BrokerCoreLimits::DEFAULT,
+        Publishing::default(),
+        Ipv4Config::default(),
+        PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
+            .with_socket_policy(SocketPolicy::guest_network())
+            .with_tcp_interception_port(Some(proxy.port())),
+    );
+    let (server, listener) = listener(&test, proxy, 4);
+    let mut other = test.broker.clone();
+    other.fs = Arc::new(litebox_broker_core::fs::UnsupportedFileService);
+    let app = other
+        .create_process(CallerCredential::Unauthenticated)
+        .unwrap();
+    let client = test.socket(&app, SocketType::Stream);
+    let outside = address([192, 0, 2, 1], 80);
+    assert_eq!(
+        core_socket::connect(&app, client, outside),
+        Ok(SocketOutcome::Completed(SocketConnectionStatus::Connected))
+    );
+    assert_eq!(core_socket::get_name(&app, client, true), Ok(Some(outside)));
+    let accepted = test.accept(&server, listener);
+    assert_eq!(accepted.local_address, proxy);
+    assert_eq!(*accepted.remote_address.ip(), GUEST_IPV4_ADDRESS);
+    assert_eq!(
+        core_socket::get_name(&app, client, false),
+        Ok(Some(accepted.remote_address))
+    );
+    assert_eq!(
+        core_socket::get_option(
+            &server,
+            accepted.handle,
+            SocketOptionName::OriginalDestination
+        ),
+        Ok(SocketOptionValue::OriginalDestination(Some(outside)))
+    );
+    let upstream = test.socket(&server, SocketType::Stream);
+    assert_eq!(
+        core_socket::connect(&server, upstream, outside),
+        Ok(SocketOutcome::Failed(SocketError::PolicyDenied))
+    );
 }
 
 #[test]
