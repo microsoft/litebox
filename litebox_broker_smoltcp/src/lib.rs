@@ -95,6 +95,18 @@ impl Served {
     }
 }
 
+/// A TCP sidecar that accepts external clients of other published listeners.
+/// When the proxy stops listening, even queued clients go directly to the application.
+/// Peer ports are preserved, so two connections can appear identical to the proxy
+/// except for `SO_ORIGINAL_DST`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InboundInterception {
+    /// The proxy must listen at this port on the guest IP or wildcard address.
+    pub port: u16,
+    /// Ports whose listeners keep accepting their own clients.
+    pub excluded_ports: Vec<u16>,
+}
+
 /// Ingress rules use guest ports and source addresses as seen by the network
 /// device, after any forwarding by the VMM. Loopback sockets stay private.
 #[derive(Clone, Debug, Default)]
@@ -103,6 +115,8 @@ pub struct Publishing {
     pub udp: Served,
     pub tcp_sources: Vec<litebox_broker_core::Ipv4Cidr>,
     pub udp_sources: Vec<litebox_broker_core::Ipv4Cidr>,
+    /// Divert admitted TCP clients only; this does not publish ports or grant ingress.
+    pub inbound_interception: Option<InboundInterception>,
 }
 
 fn admits(sources: &[litebox_broker_core::Ipv4Cidr], address: SocketAddrV4) -> bool {
@@ -454,6 +468,8 @@ struct Publication {
 /// What a run learned, for `Tcp::update` and `Udp::readiness`.
 struct Run<'a> {
     now: Duration,
+    /// Present only while the proxy listens.
+    inbound_interception: Option<&'a InboundInterception>,
     /// The connections smoltcp timed out.
     timed_out: &'a [SocketHandle],
     /// The connections TCP segments came for, sorted.
@@ -480,6 +496,8 @@ struct Stack {
     sockets: Sockets,
     entries: BTreeMap<u64, Entry>,
     next_id: u64,
+    /// First listener to try on the inbound proxy's next accept.
+    next_inbound: u64,
     max_sockets: usize,
     max_sockets_per_process: usize,
     closing: Vec<Closing>,
@@ -560,6 +578,7 @@ impl Stack {
             ethernet,
             entries: BTreeMap::new(),
             next_id: 0,
+            next_inbound: 0,
             max_sockets,
             max_sockets_per_process,
             closing: Vec::new(),
@@ -647,15 +666,18 @@ impl Stack {
             .map_or_default(|(_, device)| core::mem::take(&mut device.heard));
         heard.sort_unstable();
         heard.dedup();
+        let proxy = self.inbound_proxy();
+        let ready_proxy = proxy.filter(|&id| self.next_proxy_client(id).is_some());
         let run = Run {
             now,
+            inbound_interception: proxy.and(self.publishing.inbound_interception.as_ref()),
             timed_out: &self.timed_out,
             heard: &heard,
             sent_udp: &sent_udp,
             room: self.sockets.room(),
         };
-        for entry in self.entries.values_mut() {
-            let (flags, republish) = match &mut entry.kind {
+        for (&id, entry) in &mut self.entries {
+            let (mut flags, republish) = match &mut entry.kind {
                 Kind::Tcp(tcp) => tcp.update(&mut self.sockets, &run),
                 Kind::Udp(udp) => {
                     let flags = udp.readiness(&mut self.sockets, &run);
@@ -663,6 +685,9 @@ impl Stack {
                     (flags, false)
                 }
             };
+            if ready_proxy == Some(id) {
+                flags = flags | ReadinessFlags::READ;
+            }
             entry.update(flags, republish, &mut self.publications);
         }
     }

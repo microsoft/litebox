@@ -781,12 +781,16 @@ impl Inner {
             ));
         }
         if plan.interception.inbound.is_some()
-            && (network_mode != NetworkMode::Host || cfg!(not(target_os = "linux")))
+            && (network_mode == NetworkMode::Isolated || cfg!(not(target_os = "linux")))
         {
-            return Err(unsupported(
-                "inbound interception (io.litebox.intercept.inbound) needs a network namespace of \
-                 the container's own on Linux",
-            ));
+            let requirement = match self.backend {
+                Backend::Userland => "a network namespace of the container's own on Linux",
+                #[cfg(target_os = "linux")]
+                Backend::Vm(_) => "a CRI pod with its own network namespace joined by path",
+            };
+            return Err(unsupported(format!(
+                "inbound interception (io.litebox.intercept.inbound) needs {requirement}"
+            )));
         }
         #[cfg(target_os = "linux")]
         {

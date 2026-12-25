@@ -70,6 +70,12 @@
 //! - `intercept outbound PORT` diverts non-loopback TCP connections from other mount views
 //!   while the proxy listens on loopback at `PORT`. Otherwise `egress` applies directly.
 //!   The proxy's own connections always follow `egress`.
+//! - `intercept inbound PORT` diverts admitted external TCP clients of other published ports
+//!   while the proxy listens on the guest IP or wildcard at `PORT`. Subsequent
+//!   `intercept exclude PORT` rules bypass the proxy for those destination ports.
+//!
+//! Both directions fail open when the proxy isn't listening. Interception alone cannot
+//! enforce mutual TLS or authorization.
 //!
 //! Empty lines are ignored; others are rejected.
 //!

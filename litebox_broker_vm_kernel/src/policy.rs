@@ -13,7 +13,7 @@ use litebox_broker_core::{
     SocketPolicyError,
 };
 use litebox_broker_protocol::socket::{Ipv4Address, Port};
-use litebox_broker_smoltcp::{Publishing, Served};
+use litebox_broker_smoltcp::{InboundInterception, Publishing, Served};
 
 /// Why [`parse`] rejected a `policy`.
 #[derive(Debug)]
@@ -103,8 +103,24 @@ pub fn parse(policy: &[u8]) -> Result<Policy, PolicyError> {
                 reason,
             }
         };
-        if kind == "intercept" && protocol == "outbound" && outbound.is_none() {
-            outbound = Some(parse_port(value).map_err(invalid("PORT"))?);
+        if kind == "intercept" {
+            let port = parse_port(value).map_err(invalid("PORT"))?;
+            match protocol {
+                "outbound" if outbound.is_none() => outbound = Some(port),
+                "inbound" if publishing.inbound_interception.is_none() => {
+                    publishing.inbound_interception = Some(InboundInterception {
+                        port,
+                        excluded_ports: Vec::new(),
+                    });
+                }
+                "exclude" => publishing
+                    .inbound_interception
+                    .as_mut()
+                    .ok_or(PolicyError::Line { line })?
+                    .excluded_ports
+                    .push(port),
+                _ => return Err(PolicyError::Line { line }),
+            }
             continue;
         }
         let tcp_rule = match protocol {
@@ -213,7 +229,7 @@ fn parse_destination(value: &str) -> Result<DestinationRule, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PolicyError, parse, parse_destination};
+    use super::{InboundInterception, PolicyError, parse, parse_destination};
     use alloc::string::ToString as _;
     use litebox_broker_core::{
         CallerCredential, DestinationPortRange, DestinationRule, Ipv4Cidr, MAX_DESTINATION_RULES,
@@ -288,8 +304,22 @@ mod tests {
             policy.udp_destination_rules(),
             Some(&[rule([10, 0, 2, 1], 32, 53, 53)][..])
         );
-        let intercepted = parse(b"intercept outbound 15001").unwrap();
-        assert_eq!(intercepted.sockets, SocketPolicy::guest_network());
+    }
+
+    #[test]
+    fn interception_does_not_grant_network_access() {
+        let policy =
+            parse(b"intercept outbound 15001\nintercept inbound 15006\nintercept exclude 8080\n")
+                .unwrap();
+        assert_eq!(policy.publishing.tcp_sources, []);
+        assert_eq!(
+            policy.publishing.inbound_interception,
+            Some(InboundInterception {
+                port: 15006,
+                excluded_ports: alloc::vec![8080],
+            })
+        );
+        assert_eq!(policy.sockets, SocketPolicy::guest_network());
     }
 
     #[test]
@@ -312,6 +342,7 @@ mod tests {
             (b"\negress tcp \xff", 2),
             (b"publish icmp 80", 1),
             (b"intercept outbound 15001\nintercept outbound 15002", 2),
+            (b"intercept exclude 8080", 1),
         ] {
             assert!(
                 matches!(parse(policy), Err(PolicyError::Line { line }) if line == bad),

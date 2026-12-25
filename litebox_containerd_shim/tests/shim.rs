@@ -1003,8 +1003,10 @@ fn as_root_a_pod_serves_its_own_ip_without_publishing_ports(backend: Backend) {
     let path = format!("/proc/{}/ns/net", pod.id());
     shim.configure(|spec| {
         spec["linux"] = serde_json::json!({"namespaces": [{"type": "network", "path": path}]});
-        spec["annotations"] =
-            serde_json::json!({SANDBOX_ID: "c", "io.litebox.ingress.tcp": "10.244.1.1/32"});
+        spec["annotations"] = serde_json::json!({
+            SANDBOX_ID: "c", "io.litebox.ingress.tcp": "10.244.1.1/32",
+            "io.litebox.intercept.outbound": "15001", "io.litebox.intercept.inbound": "15006",
+        });
     });
     // An existing CNI qdisc must survive a failed attachment.
     run(pod.id(), "tc qdisc add dev eth0 clsact");
@@ -1047,18 +1049,38 @@ fn as_root_a_pod_serves_its_own_ip_without_publishing_ports(backend: Backend) {
     run(pod.id(), "ip -o link show dev lbxtap | grep -q 'mtu 1500 '");
     shim.start("").unwrap();
     shim.wait_output("c.out", "listening\n");
-    let net = File::open(format!("/proc/{}/ns/net", gateway.id())).unwrap();
-    let hello = std::thread::spawn(move || {
-        move_into_link_name_space(net.as_fd(), Some(LinkNameSpaceType::Network)).unwrap();
-        let stream =
-            std::net::TcpStream::connect_timeout(&"10.244.1.9:80".parse().unwrap(), TIMEOUT)
-                .unwrap();
-        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
-        std::io::read_to_string(stream).unwrap()
-    })
-    .join()
-    .unwrap();
-    assert_eq!(hello, "hello");
+    let connect = || {
+        let net = File::open(format!("/proc/{}/ns/net", gateway.id())).unwrap();
+        std::thread::spawn(move || {
+            move_into_link_name_space(net.as_fd(), Some(LinkNameSpaceType::Network)).unwrap();
+            let stream =
+                std::net::TcpStream::connect_timeout(&"10.244.1.9:80".parse().unwrap(), TIMEOUT)
+                    .unwrap();
+            stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+            std::io::read_to_string(stream).unwrap()
+        })
+        .join()
+        .unwrap()
+    };
+    // A sidecar in another mount view sees both original destinations. No egress is allowed.
+    let bundle = application(&shim, "proxy", &["guest", "intercept"]);
+    start_application(&shim, "proxy", &bundle);
+    shim.wait_output("proxy.out", "listening\n");
+    let (code, output) = shim.run("client", &["guest", "tcp", "192.0.2.1:443"]);
+    assert_eq!(code, 0, "{output}");
+    assert!(output.contains("tcp=[192.0.2.1:443]"), "{output}");
+    assert_eq!(connect(), "10.244.1.9:80");
+    let wait = WaitRequest {
+        id: "proxy".into(),
+        ..Default::default()
+    };
+    assert_eq!(shim.client.wait(deadline(), &wait).unwrap().exit_status, 0);
+    let delete = DeleteRequest {
+        id: wait.id,
+        ..Default::default()
+    };
+    shim.client.delete(deadline(), &delete).unwrap();
+    assert_eq!(connect(), "hello");
     assert_eq!(shim.wait(""), 0);
     assert!(shim.output("c.out").contains("accepted at 10.244.1.9:80"));
     shim.finish(broker);
@@ -1724,6 +1746,10 @@ fn start_with_bind(shim: &Shim, id: &str, args: &[&str], source: &Path, at: &str
         serde_json::json!({"destination": at, "type": "bind", "source": source, "options": ["rbind", access]}),
     );
     std::fs::write(&config, spec.to_string()).unwrap();
+    start_application(shim, id, &bundle);
+}
+
+fn start_application(shim: &Shim, id: &str, bundle: &Path) {
     let create = CreateTaskRequest {
         id: id.to_owned(),
         bundle: bundle.to_str().unwrap().to_owned(),

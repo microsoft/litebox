@@ -6,7 +6,7 @@
 //! whose pid is the broker's, and its daemons.
 //!
 //! The payload, the VMM's initrd, holds the VM's Linux runner, the root archive, the `policy` (the
-//! egress rules, the published guest ports and the ingress sources), and the `binds` (see
+//! egress, publishing, ingress and TCP interception rules), and the `binds` (see
 //! `litebox_broker_vm_kernel`'s docs). Directory binds, which need mount privilege, are served by
 //! one `virtiofsd` (see [`share`]); `virtiofsd` runs without its sandbox, which needs user
 //! namespaces, as the broker's user.
@@ -104,11 +104,6 @@ pub fn check(vmm: Vmm, plan: &Plan) -> Result<()> {
                 destinations.len()
             )));
         }
-    }
-    if plan.interception.inbound.is_some() {
-        return Err(unsupported(
-            "the VM backend does not support inbound interception yet",
-        ));
     }
     Ok(())
 }
@@ -279,6 +274,12 @@ fn policy(plan: &Plan) -> String {
     }
     if let Some(port) = plan.interception.outbound {
         writeln!(policy, "intercept outbound {port}").expect("a `String` takes it");
+    }
+    if let Some(port) = plan.interception.inbound {
+        writeln!(policy, "intercept inbound {port}").expect("a `String` takes it");
+        for excluded in &plan.interception.inbound_excluded {
+            writeln!(policy, "intercept exclude {excluded}").expect("a `String` takes it");
+        }
     }
     policy
 }

@@ -4523,6 +4523,10 @@ fn check_tcp_ingress(direct: bool) {
     let mut publishing = publishing(IpProtocol::Tcp, 80, gateway);
     if direct {
         publishing.tcp = Served::All;
+        publishing.inbound_interception = Some(InboundInterception {
+            port: 15006,
+            excluded_ports: vec![81],
+        });
     }
     let policy = SocketPolicy::guest_network();
     let test = Test::with(Some(wire), &BrokerCoreLimits::DEFAULT, publishing, &policy);
@@ -4531,9 +4535,9 @@ fn check_tcp_ingress(direct: bool) {
     host.interface.update_ip_addrs(|addresses| {
         addresses.push(IpCidr::new(stranger.into(), 24)).unwrap();
     });
-    let _other = listener(&test, address([0, 0, 0, 0], 81), 4);
+    let (other, excluded) = listener(&test, address([0, 0, 0, 0], 81), 4);
     let _loopback = listener(&test, address([127, 0, 0, 1], 82), 4);
-    let (server, listener) = listener(&test, address([0, 0, 0, 0], 80), 4);
+    let (server, app) = listener(&test, address([0, 0, 0, 0], 80), 4);
     // A client of another source, or of a port not published, is reset; one right after another
     // finds the port listening.
     let clients = [
@@ -4570,14 +4574,23 @@ fn check_tcp_ingress(direct: bool) {
         assert_eq!(state(&host, client) == tcp::State::Established, served);
     }
     pump(&test, &mut host, |_| {
-        test.published(listener)
+        test.published(app)
             .is_some_and(|flags| flags.contains(ReadinessFlags::READ))
     });
-    let SocketOutcome::Completed(accepted) =
-        core_socket::accept(&server, listener, FileOpenFlags::NONE, test.sink.clone()).unwrap()
-    else {
-        panic!("accept failed");
-    };
+    if direct {
+        // Readiness follows the proxy even for completed handshakes.
+        let (proxy, port) = listener(&test, address([0; 4], 15006), 4);
+        assert_eq!(test.published(app), Some(ReadinessFlags::default()));
+        assert_eq!(test.published(port), Some(ReadinessFlags::READ));
+        assert!(matches!(
+            core_socket::accept(&server, app, FileOpenFlags::NONE, test.sink.clone()),
+            Err(BrokerError::WouldBlock)
+        ));
+        test.accept(&other, excluded);
+        proxy.close_object_reference(port).unwrap();
+        assert_eq!(test.published(app), Some(ReadinessFlags::READ));
+    }
+    let accepted = test.accept(&server, app);
     assert_eq!(
         (accepted.local_address, accepted.remote_address),
         (
@@ -4797,6 +4810,7 @@ fn published_listener(
         udp: Served::Ports(vec![53]),
         tcp_sources: host.clone(),
         udp_sources: host,
+        inbound_interception: None,
     };
     let policy = SocketPolicy::guest_network();
     let test = Test::with(Some(wire), &BrokerCoreLimits::DEFAULT, publishing, &policy);
@@ -4981,6 +4995,120 @@ fn handshake(test: &Test, wire: &Wire, port: u16) {
         1001,
         Some(isn.wrapping_add(1)),
     );
+}
+
+fn inbound_test(wire: &'static Wire, limits: &BrokerCoreLimits) -> Test {
+    let mut publishing = publishing(IpProtocol::Tcp, 80, HOST_GATEWAY_IPV4_ADDRESS.octets());
+    publishing.inbound_interception = Some(InboundInterception {
+        port: 15006,
+        excluded_ports: vec![],
+    });
+    let test = Test::with(
+        Some(wire),
+        limits,
+        publishing,
+        &SocketPolicy::guest_network(),
+    );
+    wire.to_guest.lock().push_back(arp_request(wire));
+    test.provider.poll();
+    test
+}
+
+#[test]
+fn inbound_proxy_rotates_queues_and_leaves_guest_connections_with_the_app() {
+    let wire = Box::leak(Box::default());
+    let test = inbound_test(wire, &BrokerCoreLimits::DEFAULT);
+    let (server, app) = listener(&test, address([0; 4], 80), 4);
+    let (proxy, port) = listener(&test, address([0; 4], 15006), 4);
+    handshake(&test, wire, 40000);
+    handshake(&test, wire, 40001);
+    let destination = SocketAddrV4::new(GUEST_IPV4_ADDRESS, 80);
+    let own = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 15006);
+    for address in [destination, own] {
+        let socket = test.socket(&proxy, SocketType::Stream);
+        assert_eq!(
+            core_socket::connect(&proxy, socket, address),
+            Ok(SocketOutcome::Completed(SocketConnectionStatus::Connected))
+        );
+    }
+    let internal = test.accept(&server, app);
+    assert_eq!(*internal.remote_address.ip(), GUEST_IPV4_ADDRESS);
+    let external = test.accept(&proxy, port);
+    assert_eq!(
+        external.remote_address,
+        SocketAddrV4::new(HOST_GATEWAY_IPV4_ADDRESS, 40000)
+    );
+    assert_eq!(
+        external.local_address,
+        SocketAddrV4::new(GUEST_IPV4_ADDRESS, 15006)
+    );
+    assert_eq!(
+        core_socket::get_option(
+            &proxy,
+            external.handle,
+            SocketOptionName::OriginalDestination
+        ),
+        Ok(SocketOptionValue::OriginalDestination(Some(destination)))
+    );
+    let direct = test.accept(&proxy, port);
+    assert_eq!(direct.local_address, own);
+    assert_eq!(
+        core_socket::get_option(&proxy, direct.handle, SocketOptionName::OriginalDestination),
+        Ok(SocketOptionValue::OriginalDestination(None))
+    );
+    assert_eq!(test.accept(&proxy, port).remote_address.port(), 40001);
+    assert_eq!(test.published(port), Some(ReadinessFlags::default()));
+}
+
+#[test]
+fn a_proxy_at_quota_accepts_its_already_charged_connection() {
+    let wire = Box::leak(Box::default());
+    let test = inbound_test(wire, &BrokerCoreLimits::new_with_all_limits(4096, 0, 64, 3));
+    let _app = listener(&test, address([0; 4], 80), 2);
+    let (proxy, port) = listener(&test, address([0; 4], 15006), 2);
+    // The listener, connector and queued peer fill the proxy's quota.
+    let connector = test.socket(&proxy, SocketType::Stream);
+    let local = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 15006);
+    assert_eq!(
+        core_socket::connect(&proxy, connector, local),
+        Ok(SocketOutcome::Completed(SocketConnectionStatus::Connected))
+    );
+    handshake(&test, wire, 40000);
+    let own = test.accept(&proxy, port);
+    assert_eq!(own.local_address, local);
+    assert!(matches!(
+        core_socket::accept(&proxy, port, FileOpenFlags::NONE, test.sink.clone()),
+        Err(BrokerError::ResourceExhausted)
+    ));
+    proxy.close_object_reference(own.handle).unwrap();
+    assert_eq!(test.accept(&proxy, port).remote_address.port(), 40000);
+}
+
+#[test]
+fn inbound_clients_and_proxy_connections_have_independent_backlogs() {
+    use smoltcp::wire::TcpControl;
+    let wire = Box::leak(Box::default());
+    let test = inbound_test(wire, &BrokerCoreLimits::DEFAULT);
+    let _app = listener(&test, address([0; 4], 80), 2);
+    let (proxy, port) = listener(&test, address([0; 4], 15006), 4);
+    let connect = || {
+        let upstream = test.socket(&proxy, SocketType::Stream);
+        core_socket::connect(&proxy, upstream, address(GUEST_IPV4_ADDRESS.octets(), 80))
+    };
+    let connected = Ok(SocketOutcome::Completed(SocketConnectionStatus::Connected));
+    let refused = Ok(SocketOutcome::Failed(SocketError::ConnectionRefused));
+    // One waits for the proxy, one never completes its handshake.
+    handshake(&test, wire, 40000);
+    from_client(&test, wire, 40001, TcpControl::Syn, 1000, None);
+    assert!(matches!(tcp_to_host(wire)[..], [(false, _)]));
+    assert_eq!(connect(), connected);
+    from_client(&test, wire, 40002, TcpControl::Syn, 1000, None);
+    assert_eq!(tcp_to_host(wire), []);
+    assert_eq!(connect(), connected);
+    assert_eq!(connect(), refused);
+    test.accept(&proxy, port);
+    from_client(&test, wire, 40002, TcpControl::Syn, 1000, None);
+    assert!(matches!(tcp_to_host(wire)[..], [(false, _)]));
 }
 
 /// As Linux, a SYN beyond the backlog is dropped, for its client to send again; a client of a
