@@ -561,10 +561,10 @@ static void test_plain_reads_release_socket_cycles(void) {
     TEST_ASSERT(pipe_open(pipe_fds[0]), "the passed receiver keeps the cycle");
     char buffer[4];
     TEST_ASSERT(read(pair[1], buffer, sizeof(buffer)) == 1 && buffer[0] == 'y', "read");
-    close(pair[0]);
-    close(pair[1]);
     // The read discarded the receiver's last reference from outside the cycle.
     TEST_ASSERT(eventually(reads_eof, pipe_fds[0]), "the cycle is collected");
+    close(pair[0]);
+    close(pair[1]);
     close(pipe_fds[0]);
 }
 

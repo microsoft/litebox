@@ -135,20 +135,13 @@ impl<W> Default for Wakeups<W> {
     }
 }
 
-impl<W> Wakeups<W> {
-    /// Wakes each live writer with `wake`.
-    pub(crate) fn wake_with(self, mut wake: impl FnMut(Arc<W>)) {
-        for waiter in self.0 {
-            if let Some(waiter) = waiter.upgrade() {
-                wake(waiter);
-            }
-        }
-    }
-}
-
 impl<W: Waiter> Wakeups<W> {
     pub(crate) fn wake(self) {
-        self.wake_with(Waiter::wake);
+        for waiter in self.0 {
+            if let Some(waiter) = waiter.upgrade() {
+                waiter.wake();
+            }
+        }
     }
 }
 

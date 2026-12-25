@@ -417,6 +417,21 @@ impl Fixture {
     }
 }
 
+/// How long tests wait for another thread before failing.
+const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long tests give another thread to finish early, when it must not.
+const GRACE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Waits until `condition` holds, or fails after [`TIMEOUT`].
+fn wait_until(condition: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while !condition() {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting");
+        std::thread::yield_now();
+    }
+}
+
 fn path(path: &str) -> UnixSocketName {
     UnixSocketName::Path(path.as_bytes().to_vec())
 }
@@ -2022,6 +2037,37 @@ fn a_peek_keeps_the_socket_live_until_installation() {
 }
 
 #[test]
+fn peeks_deliver_sockets_only_once_a_collection_ends() {
+    let fixture = Arc::new(Fixture::new());
+    let process = &fixture.process;
+    let (channel, channel_reader) = fixture.pair(SocketType::Datagram);
+    let (peer, carried) = fixture.pair(SocketType::Datagram);
+    fixture.send(peer, b"data").unwrap().unwrap();
+    Fixture::send_objects(process, channel, b"x", &[carried]).unwrap();
+    let socket = fixture.socket(carried).upgrade().unwrap();
+    fixture.close(carried);
+    // A collection holds this lock throughout. One that already found the
+    // socket unheld would purge it if the process could close the carrier
+    // before the collection examined that.
+    let collection = process.core.unix_sockets.in_flight.lock();
+    let (done, finished) = std::sync::mpsc::channel();
+    let peeking = Arc::clone(&fixture);
+    std::thread::spawn(move || {
+        let (_, peeked) = peeking.receive_objects(&peeking.process, channel_reader, 1, 1, true);
+        done.send(peeked.objects[0]).unwrap();
+    });
+    wait_until(|| socket.holders.load(Ordering::SeqCst) != 0);
+    let early = finished.recv_timeout(GRACE);
+    drop(collection);
+    assert!(
+        early.is_err(),
+        "a peek delivered a socket during a collection"
+    );
+    let peeked = finished.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(fixture.receive_data(peeked, 8), b"data");
+}
+
+#[test]
 fn receives_that_discard_objects_collect_the_garbage_left() {
     let fixture = Fixture::new();
     let process = &fixture.process;
@@ -2134,33 +2180,45 @@ fn closing_a_socket_collects_the_garbage_its_messages_reached() {
     assert_eq!(fixture.queued(), (0, 0));
 }
 
-/// A sink that releases a file once its object becomes writable, and records
-/// the last readiness delivered to it.
-struct ReleaseOnWritable {
-    file: Mutex<Option<OpenFile>>,
+/// A sink that holds its next delivery once armed until released, and
+/// records the last readiness delivered to it.
+#[derive(Default)]
+struct HoldNextDelivery {
+    held: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
     delivered: Mutex<Option<ReadinessFlags>>,
 }
 
-impl ReleaseOnWritable {
-    fn new(file: OpenFile) -> Self {
-        Self {
-            file: Mutex::new(Some(file)),
-            delivered: Mutex::new(None),
-        }
+impl HoldNextDelivery {
+    /// Watches `fd` with a new sink.
+    fn watch(process: &BrokerProcess, fd: GuestFd) -> Arc<Self> {
+        let hold = Arc::new(Self::default());
+        let sink: Arc<dyn ReadinessSink> = hold.clone();
+        process.watch_fd(handle_of(process, fd), &sink).unwrap();
+        hold
+    }
+
+    /// Arms the sink, returning a channel that reports the held delivery and
+    /// one that releases it.
+    fn arm(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        *self.held.lock() = Some((entered_tx, release_rx));
+        (entered, release)
     }
 }
 
-impl ReadinessSink for ReleaseOnWritable {
+impl ReadinessSink for HoldNextDelivery {
     fn max_tracked_objects(&self) -> usize {
         1
     }
 
     fn publish(&self, _: ObjectHandle, ready: ReadinessFlags) -> Result<()> {
-        *self.delivered.lock() = Some(ready);
-        if ready.contains(ReadinessFlags::WRITE) {
-            let file = self.file.lock().take();
-            drop(file);
+        let held = self.held.lock().take();
+        if let Some((entered, release)) = held {
+            entered.send(()).unwrap();
+            release.recv_timeout(TIMEOUT).unwrap();
         }
+        *self.delivered.lock() = Some(ready);
         Ok(())
     }
 
@@ -2172,21 +2230,31 @@ impl ReadinessSink for ReleaseOnWritable {
 }
 
 #[test]
-fn collection_rechecks_cycles_when_discarding_a_queue_wakes_a_sender() {
-    let fixture = Fixture::new();
+fn collection_rechecks_cycles_released_while_it_discards_a_queue() {
+    let fixture = Arc::new(Fixture::new());
     let process = &fixture.process;
     let (sender, reader) = fixture.pair(SocketType::Datagram);
     let (peer, carried) = fixture.pair(SocketType::Stream);
     Fixture::send_objects(process, peer, b"self", &[carried]).unwrap();
     Fixture::send_objects(process, sender, &vec![0; CAPACITY], &[reader, carried]).unwrap();
     assert!(!fixture.readiness(sender).contains(ReadinessFlags::WRITE));
-    let file = open_file(process, carried).unwrap();
-    let sink: Arc<dyn ReadinessSink> = Arc::new(ReleaseOnWritable::new(file));
-    process.watch_fd(handle_of(process, sender), &sink).unwrap();
+    let hold = HoldNextDelivery::watch(process, sender);
+    let (entered, release) = hold.arm();
+    // Closing the receiver purges its queue, then wakes the sender before it
+    // releases what the queue carried.
+    let (done, finished) = std::sync::mpsc::channel();
+    let closer = Arc::clone(&fixture);
+    std::thread::spawn(move || {
+        closer.close(reader);
+        done.send(()).unwrap();
+    });
+    entered.recv_timeout(TIMEOUT).unwrap();
     fixture.close(carried);
     assert!(!fixture.hung_up(peer));
-    fixture.close(reader);
+    release.send(()).unwrap();
+    finished.recv_timeout(TIMEOUT).unwrap();
     assert!(fixture.hung_up(peer));
+    assert_eq!(fixture.references(), 0);
     assert_eq!(fixture.queued(), (0, 0));
 }
 
@@ -2318,106 +2386,65 @@ fn peeking_past_the_object_limit_keeps_the_objects_queued() {
     assert!(fixture.hung_up(carried_peer));
 }
 
-#[test]
-fn readiness_sinks_may_release_cycles_that_hang_up_their_socket() {
-    let fixture = Fixture::new();
-    let process = &fixture.process;
-    let (watched, peer) = fixture.pair(SocketType::Stream);
-    // A socket sent over itself with the watched socket's peer, which only
-    // the sink's file keeps from being garbage.
-    let (sender, reader) = fixture.pair(SocketType::Datagram);
-    assert_eq!(
-        Fixture::send_objects(process, sender, b"x", &[reader, peer]),
-        Ok(1)
-    );
-    let file = open_file(process, reader).unwrap();
-    let release = Arc::new(ReleaseOnWritable::new(file));
-    let sink: Arc<dyn ReadinessSink> = release.clone();
-    process
-        .watch_fd(handle_of(process, watched), &sink)
-        .unwrap();
-    fixture.close(peer);
-    fixture.close(reader);
-    assert!(!fixture.hung_up(watched));
-    // Releasing the file collects the peer, which hangs up the socket being
-    // published.
+/// Checks that `operation`, which makes `watched` ready for `expected`,
+/// delivers that before it completes even while another thread delivers an
+/// older sample.
+fn check_delivery_under_contention(
+    fixture: &Arc<Fixture>,
+    watched: GuestFd,
+    expected: ReadinessFlags,
+    operation: impl FnOnce(&Fixture) + Send + 'static,
+) {
+    let hold = HoldNextDelivery::watch(&fixture.process, watched);
+    let (entered, release) = hold.arm();
     let socket = fixture.socket(watched).upgrade().unwrap();
-    let (done, finished) = std::sync::mpsc::channel();
+    // The threads are not joined, so a deadlock fails the test.
+    std::thread::spawn(move || socket.publish());
+    entered.recv_timeout(TIMEOUT).unwrap();
+    let (done, completed) = std::sync::mpsc::channel();
+    let operating = Arc::clone(fixture);
     std::thread::spawn(move || {
-        socket.publish();
-        done.send(()).unwrap();
+        operation(&operating);
+        done.send(*hold.delivered.lock()).unwrap();
     });
-    finished
-        .recv_timeout(std::time::Duration::from_secs(30))
-        .expect("a publication that hangs up its own socket deadlocked");
-    assert!(fixture.hung_up(watched));
-    let delivered = *release.delivered.lock();
-    assert!(delivered.is_some_and(|ready| ready.contains(ReadinessFlags::HANGUP)));
-    assert_eq!(fixture.references(), 0);
-}
-
-/// A sink that holds its next delivery once armed until released, and
-/// records the last readiness delivered to it.
-#[derive(Default)]
-struct HoldNextDelivery {
-    armed: core::sync::atomic::AtomicBool,
-    entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
-    release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
-    delivered: Mutex<Option<ReadinessFlags>>,
-}
-
-impl ReadinessSink for HoldNextDelivery {
-    fn max_tracked_objects(&self) -> usize {
-        1
-    }
-
-    fn publish(&self, _: ObjectHandle, ready: ReadinessFlags) -> Result<()> {
-        if self.armed.swap(false, Ordering::SeqCst) {
-            let entered = self.entered.lock().take().unwrap();
-            entered.send(()).unwrap();
-            let release = self.release.lock().take().unwrap();
-            release.recv().unwrap();
-        }
-        *self.delivered.lock() = Some(ready);
-        Ok(())
-    }
-
-    fn republish(&self, handle: ObjectHandle, ready: ReadinessFlags) -> Result<()> {
-        self.publish(handle, ready)
-    }
-
-    fn retire(&self, _: ObjectHandle) {}
+    wait_until(|| fixture.readiness(watched).contains(expected));
+    // An operation that does not wait for the held delivery completes now.
+    let early = completed.recv_timeout(GRACE);
+    release.send(()).unwrap();
+    let delivered = early.or_else(|_| completed.recv_timeout(TIMEOUT)).unwrap();
+    assert!(
+        delivered.is_some_and(|ready| ready.contains(expected)),
+        "completed with {delivered:?} delivered, not {expected:?}"
+    );
 }
 
 #[test]
 fn sends_deliver_their_readiness_while_another_publication_is_underway() {
-    let fixture = Fixture::new();
-    let process = &fixture.process;
+    let fixture = Arc::new(Fixture::new());
     let (sender, reader) = fixture.pair(SocketType::Stream);
-    let hold = Arc::new(HoldNextDelivery::default());
-    let sink: Arc<dyn ReadinessSink> = hold.clone();
-    process.watch_fd(handle_of(process, reader), &sink).unwrap();
-    let (entered_tx, entered) = std::sync::mpsc::channel();
-    let (release, release_rx) = std::sync::mpsc::channel();
-    *hold.entered.lock() = Some(entered_tx);
-    *hold.release.lock() = Some(release_rx);
-    hold.armed.store(true, Ordering::SeqCst);
-    let socket = fixture.socket(reader).upgrade().unwrap();
-    let timeout = std::time::Duration::from_secs(30);
-    std::thread::scope(|scope| {
-        // A publication of the empty reader, held before it is delivered.
-        scope.spawn(move || socket.publish());
-        entered.recv_timeout(timeout).unwrap();
-        let (sent_tx, sent) = std::sync::mpsc::channel();
-        let hold = &hold;
-        scope.spawn(move || {
-            assert_eq!(Fixture::send_objects(process, sender, b"x", &[]), Ok(1));
-            sent_tx.send(*hold.delivered.lock()).unwrap();
-        });
-        let early = sent.recv_timeout(std::time::Duration::from_millis(100));
-        release.send(()).unwrap();
-        let delivered = early.or_else(|_| sent.recv_timeout(timeout)).unwrap();
-        assert!(delivered.is_some_and(|ready| ready.contains(ReadinessFlags::READ)));
+    check_delivery_under_contention(&fixture, reader, ReadinessFlags::READ, move |fixture| {
+        assert_eq!(fixture.send(sender, b"x").unwrap(), Ok(1));
+    });
+}
+
+#[test]
+fn releases_deliver_hang_ups_while_another_publication_is_underway() {
+    let fixture = Arc::new(Fixture::new());
+    let (peer, watched) = fixture.pair(SocketType::Stream);
+    check_delivery_under_contention(&fixture, watched, ReadinessFlags::HANGUP, move |fixture| {
+        fixture.close(peer);
+    });
+
+    // A receive that discards the last reference to the peer.
+    let (peer, watched) = fixture.pair(SocketType::Stream);
+    let (channel, channel_reader) = fixture.pair(SocketType::Stream);
+    Fixture::send_objects(&fixture.process, channel, b"x", &[peer]).unwrap();
+    fixture.close(peer);
+    check_delivery_under_contention(&fixture, watched, ReadinessFlags::HANGUP, move |fixture| {
+        let (data, received) =
+            fixture.receive_objects(&fixture.process, channel_reader, 1, 0, false);
+        assert_eq!(data, b"x");
+        assert!(received.objects_truncated);
     });
 }
 
