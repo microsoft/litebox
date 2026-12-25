@@ -2043,7 +2043,9 @@ fn peeks_deliver_sockets_only_once_a_collection_ends() {
     let (channel, channel_reader) = fixture.pair(SocketType::Datagram);
     let (peer, carried) = fixture.pair(SocketType::Datagram);
     fixture.send(peer, b"data").unwrap().unwrap();
-    Fixture::send_objects(process, channel, b"x", &[carried]).unwrap();
+    // The carrier is in flight too, so its own reference to the socket does
+    // not keep it once the process closes the carrier.
+    Fixture::send_objects(process, channel, b"x", &[carried, channel_reader]).unwrap();
     let socket = fixture.socket(carried).upgrade().unwrap();
     fixture.close(carried);
     // A collection holds this lock throughout. One that already found the
@@ -2064,6 +2066,8 @@ fn peeks_deliver_sockets_only_once_a_collection_ends() {
         "a peek delivered a socket during a collection"
     );
     let peeked = finished.recv_timeout(TIMEOUT).unwrap();
+    fixture.close(channel_reader);
+    assert_eq!(fixture.references(), 0);
     assert_eq!(fixture.receive_data(peeked, 8), b"data");
 }
 
@@ -2275,8 +2279,9 @@ fn sends_that_raced_a_close_collect_the_cycle_they_complete() {
         super::send(&task, &lease, None, &mut carrying, &data, USER, false).unwrap(),
         Ok(1)
     );
+    drop(carrying);
     assert_eq!(fixture.references(), 0);
-    drop((carrying, lease, file));
+    drop((lease, file));
     fixture.close(sender);
     assert_eq!(fixture.queued(), (0, 0));
 }

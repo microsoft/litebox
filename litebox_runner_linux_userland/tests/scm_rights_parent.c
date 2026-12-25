@@ -675,10 +675,10 @@ static void test_truncated_peeks_leave_descriptors_queued(void) {
     struct received received = recv_fds(pair[1], CMSG_SPACE(sizeof(int) * 2), MSG_DONTWAIT);
     TEST_ASSERT(received.length == 1 && received.count == 2 && !(received.flags & MSG_CTRUNC),
                 "the receive passes both");
-    TEST_ASSERT(pipe_open(pipe_fds[0]) && !reads_eof(carried[1]), "both stay open");
+    TEST_ASSERT(pipe_open(pipe_fds[0]) && pipe_open(carried[1]), "both stay open");
     close(received.fds[0]);
+    TEST_ASSERT(reads_eof(pipe_fds[0]) && pipe_open(carried[1]), "the first was the write end");
     close(received.fds[1]);
-    TEST_ASSERT(reads_eof(pipe_fds[0]), "the first was the write end");
     TEST_ASSERT(reads_eof(carried[1]), "the second was the socket");
     close(pipe_fds[0]);
     close(carried[1]);

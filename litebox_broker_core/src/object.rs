@@ -87,9 +87,10 @@ impl ObjectGrant {
         &self.object
     }
 
-    /// Consumes the grant, releasing any Unix socket hold.
-    pub(crate) fn into_parts(self) -> (Arc<RwLock<ObjectEntry>>, ObjectRights) {
-        (self.object, self.rights)
+    /// Splits the grant. The `Arc` keeps the allocation alive, but only the
+    /// hold, present if the object is a Unix socket, keeps the socket's queue.
+    pub(crate) fn into_parts(self) -> (Arc<RwLock<ObjectEntry>>, ObjectRights, Option<SocketHold>) {
+        (self.object, self.rights, self.unix_hold)
     }
 }
 
