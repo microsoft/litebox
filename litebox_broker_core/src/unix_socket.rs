@@ -1595,7 +1595,7 @@ impl Teardown {
             if let Some(socket) = self.sockets.pop() {
                 socket.close_into(&mut self);
             } else if let Some(object) = self.objects.pop() {
-                if let Ok(object) = Arc::try_unwrap(object)
+                if let Some(object) = Arc::into_inner(object)
                     && let ObjectEntry::UnixSocket(socket) = object.into_inner()
                 {
                     // Its drop then finds it closed.

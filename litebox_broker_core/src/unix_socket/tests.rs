@@ -2404,13 +2404,18 @@ fn check_delivery_under_contention(
     let (entered, release) = hold.arm();
     let socket = fixture.socket(watched).upgrade().unwrap();
     // The threads are not joined, so a deadlock fails the test.
-    std::thread::spawn(move || socket.publish());
+    let (publisher_done, published) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        socket.publish();
+        publisher_done.send(()).unwrap();
+    });
     entered.recv_timeout(TIMEOUT).unwrap();
     let (done, completed) = std::sync::mpsc::channel();
     let operating = Arc::clone(fixture);
+    let watching = Arc::clone(&hold);
     std::thread::spawn(move || {
         operation(&operating);
-        done.send(*hold.delivered.lock()).unwrap();
+        done.send(*watching.delivered.lock()).unwrap();
     });
     wait_until(|| fixture.readiness(watched).contains(expected));
     // An operation that does not wait for the held delivery completes now.
@@ -2420,6 +2425,12 @@ fn check_delivery_under_contention(
     assert!(
         delivered.is_some_and(|ready| ready.contains(expected)),
         "completed with {delivered:?} delivered, not {expected:?}"
+    );
+    published.recv_timeout(TIMEOUT).unwrap();
+    let last = *hold.delivered.lock();
+    assert!(
+        last.is_some_and(|ready| ready.contains(expected)),
+        "the older sample was delivered last: {last:?}"
     );
 }
 
@@ -2488,7 +2499,12 @@ fn blocked_sends_keep_the_descriptors_they_carry() {
     let process = &fixture.process;
     for kind in [SocketType::Datagram, SocketType::SeqPacket] {
         let (sender, receiver) = fixture.pair(kind);
-        let fill = || while fixture.send(sender, &vec![0; 4096]).is_ok() {};
+        let fill = || {
+            assert_eq!(
+                fixture.send(sender, &vec![0; CAPACITY]).unwrap(),
+                Ok(CAPACITY)
+            );
+        };
         fill();
         let (carried, carried_peer) = fixture.pair(SocketType::Stream);
         let FdResponse::SocketWouldBlock { retry, .. } =
@@ -2500,9 +2516,8 @@ fn blocked_sends_keep_the_descriptors_they_carry() {
         fixture.close(carried);
         let (pipe, _) = fixture.pipe();
         assert_eq!(pipe, carried);
-        while receive_message(process, receiver, 4096, false, false, true).is_ok_and(|r| r.is_ok())
-        {
-        }
+        let capacity = u32::try_from(CAPACITY).unwrap();
+        assert_eq!(fixture.receive_data(receiver, capacity).len(), CAPACITY);
         assert_eq!(
             unix_send(process, FdIoTarget::Retry(retry), &[carried], b"x"),
             FdResponse::Io(1)

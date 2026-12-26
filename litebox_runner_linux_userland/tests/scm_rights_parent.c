@@ -498,13 +498,17 @@ static void test_polling_a_passed_descriptor(void) {
     close(channel[0]);
 }
 
-// Returns whether `predicate(fd)` holds within a few seconds, checking it repeatedly, since Linux
-// releases some descriptors asynchronously.
+// Returns whether `predicate(fd)` holds within a few seconds. Linux collects unreachable sockets
+// asynchronously, and only once some socket is released, so this releases a pair between checks.
 static int eventually(int (*predicate)(int), int fd) {
     for (int i = 0; i < 500; i++) {
         if (predicate(fd)) {
             return 1;
         }
+        int unrelated[2];
+        socket_pair(SOCK_DGRAM, unrelated);
+        close(unrelated[0]);
+        close(unrelated[1]);
         sleep_ms(10);
     }
     return 0;
