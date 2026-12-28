@@ -16,6 +16,9 @@
 //! policy, shared services, and the explicitly non-secure in-process runner
 //! mode.
 
+// Increase the recursion limit for deep type checks.
+#![recursion_limit = "256"]
+
 pub mod builder;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod fine_timer;

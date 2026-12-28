@@ -114,7 +114,7 @@ impl BrokerTask<'_> {
                     FdResponse::SocketFailed(SocketError::UnsupportedOperation)
                 }
                 Op::Listen(backlog) if backlog <= MAX_TCP_LISTEN_BACKLOG => {
-                    outcome(transport_listen(self, &object, backlog)?, done)
+                    outcome(transport_listen(self, object.as_arc(), backlog)?, done)
                 }
                 Op::Listen(_) => return Err(BrokerError::InvalidArgument),
                 Op::Connect { address, restart } => {

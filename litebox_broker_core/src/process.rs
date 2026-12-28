@@ -13,7 +13,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use crate::fs::FileService;
 use crate::job::Job;
 use crate::key::SessionKeyring;
-use crate::object::{self, ObjectEntry, ObjectReference, ObjectRights, StatusFlags};
+use crate::object::{self, ObjectEntry, ObjectGrant, ObjectReference, ObjectRights, StatusFlags};
 use crate::pid_namespace::PidNamespace;
 use crate::readiness::{ReadinessRegistration, ReadinessSink, ReadinessWatchers};
 use crate::signal::ProcessSignals;
@@ -1680,7 +1680,7 @@ impl BrokerProcess {
     }
 
     /// Finds the kind of an initial-thread descriptor for broker test instrumentation.
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn fd_kind(&self, number: GuestFd) -> Result<litebox_broker_protocol::fd::FdKind> {
         self.initial_task()?.fd_kind(number)
     }
@@ -3147,9 +3147,12 @@ impl BrokerProcess {
             .try_reserve_exact(handles.len())
             .map_err(|_| BrokerError::OutOfMemory)?;
         for handle in handles {
-            let duplicate = self
-                .object_reference_rights(*handle)
-                .and_then(|rights| self.duplicate_object_reference_to(*handle, target, rights));
+            let duplicate = self.object_reference(*handle).and_then(|source| {
+                if source.rights.is_empty() {
+                    return Err(BrokerError::InvalidRights);
+                }
+                target.duplicate_open_reference(source)
+            });
             match duplicate {
                 Ok(duplicate) => duplicates.push(duplicate),
                 Err(error) => {
@@ -3332,15 +3335,10 @@ impl BrokerProcess {
             .core
             .policy
             .principal_object_rights(self.caller_credential)?;
-        let object = Arc::new(RwLock::new(object));
-        self.create_object_reference_with_rights(object, rights)
+        self.create_reference_from_grant(ObjectGrant::new(object, rights))
     }
 
-    pub(crate) fn create_object_reference_with_rights(
-        &self,
-        object: Arc<RwLock<ObjectEntry>>,
-        rights: ObjectRights,
-    ) -> Result<ObjectHandle> {
+    pub(crate) fn create_reference_from_grant(&self, object: ObjectGrant) -> Result<ObjectHandle> {
         let mut process_references = self.references.lock();
         self.prepare_process_references(&mut process_references, 1)?;
         let mut references = self.core.references.write();
@@ -3379,7 +3377,6 @@ impl BrokerProcess {
             &mut process_references.handles,
             handle,
             object,
-            rights,
             None,
         );
 
@@ -3409,20 +3406,16 @@ impl BrokerProcess {
             return Err(BrokerError::InvalidRights);
         }
 
-        let (object, source_rights) = self.object_reference(handle)?;
-        if !source_rights.contains(rights) {
+        let mut source = self.object_reference(handle)?;
+        if !source.rights.contains(rights) {
             return Err(BrokerError::InvalidRights);
         }
-
-        target.duplicate_open_reference(object, rights)
+        source.rights = rights;
+        target.duplicate_open_reference(source)
     }
 
-    pub(crate) fn duplicate_open_reference(
-        &self,
-        object: Arc<RwLock<ObjectEntry>>,
-        rights: ObjectRights,
-    ) -> Result<ObjectHandle> {
-        if !object.read().is_duplicable() {
+    pub(crate) fn duplicate_open_reference(&self, source: ObjectGrant) -> Result<ObjectHandle> {
+        if !source.read().is_duplicable() {
             return Err(BrokerError::UnsupportedOperation);
         }
 
@@ -3430,27 +3423,20 @@ impl BrokerProcess {
             .core
             .policy
             .principal_object_rights(self.caller_credential)?;
-        if !target_rights.contains(rights) {
+        if !target_rights.contains(source.rights) {
             return Err(BrokerError::PolicyDenied);
         }
-        self.create_object_reference_with_rights(object, rights)
+        self.create_reference_from_grant(source)
     }
 
     /// Returns the object `handle` refers to, and the reference's rights.
-    pub(crate) fn object_reference(
-        &self,
-        handle: ObjectHandle,
-    ) -> Result<(Arc<RwLock<ObjectEntry>>, ObjectRights)> {
+    pub(crate) fn object_reference(&self, handle: ObjectHandle) -> Result<ObjectGrant> {
         let references = self.core.references.read();
         let reference = references.get(&handle).ok_or(BrokerError::UnknownObject)?;
         if reference.owner != self.key {
             return Err(BrokerError::UnknownObject);
         }
-        Ok((Arc::clone(&reference.object), reference.rights))
-    }
-
-    fn object_reference_rights(&self, handle: ObjectHandle) -> Result<ObjectRights> {
-        self.object_reference(handle).map(|(_, rights)| rights)
+        Ok(reference.object.clone())
     }
 
     /// Publishes readiness of all of this process's references through
@@ -3496,8 +3482,8 @@ impl BrokerProcess {
             .core
             .policy
             .principal_object_rights(self.caller_credential)?;
-        let first = Arc::new(RwLock::new(first));
-        let second = Arc::new(RwLock::new(second));
+        let first = ObjectGrant::new(first, rights);
+        let second = ObjectGrant::new(second, rights);
         let mut process_references = self.references.lock();
         self.prepare_process_references(&mut process_references, 2)?;
         let mut references = self.core.references.write();
@@ -3541,7 +3527,6 @@ impl BrokerProcess {
                 &mut process_references.handles,
                 handle,
                 object,
-                rights,
                 None,
             );
         }
@@ -3619,8 +3604,7 @@ impl BrokerProcess {
         references: &mut HashMap<ObjectHandle, ObjectReference>,
         reference_handles: &mut Vec<ObjectHandle>,
         handle: ObjectHandle,
-        object: Arc<RwLock<ObjectEntry>>,
-        rights: ObjectRights,
+        object: ObjectGrant,
         readiness: Option<ReadinessRegistration>,
     ) {
         let process_reference_index = reference_handles.len();
@@ -3629,7 +3613,6 @@ impl BrokerProcess {
             ObjectReference {
                 object,
                 owner: self.key,
-                rights,
                 process_reference_index,
                 readiness,
                 fd_owned: false,
@@ -3656,10 +3639,10 @@ impl BrokerProcess {
         if !self.can_access_reference(reference) {
             return Err(BrokerError::UnknownObject);
         }
-        if !reference.rights.contains(required_rights) {
+        if !reference.object.rights.contains(required_rights) {
             return Err(BrokerError::InvalidRights);
         }
-        Ok(Arc::clone(&reference.object))
+        Ok(Arc::clone(reference.object.as_arc()))
     }
 
     pub(crate) fn authorized_object_with_any_rights(
@@ -3682,10 +3665,13 @@ impl BrokerProcess {
         if !self.can_access_reference(reference) {
             return Err(BrokerError::UnknownObject);
         }
-        if !reference.rights.intersects(allowed_rights) {
+        if !reference.object.rights.intersects(allowed_rights) {
             return Err(BrokerError::InvalidRights);
         }
-        Ok((Arc::clone(&reference.object), reference.rights))
+        Ok((
+            Arc::clone(reference.object.as_arc()),
+            reference.object.rights,
+        ))
     }
 
     fn can_access_reference(&self, reference: &ObjectReference) -> bool {
@@ -4181,6 +4167,7 @@ impl PendingObjectReference<'_> {
         object: ObjectEntry,
         readiness: Option<ReadinessRegistration>,
     ) -> Result<ObjectHandle> {
+        let object = ObjectGrant::new(object, self.rights);
         let mut process_references = self.process.references.lock();
         let mut references = self.process.core.references.write();
         if references.contains_key(&self.handle) {
@@ -4202,8 +4189,7 @@ impl PendingObjectReference<'_> {
             &mut references,
             &mut process_references.handles,
             self.handle,
-            Arc::new(RwLock::new(object)),
-            self.rights,
+            object,
             readiness,
         );
         Ok(self.handle)

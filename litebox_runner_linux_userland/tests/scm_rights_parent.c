@@ -122,21 +122,21 @@ static ssize_t read_now(int fd) {
     return read(fd, &byte, 1);
 }
 
-static int pipe_ends(int fd) { return read_now(fd) == 0; }
+static int reads_eof(int fd) { return read_now(fd) == 0; }
 
 static int pipe_open(int fd) { return read_now(fd) == -1 && errno == EAGAIN; }
 
 static void test_pass_between_processes(void) {
     int channel[2];
     socket_pair(SOCK_STREAM, channel);
-    int reply[2];
-    TEST_ASSERT(pipe(reply) == 0, "pipe");
+    int peer[2];
+    socket_pair(SOCK_SEQPACKET, peer);
     pid_t child = fork();
     TEST_ASSERT(child >= 0, "fork");
     if (child == 0) {
         close(channel[0]);
-        close(reply[0]);
-        close(reply[1]);
+        close(peer[0]);
+        close(peer[1]);
         // Send a pipe's read end and a file, keeping only the pipe's write end.
         int pipe_fds[2];
         TEST_ASSERT(pipe(pipe_fds) == 0, "pipe");
@@ -151,10 +151,10 @@ static void test_pass_between_processes(void) {
         close(file);
         TEST_ASSERT(write(pipe_fds[1], "piped", 5) == 5, "write pipe");
         close(pipe_fds[1]);
-        // Receive a pipe's write end from the parent and reply over it.
+        // Receive a socket from the parent and talk over it.
         struct received received = recv_fds(channel[1], CMSG_SPACE(sizeof(int)), 0);
-        TEST_ASSERT(received.count == 1 && received.length == 4, "receive pipe");
-        TEST_ASSERT(write(received.fds[0], "hello", 5) == 5, "write the received pipe");
+        TEST_ASSERT(received.count == 1 && received.length == 4, "receive socket");
+        TEST_ASSERT(send(received.fds[0], "hello", 5, 0) == 5, "send over received socket");
         _exit(0);
     }
     close(channel[1]);
@@ -162,8 +162,8 @@ static void test_pass_between_processes(void) {
     TEST_ASSERT(received.length == 3 && memcmp(received.data, "fds", 3) == 0, "data with fds");
     TEST_ASSERT(received.count == 2 && received.flags == 0, "two descriptors");
     TEST_ASSERT(received.controllen == CMSG_SPACE(sizeof(int) * 2), "control length");
-    TEST_ASSERT(send_fds(channel[0], "pipe", &reply[1], 1) == 4, "send pipe");
-    close(reply[1]);
+    TEST_ASSERT(send_fds(channel[0], "sock", &peer[1], 1) == 4, "send socket");
+    close(peer[1]);
     // The child writes everything before it exits, so nothing below waits.
     TEST_ASSERT(reap(child, 1) == 0, "child succeeded");
 
@@ -175,12 +175,11 @@ static void test_pass_between_processes(void) {
     TEST_ASSERT(read(received.fds[1], buffer, 2) == 2 && memcmp(buffer, "34", 2) == 0,
                 "read the passed file at its offset");
     close(received.fds[1]);
-    TEST_ASSERT(fcntl(reply[0], F_SETFL, O_NONBLOCK) == 0, "set O_NONBLOCK");
-    ssize_t n = read(reply[0], buffer, sizeof(buffer));
-    TEST_ASSERT(n == 5 && memcmp(buffer, "hello", 5) == 0, "read the reply over the passed pipe");
-    TEST_ASSERT(pipe_ends(received.fds[0]), "the passed pipe ends");
+    ssize_t n = recv(peer[0], buffer, sizeof(buffer), MSG_DONTWAIT);
+    TEST_ASSERT(n == 5 && memcmp(buffer, "hello", 5) == 0, "receive over the passed socket");
+    TEST_ASSERT(reads_eof(received.fds[0]), "the passed pipe ends");
     close(received.fds[0]);
-    close(reply[0]);
+    close(peer[0]);
     close(channel[0]);
 }
 
@@ -198,20 +197,21 @@ static void test_short_control_truncates(void) {
     TEST_ASSERT(received.count == 1 && (received.flags & MSG_CTRUNC), "truncated to one");
     TEST_ASSERT(received.controllen == CMSG_LEN(sizeof(int)), "control length");
     TEST_ASSERT(pipe_open(first[0]), "the first is installed");
-    TEST_ASSERT(pipe_ends(second[0]), "the second is released");
+    TEST_ASSERT(reads_eof(second[0]), "the second is released");
     close(received.fds[0]);
-    TEST_ASSERT(pipe_ends(first[0]), "the installed one was the first");
+    TEST_ASSERT(reads_eof(first[0]), "the installed one was the first");
     close(first[0]);
     close(second[0]);
     // No room installs none.
-    TEST_ASSERT(pipe(first) == 0, "pipe");
-    TEST_ASSERT(send_fds(pair[0], "y", &first[1], 1) == 1, "send one descriptor");
-    close(first[1]);
+    int carried[2];
+    socket_pair(SOCK_STREAM, carried);
+    TEST_ASSERT(send_fds(pair[0], "y", &carried[0], 1) == 1, "send one descriptor");
+    close(carried[0]);
     received = recv_fds(pair[1], CMSG_LEN(0), MSG_DONTWAIT);
     TEST_ASSERT(received.count == 0 && (received.flags & MSG_CTRUNC), "truncated to none");
     TEST_ASSERT(received.controllen == 0, "no control bytes");
-    TEST_ASSERT(pipe_ends(first[0]), "the descriptor is released");
-    close(first[0]);
+    TEST_ASSERT(reads_eof(carried[1]), "the descriptor is released");
+    close(carried[1]);
     close(pair[0]);
     close(pair[1]);
 }
@@ -226,7 +226,7 @@ static void test_plain_receives_discard_descriptors(void) {
     char buffer[4];
     TEST_ASSERT(recv(pair[1], buffer, sizeof(buffer), MSG_DONTWAIT) == 1, "recv");
     // The discarded write end was the last, so the pipe ends.
-    TEST_ASSERT(pipe_ends(pipe_fds[0]), "pipe ends");
+    TEST_ASSERT(reads_eof(pipe_fds[0]), "pipe ends");
     close(pipe_fds[0]);
     close(pair[0]);
     close(pair[1]);
@@ -235,22 +235,18 @@ static void test_plain_receives_discard_descriptors(void) {
 static void test_close_on_exec(void) {
     int pair[2];
     socket_pair(SOCK_DGRAM, pair);
-    int pipe_fds[2];
-    TEST_ASSERT(pipe(pipe_fds) == 0, "pipe");
-    TEST_ASSERT(send_fds(pair[0], "x", &pipe_fds[1], 1) == 1, "send");
+    TEST_ASSERT(send_fds(pair[0], "x", &pair[0], 1) == 1, "send");
     struct received received =
         recv_fds(pair[1], CMSG_SPACE(sizeof(int)), MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
     TEST_ASSERT(received.count == 1, "received with MSG_CMSG_CLOEXEC");
     TEST_ASSERT(received.flags == MSG_CMSG_CLOEXEC, "MSG_CMSG_CLOEXEC reported back");
     TEST_ASSERT(fcntl(received.fds[0], F_GETFD) == FD_CLOEXEC, "close-on-exec set");
     close(received.fds[0]);
-    TEST_ASSERT(send_fds(pair[0], "x", &pipe_fds[1], 1) == 1, "send");
+    TEST_ASSERT(send_fds(pair[0], "x", &pair[0], 1) == 1, "send");
     received = recv_fds(pair[1], CMSG_SPACE(sizeof(int)), MSG_DONTWAIT);
     TEST_ASSERT(received.count == 1 && received.flags == 0, "received");
     TEST_ASSERT(fcntl(received.fds[0], F_GETFD) == 0, "close-on-exec clear");
     close(received.fds[0]);
-    close(pipe_fds[0]);
-    close(pipe_fds[1]);
     close(pair[0]);
     close(pair[1]);
 }
@@ -258,10 +254,8 @@ static void test_close_on_exec(void) {
 static void test_stream_receives_stop_after_passed_descriptors(void) {
     int pair[2];
     socket_pair(SOCK_STREAM, pair);
-    int pipe_fds[2];
-    TEST_ASSERT(pipe(pipe_fds) == 0, "pipe");
     TEST_ASSERT(send_fds(pair[0], "ab", NULL, 0) == 2, "send plain");
-    TEST_ASSERT(send_fds(pair[0], "cd", &pipe_fds[1], 1) == 2, "send with descriptor");
+    TEST_ASSERT(send_fds(pair[0], "cd", &pair[0], 1) == 2, "send with descriptor");
     TEST_ASSERT(send_fds(pair[0], "ef", NULL, 0) == 2, "send plain");
     // Peeking passes the descriptors too, and leaves them queued.
     struct received received = recv_fds(pair[1], CMSG_SPACE(sizeof(int)), MSG_PEEK | MSG_DONTWAIT);
@@ -279,7 +273,7 @@ static void test_stream_receives_stop_after_passed_descriptors(void) {
 
     // A byte before those that carry descriptors comes without them, and the first of those with.
     TEST_ASSERT(send_fds(pair[0], "ab", NULL, 0) == 2, "send plain");
-    TEST_ASSERT(send_fds(pair[0], "cd", &pipe_fds[1], 1) == 2, "send with descriptor");
+    TEST_ASSERT(send_fds(pair[0], "cd", &pair[0], 1) == 2, "send with descriptor");
     const char *expected = "abc";
     for (int i = 0; i < 3; i++) {
         received = recv_some_fds(pair[1], 1, CMSG_SPACE(sizeof(int)), MSG_DONTWAIT);
@@ -290,8 +284,6 @@ static void test_stream_receives_stop_after_passed_descriptors(void) {
     received = recv_fds(pair[1], CMSG_SPACE(sizeof(int)), MSG_DONTWAIT);
     TEST_ASSERT(received.length == 1 && received.data[0] == 'd' && received.count == 0,
                 "the rest of the chunk without descriptors");
-    close(pipe_fds[0]);
-    close(pipe_fds[1]);
     close(pair[0]);
     close(pair[1]);
 }
@@ -308,7 +300,7 @@ static void test_zero_byte_sends(void) {
     errno = 0;
     TEST_ASSERT(recv(pair[1], buffer, sizeof(buffer), MSG_DONTWAIT) == -1 && errno == EAGAIN,
                 "nothing queued");
-    TEST_ASSERT(pipe_ends(pipe_fds[0]), "the descriptor is released");
+    TEST_ASSERT(reads_eof(pipe_fds[0]), "the descriptor is released");
     close(pipe_fds[0]);
     close(pair[0]);
     close(pair[1]);
@@ -322,7 +314,7 @@ static void test_zero_byte_sends(void) {
     TEST_ASSERT(received.length == 0 && received.count == 1, "empty datagram with descriptor");
     TEST_ASSERT(pipe_open(pipe_fds[0]), "the descriptor is installed");
     close(received.fds[0]);
-    TEST_ASSERT(pipe_ends(pipe_fds[0]), "the installed descriptor was the write end");
+    TEST_ASSERT(reads_eof(pipe_fds[0]), "the installed descriptor was the write end");
     close(pipe_fds[0]);
     close(pair[0]);
     close(pair[1]);
@@ -346,7 +338,7 @@ static void test_unwritable_control(void) {
     // Like Linux, the data still arrives, and the descriptor is discarded.
     TEST_ASSERT(recvmsg(pair[1], &msg, MSG_DONTWAIT) == 1 && buffer[0] == 'x', "recvmsg");
     TEST_ASSERT(msg.msg_flags == MSG_CTRUNC && msg.msg_controllen == 0, "truncated");
-    TEST_ASSERT(pipe_ends(pipe_fds[0]), "the descriptor is released");
+    TEST_ASSERT(reads_eof(pipe_fds[0]), "the descriptor is released");
     munmap(page, 4096);
     close(pipe_fds[0]);
     close(pair[0]);
@@ -385,9 +377,9 @@ static void test_partly_writable_control(void) {
     int fd;
     memcpy(&fd, control + CMSG_LEN(0), sizeof(fd));
     TEST_ASSERT(pipe_open(first[0]), "the first is installed");
-    TEST_ASSERT(pipe_ends(second[0]), "the second is released");
+    TEST_ASSERT(reads_eof(second[0]), "the second is released");
     close(fd);
-    TEST_ASSERT(pipe_ends(first[0]), "the installed one was the first");
+    TEST_ASSERT(reads_eof(first[0]), "the installed one was the first");
     munmap(pages, 8192);
     close(first[0]);
     close(second[0]);
@@ -418,7 +410,7 @@ static void test_descriptor_limit_truncates(void) {
                 "one installed");
     TEST_ASSERT(received.flags & MSG_CTRUNC, "truncated");
     TEST_ASSERT(pipe_open(first[0]), "the first is installed");
-    TEST_ASSERT(pipe_ends(second[0]), "the second is released");
+    TEST_ASSERT(reads_eof(second[0]), "the second is released");
     close(received.fds[0]);
     close(first[0]);
     close(second[0]);
@@ -441,10 +433,7 @@ static void test_large_stream_send(void) {
         for (size_t i = 0; i < SIZE; i++) {
             data[i] = pattern(i);
         }
-        int pipe_fds[2];
-        TEST_ASSERT(pipe(pipe_fds) == 0, "pipe");
-        TEST_ASSERT(send_bytes(pair[0], data, SIZE, &pipe_fds[1], 1) == SIZE,
-                    "send it all at once");
+        TEST_ASSERT(send_bytes(pair[0], data, SIZE, &pair[0], 1) == SIZE, "send it all at once");
         _exit(0);
     }
     close(pair[0]);
@@ -509,6 +498,104 @@ static void test_polling_a_passed_descriptor(void) {
     close(channel[0]);
 }
 
+// Returns whether `predicate(fd)` holds within a few seconds. Linux collects unreachable sockets
+// asynchronously, and only once some socket is released, so this releases a pair between checks.
+static int eventually(int (*predicate)(int), int fd) {
+    for (int i = 0; i < 500; i++) {
+        if (predicate(fd)) {
+            return 1;
+        }
+        int unrelated[2];
+        socket_pair(SOCK_DGRAM, unrelated);
+        close(unrelated[0]);
+        close(unrelated[1]);
+        sleep_ms(10);
+    }
+    return 0;
+}
+
+static void test_sockets_sent_over_themselves(void) {
+    int pair[2];
+    socket_pair(SOCK_DGRAM, pair);
+    int pipe_fds[2];
+    TEST_ASSERT(pipe(pipe_fds) == 0, "pipe");
+    int sent[2] = {pair[1], pipe_fds[1]};
+    TEST_ASSERT(send_fds(pair[0], "x", sent, 2) == 1, "send the receiver to itself");
+    close(pipe_fds[1]);
+    TEST_ASSERT(pipe_open(pipe_fds[0]), "the queued message holds the write end");
+    close(pair[1]);
+    close(pair[0]);
+    // Only the receiver's own queued message reaches it now, so the garbage collector reclaims
+    // it, releasing the write end.
+    TEST_ASSERT(eventually(reads_eof, pipe_fds[0]), "the cycle is collected");
+    close(pipe_fds[0]);
+}
+
+static void test_reachable_socket_cycle(void) {
+    int pair[2], channel[2];
+    socket_pair(SOCK_DGRAM, pair);
+    socket_pair(SOCK_DGRAM, channel);
+    TEST_ASSERT(send_fds(pair[0], "self", &pair[1], 1) == 4, "send the receiver to itself");
+    TEST_ASSERT(send_fds(channel[0], "held", &pair[1], 1) == 4, "pass the receiver");
+    close(pair[1]);
+
+    struct received held = recv_fds(channel[1], CMSG_SPACE(sizeof(int)), MSG_DONTWAIT);
+    TEST_ASSERT(held.count == 1, "receive the externally reachable socket");
+    struct received self = recv_fds(held.fds[0], CMSG_SPACE(sizeof(int)), MSG_DONTWAIT);
+    TEST_ASSERT(self.count == 1 && self.length == 4 && memcmp(self.data, "self", 4) == 0,
+                "the reachable socket kept its queued message");
+    close(self.fds[0]);
+    close(held.fds[0]);
+    close(pair[0]);
+    close(channel[0]);
+    close(channel[1]);
+}
+
+static void test_plain_reads_release_socket_cycles(void) {
+    int cycle[2], pair[2], pipe_fds[2];
+    socket_pair(SOCK_DGRAM, cycle);
+    socket_pair(SOCK_STREAM, pair);
+    TEST_ASSERT(pipe(pipe_fds) == 0, "pipe");
+    int sent[2] = {cycle[1], pipe_fds[1]};
+    TEST_ASSERT(send_fds(cycle[0], "x", sent, 2) == 1, "send the receiver to itself");
+    TEST_ASSERT(send_fds(pair[0], "y", &cycle[1], 1) == 1, "pass the receiver");
+    close(pipe_fds[1]);
+    close(cycle[1]);
+    close(cycle[0]);
+    TEST_ASSERT(pipe_open(pipe_fds[0]), "the passed receiver keeps the cycle");
+    char buffer[4];
+    TEST_ASSERT(read(pair[1], buffer, sizeof(buffer)) == 1 && buffer[0] == 'y', "read");
+    // The read discarded the receiver's last reference from outside the cycle.
+    TEST_ASSERT(eventually(reads_eof, pipe_fds[0]), "the cycle is collected");
+    close(pair[0]);
+    close(pair[1]);
+    close(pipe_fds[0]);
+}
+
+static int hung_up(int fd) {
+    struct pollfd entry = {.fd = fd, .events = POLLIN};
+    return poll(&entry, 1, 0) == 1 && (entry.revents & POLLHUP);
+}
+
+static void test_listeners_sent_over_their_backlogs(void) {
+    struct sockaddr_un address;
+    socklen_t size = test_socket_address(&address, "scm_rights_listener", 1);
+    int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    TEST_ASSERT(listener >= 0, "socket");
+    TEST_ASSERT(bind(listener, (struct sockaddr *)&address, size) == 0, "bind");
+    TEST_ASSERT(listen(listener, 1) == 0, "listen");
+    int client = socket(AF_UNIX, SOCK_STREAM, 0);
+    TEST_ASSERT(client >= 0, "socket");
+    TEST_ASSERT(connect(client, (struct sockaddr *)&address, size) == 0, "connect");
+    TEST_ASSERT(send_fds(client, "x", &listener, 1) == 1, "send the listener to its backlog");
+    TEST_ASSERT(!hung_up(client), "the connection waits in the backlog");
+    close(listener);
+    // Only the unaccepted connection's queued message reaches the listener now, so the garbage
+    // collector reclaims it, resetting the connection.
+    TEST_ASSERT(eventually(hung_up, client), "the cycle is collected");
+    close(client);
+}
+
 static void test_other_descriptor_kinds(void) {
     int pair[2];
     socket_pair(SOCK_DGRAM, pair);
@@ -565,8 +652,40 @@ static void test_peeking_a_datagram_passes_its_descriptors(void) {
     close(peeked.fds[0]);
     TEST_ASSERT(pipe_open(pipe_fds[0]), "the received one stays open");
     close(received.fds[0]);
-    TEST_ASSERT(pipe_ends(pipe_fds[0]), "both were the write end");
+    TEST_ASSERT(reads_eof(pipe_fds[0]), "both were the write end");
     close(pipe_fds[0]);
+    close(pair[0]);
+    close(pair[1]);
+}
+
+static void test_truncated_peeks_leave_descriptors_queued(void) {
+    int pair[2];
+    socket_pair(SOCK_DGRAM, pair);
+    int pipe_fds[2];
+    TEST_ASSERT(pipe(pipe_fds) == 0, "pipe");
+    int carried[2];
+    socket_pair(SOCK_STREAM, carried);
+    int fds[2] = {pipe_fds[1], carried[0]};
+    TEST_ASSERT(send_fds(pair[0], "x", fds, 2) == 1, "send two descriptors");
+    close(pipe_fds[1]);
+    close(carried[0]);
+    struct received peeked = recv_fds(pair[1], 0, MSG_PEEK | MSG_DONTWAIT);
+    TEST_ASSERT(peeked.length == 1 && peeked.count == 0 && (peeked.flags & MSG_CTRUNC),
+                "a peek without room truncates");
+    peeked = recv_fds(pair[1], CMSG_LEN(sizeof(int)), MSG_PEEK | MSG_DONTWAIT);
+    TEST_ASSERT(peeked.length == 1 && peeked.count == 1 && (peeked.flags & MSG_CTRUNC),
+                "a peek with room for one truncates");
+    close(peeked.fds[0]);
+    struct received received = recv_fds(pair[1], CMSG_SPACE(sizeof(int) * 2), MSG_DONTWAIT);
+    TEST_ASSERT(received.length == 1 && received.count == 2 && !(received.flags & MSG_CTRUNC),
+                "the receive passes both");
+    TEST_ASSERT(pipe_open(pipe_fds[0]) && pipe_open(carried[1]), "both stay open");
+    close(received.fds[0]);
+    TEST_ASSERT(reads_eof(pipe_fds[0]) && pipe_open(carried[1]), "the first was the write end");
+    close(received.fds[1]);
+    TEST_ASSERT(reads_eof(carried[1]), "the second was the socket");
+    close(pipe_fds[0]);
+    close(carried[1]);
     close(pair[0]);
     close(pair[1]);
 }
@@ -580,7 +699,7 @@ static void test_queued_descriptors_are_released(void) {
     TEST_ASSERT(send_fds(pair[0], "x", &pipe_fds[1], 1) == 1, "send write end");
     close(pipe_fds[1]);
     close(pair[1]);
-    TEST_ASSERT(pipe_ends(pipe_fds[0]), "closing the receiver releases it");
+    TEST_ASSERT(reads_eof(pipe_fds[0]), "closing the receiver releases it");
     close(pipe_fds[0]);
     close(pair[0]);
 
@@ -595,23 +714,34 @@ static void test_queued_descriptors_are_released(void) {
     socklen_t length = test_socket_address(&address, "scm_rights_target", 1);
     TEST_ASSERT(bind(target, (struct sockaddr *)&address, length) == 0, "bind");
     TEST_ASSERT(connect(pair[1], (struct sockaddr *)&address, length) == 0, "reconnect");
-    TEST_ASSERT(pipe_ends(pipe_fds[0]), "reconnecting the receiver releases it");
+    TEST_ASSERT(reads_eof(pipe_fds[0]), "reconnecting the receiver releases it");
     close(pipe_fds[0]);
     close(pair[0]);
     close(pair[1]);
     close(target);
 
-    // When the send fails.
-    socket_pair(SOCK_DGRAM, pair);
-    TEST_ASSERT(pipe(pipe_fds) == 0, "pipe");
-    TEST_ASSERT(shutdown(pair[1], SHUT_RD) == 0, "shutdown");
-    errno = 0;
-    TEST_ASSERT(send_fds(pair[0], "x", &pipe_fds[1], 1) == -1 && errno == EPIPE, "EPIPE");
-    close(pipe_fds[1]);
-    TEST_ASSERT(pipe_ends(pipe_fds[0]), "a failed send releases it");
-    close(pipe_fds[0]);
-    close(pair[0]);
-    close(pair[1]);
+    // When the send fails, whether it carries a pipe or a Unix socket.
+    int types[] = {SOCK_DGRAM, SOCK_SEQPACKET};
+    for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
+        socket_pair(types[i], pair);
+        TEST_ASSERT(pipe(pipe_fds) == 0, "pipe");
+        TEST_ASSERT(shutdown(pair[1], SHUT_RD) == 0, "shutdown");
+        errno = 0;
+        TEST_ASSERT(send_fds(pair[0], "x", &pipe_fds[1], 1) == -1 && errno == EPIPE, "EPIPE");
+        close(pipe_fds[1]);
+        TEST_ASSERT(reads_eof(pipe_fds[0]), "a failed send releases it");
+        close(pipe_fds[0]);
+
+        int carried[2];
+        socket_pair(SOCK_STREAM, carried);
+        errno = 0;
+        TEST_ASSERT(send_fds(pair[0], "x", &carried[0], 1) == -1 && errno == EPIPE, "EPIPE");
+        close(carried[0]);
+        TEST_ASSERT(reads_eof(carried[1]), "a failed send releases a socket");
+        close(carried[1]);
+        close(pair[0]);
+        close(pair[1]);
+    }
 }
 
 static void test_invalid_control_messages(void) {
@@ -675,8 +805,13 @@ int main(void) {
     test_descriptor_limit_truncates();
     test_large_stream_send();
     test_polling_a_passed_descriptor();
+    test_sockets_sent_over_themselves();
+    test_reachable_socket_cycle();
+    test_plain_reads_release_socket_cycles();
+    test_listeners_sent_over_their_backlogs();
     test_other_descriptor_kinds();
     test_peeking_a_datagram_passes_its_descriptors();
+    test_truncated_peeks_leave_descriptors_queued();
     test_queued_descriptors_are_released();
     test_invalid_control_messages();
     printf("All SCM_RIGHTS tests passed.\n");
