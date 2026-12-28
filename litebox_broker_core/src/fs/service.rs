@@ -2608,6 +2608,7 @@ fn file_read_error(error: ReadError) -> FileError {
     match error {
         ReadError::NotAFile => FileError::NotFile,
         ReadError::NotForReading => FileError::NotForReading,
+        ReadError::PeerClosed => FileError::PeerClosed,
         ReadError::ClosedFd | ReadError::Io | ReadError::WouldBlock | ReadError::Broker(_) => {
             FileError::Io
         }

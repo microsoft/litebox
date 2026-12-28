@@ -613,14 +613,20 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> File<Platform> {
             let length = (buf.len() - read).min(MAX_FILE_TRANSFER_SIZE as usize);
             let offset = offset.map(|offset| offset.saturating_add(read as u64));
             let wait = if read == 0 { wait } else { None };
+            let mut attempts = 0;
             match self.wait(wait, Events::IN, || {
-                self.broker
-                    .read_file(
-                        self.handle,
-                        &mut (&mut buf).sub_buffer(read, length),
-                        offset,
-                    )?
-                    .map_err(|error| TryOpError::Other(error.into()))
+                attempts += 1;
+                match self.broker.read_file(
+                    self.handle,
+                    &mut (&mut buf).sub_buffer(read, length),
+                    offset,
+                )? {
+                    Ok(count) => Ok(count),
+                    Err(FileError::PeerClosed) => Err(TryOpError::Other(ReadError::PeerClosed {
+                        waited: attempts > 1,
+                    })),
+                    Err(error) => Err(TryOpError::Other(error.into())),
+                }
             }) {
                 Ok(count) => {
                     read += count;

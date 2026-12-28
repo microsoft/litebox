@@ -51,6 +51,9 @@ pub enum ReadError {
     Io,
     #[error("no data is available yet")]
     WouldBlock,
+    /// The peer of a paired endpoint, such as a pseudo-terminal's manager, has closed.
+    #[error("the peer has closed")]
+    PeerClosed,
     /// The broker failed the read itself, such as when copying into the
     /// caller's buffer faulted or it ran out of memory.
     #[error(transparent)]

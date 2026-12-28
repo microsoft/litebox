@@ -309,22 +309,20 @@ impl<P: ShimPlatform> Task<P> {
         buf: &mut [u8],
         offset: Option<usize>,
     ) -> Result<usize, Errno> {
-        match self
-            .global
-            .litebox
-            .fd_read(
-                IoTarget::Caller,
-                fd,
-                &self.wait_cx(),
-                buf,
-                offset,
-                FdIoMode::Read,
-                None,
-            )
-            .map_err(io_error)?
-        {
-            FdReadResult::Bytes(size) => Ok(size),
-            FdReadResult::SignalMask(_) => Err(Errno::EBADF),
+        match self.global.litebox.fd_read(
+            IoTarget::Caller,
+            fd,
+            &self.wait_cx(),
+            buf,
+            offset,
+            FdIoMode::Read,
+            None,
+        ) {
+            Ok(FdReadResult::Bytes(size)) => Ok(size),
+            Ok(FdReadResult::SignalMask(_)) => Err(Errno::EBADF),
+            // Reads from a hung-up terminal see end-of-file.
+            Err(FdIoError::PeerClosed { .. }) => Ok(0),
+            Err(error) => Err(io_error(error)),
         }
     }
 

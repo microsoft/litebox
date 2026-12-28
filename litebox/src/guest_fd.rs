@@ -117,6 +117,10 @@ pub enum FdIoError {
     Fault,
     #[error("peer closed the write direction")]
     WriteClosed,
+    /// A read found the file's peer closed ([`FileError::PeerClosed`]). `waited` tells whether the
+    /// read had blocked waiting for data first, so the guest ABI can tell the two apart.
+    #[error("peer closed")]
+    PeerClosed { waited: bool },
 }
 
 /// Watches the identities returned by fd operations, without subscribing at the broker.
@@ -391,12 +395,16 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
                         fd,
                         offset: offset.map(|offset| (offset as u64).saturating_add(copied as u64)),
                     };
+                    let mut waited = false;
                     let response = self.wait_fd_attempt(
                         io,
                         target,
                         cx,
                         Events::IN,
-                        |file, _| broker.fd_io(io, file, mode, left > len, &mut staging[..len]),
+                        |file, _| {
+                            waited = matches!(file, FdIoTarget::Retry(_));
+                            broker.fd_io(io, file, mode, left > len, &mut staging[..len])
+                        },
                         None,
                     );
                     let response = match response {
@@ -427,6 +435,9 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
                     let (count, next) = match response {
                         Ok(result) => result,
                         Err(_) if copied != 0 => return Ok(FdReadResult::Bytes(copied)),
+                        Err(FdIoError::File(FileError::PeerClosed)) => {
+                            return Err(FdIoError::PeerClosed { waited });
+                        }
                         Err(error) => return Err(error),
                     };
                     // XXX: A guest copy fault loses the data the broker already consumed.

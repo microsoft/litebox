@@ -16,7 +16,7 @@ use litebox_broker_protocol::{
         DirectoryReadMode, DupTarget, FdFileOperation, FdOperation, FdRequest, FdResponse,
         FileTarget, GuestFd, IoTarget,
     },
-    fs::{FileDirectoryEntry, FileSeekWhence, FileStatus, MAX_FILE_TRANSFER_SIZE},
+    fs::{FileDirectoryEntry, FileError, FileSeekWhence, FileStatus, MAX_FILE_TRANSFER_SIZE},
 };
 
 use crate::ShimPlatform;
@@ -205,6 +205,8 @@ impl<P: ShimPlatform> FdFile<P> {
                 .fd_file_io_attempt(IoTarget::Caller, self.fd, offset, write, buf)?
             {
                 FdResponse::Io(count) => return Ok(count as usize),
+                // Reads from a hung-up terminal see end-of-file.
+                FdResponse::FileFailed(FileError::PeerClosed) if !write => return Ok(0),
                 FdResponse::FileFailed(error) => return Err(error.into()),
                 FdResponse::FileBlocked(object) => {
                     let (Some(cx), Some(wait), Some(sequence)) = (cx, wait.as_mut(), sequence)

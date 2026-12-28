@@ -995,6 +995,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
         ) {
             Ok(FdReadResult::Bytes(count)) => Ok(count),
             Ok(FdReadResult::SignalMask(reader)) => self.read_signalfd(buf, &reader),
+            // A terminal hangup fails a read that was waiting for data, but new reads see
+            // end-of-file.
+            Err(FdIoError::PeerClosed { waited: false }) => Ok(0),
             Err(error) => Err(match error {
                 FdIoError::File(FileError::NoSuchDevice) if matches!(mode, FdIoMode::Map(_)) => {
                     Errno::ENODEV
@@ -1161,7 +1164,7 @@ fn chown_id(id: u32) -> Option<u32> {
 fn fd_io_errno(error: FdIoError) -> Errno {
     match error {
         FdIoError::File(FileError::NonSeekable) => Errno::ESPIPE,
-        FdIoError::File(_) => Errno::EIO,
+        FdIoError::File(_) | FdIoError::PeerClosed { .. } => Errno::EIO,
         FdIoError::Unix(error) => error.into(),
         FdIoError::TimedSocketInterrupted => Errno::EINTR,
         FdIoError::WriteClosed => Errno::EPIPE,

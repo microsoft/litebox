@@ -57,6 +57,10 @@ pub enum ReadError {
     Fault,
     #[error("invalid file offset")]
     InvalidOffset,
+    /// The file's peer closed. `waited` tells whether the read had blocked waiting for data
+    /// first, so the guest ABI can tell the two apart.
+    #[error("peer closed")]
+    PeerClosed { waited: bool },
 }
 
 /// Possible errors from [`super::File::write`].
