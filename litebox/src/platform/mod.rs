@@ -379,7 +379,10 @@ where
     ///
     /// Note: if `f` panics, there is no guarantee that the memory is left unchanged.
     #[must_use]
-    #[deprecated = "will be removed in the future, do not use this"]
+    #[deprecated(
+        since = "0.1.0",
+        note = "will be removed in the future, do not use this"
+    )]
     fn mutate_subslice_with<R>(
         self,
         range: impl core::ops::RangeBounds<isize>,
