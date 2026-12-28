@@ -35,6 +35,8 @@
 
 #![cfg(target_arch = "x86_64")]
 #![no_std]
+// Increase the recursion limit for deep type checks.
+#![recursion_limit = "256"]
 #![warn(clippy::undocumented_unsafe_blocks)]
 
 extern crate alloc;

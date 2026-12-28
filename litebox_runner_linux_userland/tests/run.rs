@@ -1,6 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// Increase the recursion limit for deep type checks.
+#![recursion_limit = "256"]
+
 mod cache;
 mod common;
 
