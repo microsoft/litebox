@@ -9,6 +9,7 @@ chown.c
 cpu_time_parent.c
 ctty_parent.c
 cwd_rename.c
+dev_full.c
 dirfd_rename.c
 dup.c
 efault.c

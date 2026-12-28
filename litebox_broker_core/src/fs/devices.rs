@@ -3,9 +3,9 @@
 
 //! Unix-y devices [`super::backend::Backend`].
 //!
-//! Provides `{stdin,stdout,tty,null,zero,urandom,...}` entries, intended to be mounted at `/dev`, and
-//! pseudo-terminals: opening `ptmx` creates a pair and opens its manager, and `pts/<index>` names
-//! each pair's subsidiary.
+//! Provides `{stdin,stdout,tty,null,zero,full,urandom,...}` entries, intended to be mounted at
+//! `/dev`, and pseudo-terminals: opening `ptmx` creates a pair and opens its manager, and
+//! `pts/<index>` names each pair's subsidiary.
 
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
@@ -35,7 +35,7 @@ use crate::transfer::bounce_buffer;
 
 /// Block size for stdio devices and /dev/tty
 const STDIO_BLOCK_SIZE: u64 = 1024;
-/// Block size for /dev/null, /dev/zero and /dev/urandom.
+/// Block size for /dev/null, /dev/zero, /dev/full and /dev/urandom.
 const MEMORY_BLOCK_SIZE: u64 = 0x1000;
 
 /// Device number for all 3 stdio devices.
@@ -46,6 +46,8 @@ const TTY_RDEV: Option<core::num::NonZeroU64> = core::num::NonZeroU64::new(0x500
 const NULL_RDEV: Option<core::num::NonZeroU64> = core::num::NonZeroU64::new(0x103);
 /// Device number for /dev/zero (major=1, minor=5).
 const ZERO_RDEV: Option<core::num::NonZeroU64> = core::num::NonZeroU64::new(0x105);
+/// Device number for /dev/full (major=1, minor=7).
+const FULL_RDEV: Option<core::num::NonZeroU64> = core::num::NonZeroU64::new(0x107);
 /// Device number for /dev/urandom (major=1, minor=9).
 const URANDOM_RDEV: Option<core::num::NonZeroU64> = core::num::NonZeroU64::new(0x109);
 /// Device number for /dev/ptmx (major=5, minor=2).
@@ -81,6 +83,8 @@ enum Device {
     Tty,
     Null,
     Zero,
+    /// Reads like `Zero`, but every write fails for lack of space.
+    Full,
     URandom,
     /// Creates a pseudo-terminal pair when opened, other than by path.
     Ptmx,
@@ -94,6 +98,7 @@ impl Device {
         ("tty", Device::Tty),
         ("null", Device::Null),
         ("zero", Device::Zero),
+        ("full", Device::Full),
         ("urandom", Device::URandom),
         ("ptmx", Device::Ptmx),
     ];
@@ -107,7 +112,12 @@ impl Device {
             Device::Stdin => Some(StdioStream::Stdin),
             Device::Stdout => Some(StdioStream::Stdout),
             Device::Stderr => Some(StdioStream::Stderr),
-            Device::Tty | Device::Null | Device::Zero | Device::URandom | Device::Ptmx => None,
+            Device::Tty
+            | Device::Null
+            | Device::Zero
+            | Device::Full
+            | Device::URandom
+            | Device::Ptmx => None,
         }
     }
 
@@ -119,6 +129,7 @@ impl Device {
             Device::Tty => (devices.tty_inode, STDIO_BLOCK_SIZE),
             Device::Null => (devices.null_inode, MEMORY_BLOCK_SIZE),
             Device::Zero => (devices.zero_inode, MEMORY_BLOCK_SIZE),
+            Device::Full => (devices.full_inode, MEMORY_BLOCK_SIZE),
             Device::URandom => (devices.urandom_inode, MEMORY_BLOCK_SIZE),
             Device::Ptmx => (devices.ptmx_inode, STDIO_BLOCK_SIZE),
         };
@@ -156,6 +167,8 @@ pub struct Devices {
     null_inode: NodeInfo,
     /// Stable inode info for `zero`.
     zero_inode: NodeInfo,
+    /// Stable inode info for `full`.
+    full_inode: NodeInfo,
     /// Stable inode info for `urandom`.
     urandom_inode: NodeInfo,
     /// Stable inode info for `ptmx`.
@@ -208,6 +221,10 @@ impl Devices {
             rdev: ZERO_RDEV,
             ..allocator.next()
         };
+        let full_inode = NodeInfo {
+            rdev: FULL_RDEV,
+            ..allocator.next()
+        };
         let first_pts_ino = allocator.next().ino;
         Self {
             root_inode,
@@ -217,6 +234,7 @@ impl Devices {
             tty_inode,
             null_inode,
             zero_inode,
+            full_inode,
             urandom_inode,
             ptmx_inode,
             first_pts_ino,
@@ -619,7 +637,7 @@ impl Backend for Devices {
             Device::Ptmx | Device::Tty => Err(ReadError::Io),
             Device::Stdout | Device::Stderr => Err(ReadError::NotForReading),
             Device::Null => Ok(0),
-            Device::Zero => {
+            Device::Zero | Device::Full => {
                 const ZEROES: &[u8] = &[0; 4096];
                 let len = buf.len();
                 for offset in (0..len).step_by(ZEROES.len()) {
@@ -661,6 +679,8 @@ impl Backend for Devices {
             Device::Ptmx | Device::Tty => return Err(WriteError::Io),
             Device::Stdin => return Err(WriteError::NotForWriting),
             Device::Null | Device::Zero | Device::URandom => return Ok(buf.len()),
+            // Even an empty write fails.
+            Device::Full => return Err(WriteError::NoSpace),
             Device::Stdout | Device::Stderr if buf.is_empty() => return Ok(0),
             Device::Stdout | Device::Stderr => {}
         }
@@ -698,7 +718,7 @@ impl Backend for Devices {
 
     fn seek_behavior(&self, h: &FileHandle) -> SeekBehavior {
         match h.get_typed::<Self>().0 {
-            DeviceFile::Device(Device::Null | Device::Zero | Device::URandom) => {
+            DeviceFile::Device(Device::Null | Device::Zero | Device::Full | Device::URandom) => {
                 SeekBehavior::ZeroPosition
             }
             DeviceFile::Device(
