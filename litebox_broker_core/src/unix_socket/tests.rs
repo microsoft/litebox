@@ -166,7 +166,8 @@ fn receive_message(
         ..Default::default()
     };
     Ok(
-        super::receive(&lease, &mut data, options)?.map(|(received, _)| {
+        super::receive(&lease, &mut data, options)?.map(|(received, delivery)| {
+            delivery.abandon(&process.core.unix_sockets);
             data.truncate(received.received);
             Message {
                 data,

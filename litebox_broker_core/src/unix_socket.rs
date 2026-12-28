@@ -20,13 +20,14 @@
 //! 3. one socket's incoming channel;
 //! 4. the broker's charge for queued data.
 //!
-//! A socket's readiness watchers are locked while none of these is held, and
-//! publishing reads the socket's state and delivers it to sinks under them,
-//! so every operation completes with its readiness delivered. A sink must
-//! therefore not release sockets, whose teardown may publish the socket being
-//! delivered. Sockets are published, and waiting senders woken, only once
-//! every other lock is released. Operations call the file service, and drop
-//! files and carried objects, without holding any lock.
+//! A socket's readiness watchers are locked while none of these is held.
+//! Publishing holds them while it reads the socket's readiness and passes it
+//! to sinks, so publications are serialized, and each reads the readiness
+//! after the change it follows. A sink must therefore not release sockets,
+//! whose teardown may publish the socket being published. Sockets are
+//! published, and waiting senders woken, only once every other lock is
+//! released. Operations call the file service, and drop files and carried
+//! objects, without holding any lock.
 //!
 //! Readiness reaches every reference's registration from the moment the
 //! reference exists, since another process can change a socket through a
@@ -1231,7 +1232,8 @@ impl UnixSockets {
         Ok(())
     }
 
-    /// Waits for a running collection to finish.
+    /// Waits for a running collection to finish finding and purging garbage,
+    /// though not to tear it down.
     fn synchronize_with_collector(&self) {
         drop(self.in_flight.lock());
     }
