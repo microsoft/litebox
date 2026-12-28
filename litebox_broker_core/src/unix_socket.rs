@@ -12,13 +12,13 @@
 //!
 //! Locks are taken only in this order:
 //!
-//! 0. the broker's registry of carried sockets, which also serializes the
+//! 1. the broker's registry of carried sockets, which also serializes the
 //!    collector;
-//! 1. one socket's state, or two in address order while one connects to the
+//! 2. one socket's state, or two in address order while one connects to the
 //!    other;
-//! 2. the broker's registry of names;
-//! 3. one socket's incoming channel;
-//! 4. the broker's charge for queued data.
+//! 3. the broker's registry of names;
+//! 4. one socket's incoming channel;
+//! 5. the broker's charge for queued data.
 //!
 //! A socket's readiness watchers are locked while none of these is held.
 //! Publishing holds them while it reads the socket's readiness and passes it
@@ -1126,9 +1126,6 @@ impl Lease {
 
 /// A process's hold on a Unix socket, through a reference, an open file, or a
 /// send underway, which keeps the socket from being garbage while it lasts.
-///
-/// Other clones of a socket's object, such as those a readiness check takes,
-/// do not hold it, so the collector disregards them.
 pub(crate) struct SocketHold(Arc<Socket>);
 
 impl SocketHold {
@@ -1164,8 +1161,7 @@ impl Drop for SocketHold {
     }
 }
 
-/// The Unix sockets of a broker: the names they hold, the charge for the
-/// data queued in them, and the sockets messages carry.
+/// The Unix sockets of a broker.
 pub(crate) struct UnixSockets {
     /// Socket holding each bound name.
     names: RwLock<HashMap<NameKey, Weak<Socket>>>,
@@ -1247,20 +1243,6 @@ impl UnixSockets {
     /// Reclaims the carried sockets that only messages queued in such sockets
     /// reach, discarding the messages queued for them, if garbage may have
     /// been left since the last collection.
-    ///
-    /// Like Linux's collector, this finds the carried sockets that no process
-    /// holds, and keeps those that messages queued in other sockets reach,
-    /// directly or through such sockets. The rest are garbage: no process can
-    /// receive from them, since receiving needs a hold that only a receive
-    /// from one of them could give. Discarding their messages drops the
-    /// carried references that keep them alive.
-    ///
-    /// Carried sockets join and leave flight only under the registry lock,
-    /// held throughout. A receive takes a carried reference out of a queue
-    /// before it stops counting it, so the reference keeps its socket live
-    /// meanwhile, and a peek that gives a process a reference to a carried
-    /// socket first waits for the lock. The sockets this finds thus stay
-    /// unreachable while it runs.
     fn collect_if_needed(&self) {
         while self.collect_garbage_pass() {}
     }
