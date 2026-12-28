@@ -329,6 +329,7 @@ impl From<litebox::fs::errors::ReadError> for Errno {
             litebox::fs::errors::ReadError::Io => Errno::EIO,
             litebox::fs::errors::ReadError::Fault => Errno::EFAULT,
             litebox::fs::errors::ReadError::InvalidOffset => Errno::EINVAL,
+            litebox::fs::errors::ReadError::PeerClosed { .. } => Errno::EIO,
             _ => unimplemented!(),
         }
     }

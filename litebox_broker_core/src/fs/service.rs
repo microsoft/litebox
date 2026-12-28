@@ -101,10 +101,6 @@ impl File {
         Ok(self.state.handle_path(Caller::new(process))?.map(Some))
     }
 
-    pub(crate) fn is_terminal(&self) -> bool {
-        self.terminal.is_some()
-    }
-
     pub(crate) fn terminal_control(
         &self,
         operation: TerminalOperation,
@@ -1220,10 +1216,6 @@ where
         let read = match read {
             Ok(read) => read,
             Err(ReadError::WouldBlock) => return Err(BrokerError::would_block(nonblocking)),
-            // TODO: `BrokerError::PeerClosed` is overloaded, so callers must also check
-            // `File::is_terminal`. Let callers tell a pending read from a new one (EIO vs.
-            // end-of-file) here instead, so `PeerClosed` is mapped in one place.
-            Err(ReadError::PeerClosed) => return Err(BrokerError::PeerClosed),
             Err(ReadError::Broker(error)) => return Err(error),
             Err(error) => return Ok(Err(file_read_error(error))),
         };
@@ -1701,10 +1693,7 @@ pub fn read(
         return Err(BrokerError::ResourceExhausted);
     }
     let file = file(process, handle, ObjectRights::WAIT)?;
-    match file.read(output, offset) {
-        Err(BrokerError::PeerClosed) if file.is_terminal() => Ok(Ok(0)),
-        result => result,
-    }
+    file.read(output, offset)
 }
 
 /// Writes bytes to a broker-owned open file.
@@ -2619,11 +2608,10 @@ fn file_read_error(error: ReadError) -> FileError {
     match error {
         ReadError::NotAFile => FileError::NotFile,
         ReadError::NotForReading => FileError::NotForReading,
-        ReadError::ClosedFd
-        | ReadError::Io
-        | ReadError::WouldBlock
-        | ReadError::PeerClosed
-        | ReadError::Broker(_) => FileError::Io,
+        ReadError::PeerClosed => FileError::PeerClosed,
+        ReadError::ClosedFd | ReadError::Io | ReadError::WouldBlock | ReadError::Broker(_) => {
+            FileError::Io
+        }
     }
 }
 
@@ -2937,7 +2925,7 @@ mod tests {
     }
 
     #[test]
-    fn pty_hangup_fails_pending_reads_but_not_new_reads() {
+    fn pty_hangup_reports_peer_closed_to_pending_and_new_reads() {
         use crate::fs::devices::Devices;
         use crate::random::TestRandomProvider;
         use crate::test_support::TestStdioProvider;
@@ -2994,10 +2982,14 @@ mod tests {
 
         let blocked = pending();
         process.close_object_reference(manager).unwrap();
-        assert_eq!(super::read(&process, subsidiary, &mut [0], None), Ok(Ok(0)));
-        assert_eq!(read(fd.into()), FdResponse::Io(0));
-        assert_eq!(read(blocked), FdResponse::FileFailed(FileError::Io));
-        assert_eq!(read(fd.into()), FdResponse::Io(0));
+        let peer_closed = FdResponse::FileFailed(FileError::PeerClosed);
+        assert_eq!(
+            super::read(&process, subsidiary, &mut [0], None),
+            Ok(Err(FileError::PeerClosed))
+        );
+        assert_eq!(read(fd.into()), peer_closed);
+        assert_eq!(read(blocked), peer_closed);
+        assert_eq!(read(fd.into()), peer_closed);
     }
 
     #[test]

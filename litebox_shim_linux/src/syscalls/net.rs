@@ -1662,7 +1662,7 @@ fn socket_io_errno(error: FdIoError) -> Errno {
         FdIoError::Unix(error) => error.into(),
         FdIoError::Fault => Errno::EFAULT,
         FdIoError::WriteClosed => Errno::EPIPE,
-        FdIoError::File(_) => Errno::EIO,
+        FdIoError::File(_) | FdIoError::PeerClosed { .. } => Errno::EIO,
     }
 }
 

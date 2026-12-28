@@ -260,6 +260,9 @@ wire_enum! {
         NotSyncable,
         #[error("the operation exceeds the caller's file size limit")]
         SizeLimitExceeded,
+        /// The peer of a paired endpoint, such as a pseudo-terminal's manager, has closed.
+        #[error("the peer has closed")]
+        PeerClosed,
     }
 }
 
