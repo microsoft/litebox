@@ -373,6 +373,19 @@ impl LinuxUserland {
                 })
                 .collect(),
             ),
+            // Barriers across this process's own threads.
+            (
+                libc::SYS_membarrier,
+                [
+                    libc::MEMBARRIER_CMD_PRIVATE_EXPEDITED,
+                    libc::MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED,
+                ]
+                .into_iter()
+                .map(|command| {
+                    SeccompRule::new(vec![arg_eq(0, as_arg(command)), arg_eq(1, 0)]).unwrap()
+                })
+                .collect(),
+            ),
             // misc
             (libc::SYS_getrandom, vec![]),
             // CPU-time accounting
@@ -1010,6 +1023,18 @@ impl litebox::platform::ThreadProvider for LinuxUserland {
 
     fn rewind_syscall(&self, ctx: &mut litebox_common_linux::PtRegs) {
         arch::rewind_syscall(ctx);
+    }
+
+    fn process_memory_barrier(&self) -> bool {
+        // SAFETY: `membarrier` takes no pointers and only orders memory accesses.
+        let membarrier = |command: libc::c_int| unsafe {
+            libc::syscall(libc::SYS_membarrier, command, 0, 0) == 0
+        };
+        // The host rejects the barrier until this process registers for it, which a process clone
+        // inherits.
+        membarrier(libc::MEMBARRIER_CMD_PRIVATE_EXPEDITED)
+            || (membarrier(libc::MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED)
+                && membarrier(libc::MEMBARRIER_CMD_PRIVATE_EXPEDITED))
     }
 
     #[cfg(debug_assertions)]

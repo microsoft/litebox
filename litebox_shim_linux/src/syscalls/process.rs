@@ -571,6 +571,9 @@ pub(crate) struct ProcessState<Platform: ShimPlatform> {
     /// the address space, a `vfork` child shares its parent's, `fork` copies it, and `execve` sets
     /// it back to true. Nothing else reads it yet, as LiteBox has no core dumps or `ptrace`.
     pub(crate) dumpable: AtomicBool,
+    /// Whether this process registered for `membarrier`'s private expedited barrier. Like
+    /// `dumpable`, this belongs to the address space, but `execve` clears it.
+    pub(crate) membarrier_registered: AtomicBool,
     /// Signals other processes send to this process and its children's exits, once opened.
     signals: once_cell::race::OnceBox<litebox::process::Signals<Platform>>,
     /// Watcher of `signals`.
@@ -721,6 +724,7 @@ impl<Platform: ShimPlatform> ProcessState<Platform> {
             children_pid_namespace_nested: AtomicBool::new(false),
             init_process: AtomicBool::new(false),
             dumpable: AtomicBool::new(true),
+            membarrier_registered: AtomicBool::new(false),
             signals: once_cell::race::OnceBox::new(),
             // Signals sent before they are opened are taken at the first check.
             signal_watcher: Arc::new(SignalWatcher {
@@ -2057,6 +2061,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
             dumpable: self.thread.process.dumpable.load(Ordering::Relaxed),
             no_new_privs: self.thread.no_new_privs.get(),
             cpu_affinity: self.thread.cpu_affinity(),
+            membarrier_registered: self
+                .thread
+                .process
+                .membarrier_registered
+                .load(Ordering::Relaxed),
             comm: self.comm.get(),
             blocked_signals,
             signal_actions,
@@ -4061,6 +4070,11 @@ const ALL_CPUS: u32 = (1 << NR_CPUS) - 1;
 /// The size of an affinity mask in guest memory, which is a whole number of words, as on Linux.
 const CPU_MASK_SIZE: usize = size_of::<usize>();
 
+/// `membarrier` commands.
+const MEMBARRIER_CMD_QUERY: i32 = 0;
+const MEMBARRIER_CMD_PRIVATE_EXPEDITED: i32 = 1 << 3;
+const MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED: i32 = 1 << 4;
+
 impl<Platform: ShimPlatform> Task<Platform> {
     /// Handle syscall `sched_getaffinity`, returning the number of bytes written to `mask`.
     ///
@@ -4157,6 +4171,46 @@ impl<Platform: ShimPlatform> Task<Platform> {
         match self.vfork.borrow().as_ref() {
             Some(vfork) => vfork.cpu_affinity,
             None => self.thread.cpu_affinity(),
+        }
+    }
+
+    /// Handle syscall `membarrier`.
+    ///
+    /// Only the private expedited barrier is supported, and only on platforms that provide
+    /// [`process_memory_barrier`](litebox::platform::ThreadProvider::process_memory_barrier).
+    /// Elsewhere this fails like a Linux kernel built without `membarrier`.
+    pub(crate) fn sys_membarrier(&self, command: i32, flags: u32) -> Result<usize, Errno> {
+        let registered = &self.process().membarrier_registered;
+        // Querying and registering issue a barrier too, to learn whether the platform has one.
+        let barrier = || {
+            if self.global.platform.process_memory_barrier() {
+                Ok(())
+            } else {
+                Err(Errno::ENOSYS)
+            }
+        };
+        if flags != 0 {
+            return Err(Errno::EINVAL);
+        }
+        match command {
+            MEMBARRIER_CMD_QUERY => {
+                barrier()?;
+                let supported =
+                    MEMBARRIER_CMD_PRIVATE_EXPEDITED | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED;
+                Ok(supported.cast_unsigned() as usize)
+            }
+            MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED => {
+                barrier()?;
+                registered.store(true, Ordering::Relaxed);
+                Ok(0)
+            }
+            MEMBARRIER_CMD_PRIVATE_EXPEDITED => {
+                if !registered.load(Ordering::Relaxed) {
+                    return Err(Errno::EPERM);
+                }
+                barrier().map(|()| 0)
+            }
+            _ => Err(Errno::EINVAL),
         }
     }
 
@@ -4463,6 +4517,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
         // read its file, or if the caller's real and effective IDs differ, which they don't in
         // LiteBox.
         self.thread.process.dumpable.store(true, Ordering::Relaxed);
+        self.thread
+            .process
+            .membarrier_registered
+            .store(false, Ordering::Relaxed);
 
         let reaped_before_exec = self.signals.reaps_children();
         self.signals.reset_for_exec();
@@ -7077,6 +7135,7 @@ mod fork_tests {
                 dumpable: true,
                 no_new_privs: false,
                 cpu_affinity: super::ALL_CPUS,
+                membarrier_registered: false,
                 comm: [0; litebox_common_linux::TASK_COMM_LEN],
                 blocked_signals,
                 signal_actions,

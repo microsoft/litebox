@@ -3947,6 +3947,10 @@ pub enum SyscallRequest {
         policy: SchedPolicy,
     },
     SchedYield,
+    Membarrier {
+        command: i32,
+        flags: u32,
+    },
     Futex {
         args: FutexArgs,
     },
@@ -4771,6 +4775,8 @@ impl SyscallRequest {
             Sysno::sched_get_priority_max => sys_req!(SchedGetPriorityMax { policy:? }),
             Sysno::sched_get_priority_min => sys_req!(SchedGetPriorityMin { policy:? }),
             Sysno::sched_yield => SyscallRequest::SchedYield,
+            // The third argument, a CPU ID, is only for commands LiteBox does not support.
+            Sysno::membarrier => sys_req!(Membarrier { command, flags }),
             Sysno::futex => Self::parse_futex(ctx, TimeParam::timespec_old, unsupported_einval)?,
             Sysno::execve => sys_req!(Execve { pathname:*, argv:*, envp:* }),
             Sysno::umask => sys_req!(Umask { mask }),

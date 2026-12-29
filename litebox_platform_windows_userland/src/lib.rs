@@ -1296,6 +1296,12 @@ impl<const ALIGN: usize> litebox::platform::ThreadProvider for WindowsUserland<A
             .wrapping_sub(litebox_trampoline::SYSCALL_ENTRY_INSTRUCTION_LEN);
     }
 
+    fn process_memory_barrier(&self) -> bool {
+        // SAFETY: This takes no arguments and only orders memory accesses.
+        unsafe { Win32_Threading::FlushProcessWriteBuffers() };
+        true
+    }
+
     #[cfg(debug_assertions)]
     fn run_test_thread<R>(f: impl FnOnce() -> R) -> R {
         let tls = TlsState::new();

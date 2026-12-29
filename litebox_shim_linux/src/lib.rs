@@ -714,6 +714,7 @@ impl<Platform: ShimPlatform> LinuxShim<Platform> {
             dumpable,
             no_new_privs,
             cpu_affinity,
+            membarrier_registered,
             comm,
             blocked_signals,
             signal_actions,
@@ -800,6 +801,11 @@ impl<Platform: ShimPlatform> LinuxShim<Platform> {
             .process()
             .dumpable
             .store(dumpable, core::sync::atomic::Ordering::Relaxed);
+        entrypoints
+            .task
+            .process()
+            .membarrier_registered
+            .store(membarrier_registered, core::sync::atomic::Ordering::Relaxed);
         // The broker starts each process without child reaping.
         if entrypoints.task.signals.reaps_children() {
             entrypoints.task.set_child_reaping(true);
@@ -1042,6 +1048,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     | SyscallRequest::SchedSetScheduler { .. }
                     | SyscallRequest::SchedGetPriorityMax { .. }
                     | SyscallRequest::SchedGetPriorityMin { .. }
+                    // The barrier and its registration belong to the shared address space.
+                    | SyscallRequest::Membarrier { .. }
                     | SyscallRequest::Prctl {
                         args: PrctlArg::GetDumpable
                             | PrctlArg::SetDumpable(_)
@@ -1867,6 +1875,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 // platform.
                 Ok(0)
             }
+            SyscallRequest::Membarrier { command, flags } => self.sys_membarrier(command, flags),
             SyscallRequest::Futex { args } => self.sys_futex(args),
             SyscallRequest::Umask { mask } => {
                 let old_mask = self.sys_umask(mask);

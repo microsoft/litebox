@@ -102,6 +102,18 @@ pub trait ThreadProvider: RawPointerProvider {
     /// [`EnterShim::syscall`]: crate::shim::EnterShim::syscall
     fn rewind_syscall(&self, ctx: &mut Self::ExecutionContext);
 
+    /// Makes every thread of the current process pass through a full memory barrier before this
+    /// returns, whether it is running the guest, running the shim, or not running at all.
+    ///
+    /// The caller then sees the accesses each thread made before its barrier, and each thread sees
+    /// after its barrier the accesses the caller made before this call. Threads that order their
+    /// accesses only against a caller of this therefore need just a compiler barrier.
+    ///
+    /// Returns whether the platform can do this. If not, nothing is ordered.
+    fn process_memory_barrier(&self) -> bool {
+        false
+    }
+
     /// Runs `f` on the current thread after performing any platform-specific
     /// thread registration needed for [`current_thread`](Self::current_thread)
     /// and related functionality to work.

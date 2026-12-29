@@ -126,6 +126,13 @@ pub struct PendingSignalQueues {
 /// the contents of each region that [has contents](ForkMemoryRegion::has_contents) back to back,
 /// in region order. Native fork reuses the inherited memory manager instead.
 #[derive(Clone)]
+#[cfg_attr(
+    target_arch = "aarch64",
+    expect(
+        clippy::struct_excessive_bools,
+        reason = "each is an independent process or thread flag"
+    )
+)]
 pub struct LinuxForkStartup {
     /// Real user ID.
     pub uid: u32,
@@ -145,6 +152,9 @@ pub struct LinuxForkStartup {
     pub no_new_privs: bool,
     /// The CPU affinity mask of the thread calling `fork`, which the child copies.
     pub cpu_affinity: u32,
+    /// Whether the process registered for `membarrier`'s private expedited barrier, which the
+    /// child copies with the address space.
+    pub membarrier_registered: bool,
     /// Command name.
     pub comm: [u8; TASK_COMM_LEN],
     /// Blocked signals.
@@ -418,6 +428,7 @@ impl LinuxForkStartup {
         output.push(u8::from(self.dumpable));
         output.push(u8::from(self.no_new_privs));
         push_u32(&mut output, self.cpu_affinity);
+        output.push(u8::from(self.membarrier_registered));
         push_u32(
             &mut output,
             u32::try_from(self.regions.len()).map_err(|_| LinuxProgramStartupError::TooLarge)?,
@@ -476,6 +487,7 @@ impl LinuxForkStartup {
         let dumpable = read_bool(&mut input)?;
         let no_new_privs = read_bool(&mut input)?;
         let cpu_affinity = read_u32(&mut input)?;
+        let membarrier_registered = read_bool(&mut input)?;
         let region_count = usize::try_from(read_u32(&mut input)?)
             .map_err(|_| LinuxProgramStartupError::Malformed)?;
         if region_count > input.len() / FORK_REGION_SIZE {
@@ -505,6 +517,7 @@ impl LinuxForkStartup {
             dumpable,
             no_new_privs,
             cpu_affinity,
+            membarrier_registered,
             comm,
             blocked_signals,
             signal_actions,
@@ -981,6 +994,7 @@ mod tests {
             dumpable: false,
             no_new_privs: true,
             cpu_affinity: 1,
+            membarrier_registered: true,
             comm: *b"python3\0\0\0\0\0\0\0\0\0",
             blocked_signals: SigSet::empty().with(Signal::SIGUSR1),
             signal_actions,
@@ -1027,7 +1041,7 @@ mod tests {
         assert!(decoded.signal_actions[0].mask.contains(Signal::SIGUSR2));
         assert_eq!(decoded.resource_limits, startup.resource_limits);
         assert!(!decoded.dumpable && decoded.no_new_privs);
-        assert_eq!(decoded.cpu_affinity, 1);
+        assert!(decoded.cpu_affinity == 1 && decoded.membarrier_registered);
         #[cfg(target_arch = "aarch64")]
         {
             assert_eq!(decoded.vector_state, startup.vector_state);
