@@ -7,7 +7,6 @@ repository = "https://github.com/microsoft/litebox"
 description = "A LiteBox shim that provides a Linux-compatible ABI"
 
 [dependencies]
-arrayvec = { version = "0.7.6", default-features = false }
 bitvec = { version = "1.0.1", default-features = false, features = ["alloc"] }
 bitflags = "2.13.1"
 litebox = { path = "../litebox/", version = "0.2.0" }

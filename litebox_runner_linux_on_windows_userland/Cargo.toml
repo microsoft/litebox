@@ -6,7 +6,7 @@ license = "MIT"
 repository = "https://github.com/microsoft/litebox"
 description = "Run Linux programs with LiteBox on unmodified Windows"
 
-[dependencies]
+[target.'cfg(windows)'.dependencies]
 anyhow = "1.0.97"
 clap = { version = "4.5.33", features = ["derive"] }
 litebox = { version = "0.2.0", path = "../litebox" }

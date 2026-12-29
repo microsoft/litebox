@@ -708,7 +708,6 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
- "glob",
  "petname",
  "tracing",
  "tracing-subscriber",
@@ -1580,13 +1579,11 @@ dependencies = [
  "arrayvec",
  "bitflags 2.13.1",
  "buddy_system_allocator",
- "either",
  "hashbrown",
  "litebox_util_log",
  "rangemap",
  "ringbuf",
  "slabmalloc",
- "smallvec",
  "smoltcp",
  "spin 0.9.8",
  "tar-no-std",
@@ -1683,7 +1680,6 @@ dependencies = [
  "libc",
  "litebox",
  "litebox_common_linux",
- "litebox_common_optee",
  "seccompiler",
  "spin 0.9.8",
  "syscalls",
@@ -1707,7 +1703,6 @@ dependencies = [
  "log",
  "modular-bitfield",
  "num_enum",
- "once_cell",
  "rand_chacha 0.10.0",
  "rand_core 0.10.1",
  "rangemap",
@@ -1845,7 +1840,6 @@ dependencies = [
 name = "litebox_shim_linux"
 version = "0.2.0"
 dependencies = [
- "arrayvec",
  "bitflags 2.13.1",
  "bitvec",
  "libc",
