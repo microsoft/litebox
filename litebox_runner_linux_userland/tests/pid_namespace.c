@@ -583,6 +583,50 @@ static void vfork_makes_a_first_process(void) {
     CHECK(exited_with(child, 0));
 }
 
+static int check_vfork_affinity(void *arg) {
+    pid_t parent = *(pid_t *)arg;
+    pid_t self = gettid();
+    cpu_set_t mask;
+    if (sched_getaffinity(self, sizeof(mask), &mask) != 0) {
+        _exit(1);
+    }
+    if (CPU_COUNT(&mask) > 1) {
+        for (int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
+            if (CPU_ISSET(cpu, &mask)) {
+                CPU_CLR(cpu, &mask);
+                break;
+            }
+        }
+    }
+    if (sched_setaffinity(self, sizeof(mask), &mask) != 0) {
+        _exit(2);
+    }
+    cpu_set_t other;
+    int hidden = sched_getaffinity(parent, sizeof(other), &other) == -1 && errno == ESRCH;
+    int denied = sched_setaffinity(parent, sizeof(mask), &mask) == -1 && errno == ESRCH;
+    _exit(hidden && denied ? 0 : 3);
+}
+
+static void vfork_affinity_respects_the_child_namespace(void) {
+    // The test root and the new child both have ID 1. Use a parent with a distinct, live TID.
+    pid_t helper = fork();
+    REQUIRE(helper >= 0);
+    if (helper == 0) {
+        pid_t parent = gettid();
+        cpu_set_t before, after;
+        if (parent <= 1 || sched_getaffinity(0, sizeof(before), &before) != 0) {
+            _exit(1);
+        }
+        pid_t child = clone(check_vfork_affinity, vfork_stack + sizeof vfork_stack,
+                            CLONE_VM | CLONE_VFORK | CLONE_NEWPID | SIGCHLD, &parent);
+        if (child <= 0 || !exited_with(child, 0)) {
+            _exit(2);
+        }
+        _exit(sched_getaffinity(0, sizeof(after), &after) == 0 && CPU_EQUAL(&before, &after) ? 0 : 3);
+    }
+    CHECK(exited_with(helper, 0));
+}
+
 // Runs in a vfork-style child with a new namespace, and exits with whether it could signal itself.
 static int kill_own_id(void *unused) {
     (void)unused;
@@ -853,6 +897,7 @@ int main(int argc, char **argv) {
     the_namespace_ends_with_its_first_process();
     clone_parent_makes_a_sibling();
     vfork_makes_a_first_process();
+    vfork_affinity_respects_the_child_namespace();
     a_vfork_first_process_ignores_its_own_sigkill();
     setns_joins_a_process_s_namespace();
     setns_checks_its_arguments();

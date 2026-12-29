@@ -84,19 +84,26 @@ static void *run_thread(void *arg) {
 
 struct vfork_child {
     int first, second;
+    char **args;
 };
 
-// Changes only the child's mask, then leaves without running the parent's exit handlers.
+// The new image must inherit the child's changed mask, not the parent's.
 static int run_vfork_child(void *arg) {
     struct vfork_child *child = arg;
-    int inherited = pinned(0) == child->first;
-    int changed = pin(0, child->second) == 0 && pinned(0) == child->second;
-    _exit(inherited && changed ? 0 : 1);
+    if (pinned(0) != child->first || pin(0, child->second) != 0 || pinned(0) != child->second) {
+        _exit(1);
+    }
+    execv(child->args[0], child->args);
+    _exit(127);
 }
 
 static void test_affinity(char *self_path) {
     cpu_set_t all;
-    CHECK(sched_getaffinity(0, sizeof(all), &all) == 0);
+    if (sched_getaffinity(0, sizeof(all), &all) != 0) {
+        perror("sched_getaffinity");
+        failures++;
+        return;
+    }
     int cpus[2];
     int found = 0;
     for (int cpu = 0; cpu < CPU_SETSIZE && found < 2; cpu++) {
@@ -104,11 +111,11 @@ static void test_affinity(char *self_path) {
             cpus[found++] = cpu;
         }
     }
-    if (found < 2) {
-        printf("needs two CPUs\n");
+    CHECK(found > 0);
+    if (found == 0) {
         return;
     }
-    int first = cpus[0], second = cpus[1];
+    int first = cpus[0];
 
     // The raw call returns the mask's size, a whole number of words.
     unsigned long words[CPU_SETSIZE / (8 * sizeof(unsigned long))] = {0};
@@ -135,6 +142,10 @@ static void test_affinity(char *self_path) {
 
     CHECK(pin(gettid(), first) == 0 && pinned(0) == first && pinned(getpid()) == first);
 
+    if (found < 2) {
+        return;
+    }
+    int second = cpus[1];
     struct thread thread = {.first = first, .second = second};
     pthread_t handle;
     CHECK(pthread_barrier_init(&thread.barrier, NULL, 2) == 0);
@@ -153,15 +164,16 @@ static void test_affinity(char *self_path) {
     CHECK(exited_zero(child));
     CHECK(pinned(0) == first);
 
-    struct vfork_child vfork_child = {.first = first, .second = second};
+    char cpu[16];
+    snprintf(cpu, sizeof(cpu), "%d", second);
+    char *args[] = {self_path, "exec-child", cpu, NULL};
+    struct vfork_child vfork_child = {.first = first, .second = second, .args = args};
     child = clone(run_vfork_child, vfork_stack + sizeof(vfork_stack),
                   CLONE_VM | CLONE_VFORK | SIGCHLD, &vfork_child);
     CHECK(exited_zero(child));
     CHECK(pinned(0) == first);
 
-    char cpu[16];
     snprintf(cpu, sizeof(cpu), "%d", first);
-    char *args[] = {self_path, "exec-child", cpu, NULL};
     CHECK(posix_spawn(&child, self_path, NULL, NULL, args, environ) == 0 && exited_zero(child));
     child = fork();
     if (child == 0) {

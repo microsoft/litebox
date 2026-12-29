@@ -4060,7 +4060,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
         if len < CPU_MASK_SIZE || !len.is_multiple_of(size_of::<usize>()) {
             return Err(Errno::EINVAL);
         }
-        let cpus = if self.names_current_thread(pid) {
+        let pid = self.affinity_target_tid(pid)?;
+        let cpus = if pid == 0 {
             self.cpu_affinity()
         } else if let Some(thread) = self.process().remote_thread(pid) {
             thread.cpu_affinity.load(Ordering::Relaxed)
@@ -4091,7 +4092,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let cpus = u32::try_from(usize::from_ne_bytes(bytes) & ALL_CPUS as usize)
             .expect("the mask of every CPU fits");
 
-        let remote = if self.names_current_thread(pid) {
+        let pid = self.affinity_target_tid(pid)?;
+        let remote = if pid == 0 {
             None
         } else {
             let thread = self.process().remote_thread(pid);
@@ -4108,9 +4110,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
         Ok(())
     }
 
-    /// Returns whether `pid` names the calling thread, as zero does.
-    fn names_current_thread(&self, pid: i32) -> bool {
-        pid == 0 || pid == self.sys_gettid()
+    /// Returns zero for the caller, or a TID visible to it before looking in the parent's thread
+    /// map during `vfork`.
+    fn affinity_target_tid(&self, pid: i32) -> Result<i32, Errno> {
+        if pid == 0 || pid == self.sys_gettid() {
+            Ok(0)
+        } else {
+            self.translate_id_for_requests(pid)
+        }
     }
 
     /// Returns the CPUs the calling thread may run on, which a `vfork` child keeps its own copy of.
