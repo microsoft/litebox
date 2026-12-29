@@ -765,7 +765,7 @@ fn region_range(region: UserRange) -> Range<usize> {
 /// broker accesses them, and the control ring, populated now. Nothing unmaps,
 /// remaps, or protects either: the runner's calls are confined to the
 /// runner-managed area, the kernel maps both only here, and a fork leaves
-/// pinned leaves as they are.
+/// pinned leaves as they are. Pinning precedes the process's first run.
 fn pin_broker_memory(
     platform: &VmKernel,
     address_space: AddressSpaceId,
