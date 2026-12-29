@@ -14,7 +14,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::mem::offset_of;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::time::Duration;
 #[cfg(target_arch = "aarch64")]
 use litebox::arch::aarch64::vector::SveVectorLength;
@@ -349,7 +349,7 @@ impl<Platform: ShimPlatform> ThreadState<Platform> {
         signals: &SignalState<Platform>,
         limits: ResourceLimitValues,
     ) -> Self {
-        let remote = Arc::new(ThreadRemote::new(signals.active_pending_queue()));
+        let remote = Arc::new(ThreadRemote::new(signals.active_pending_queue(), ALL_CPUS));
         Self {
             init_state: Cell::new(ThreadInitState::None),
             process: Arc::new(ProcessState::new(
@@ -370,9 +370,9 @@ impl<Platform: ShimPlatform> ThreadState<Platform> {
     }
 
     pub(crate) fn new_thread(&self, tid: i32, signals: &SignalState<Platform>) -> Option<Self> {
-        let remote = self
-            .process
-            .attach_thread(tid, signals.active_pending_queue())?;
+        let remote =
+            self.process
+                .attach_thread(tid, signals.active_pending_queue(), self.cpu_affinity())?;
         Some(Self {
             init_state: Cell::new(ThreadInitState::None),
             process: self.process.clone(),
@@ -386,6 +386,20 @@ impl<Platform: ShimPlatform> ThreadState<Platform> {
             #[cfg(target_arch = "aarch64")]
             sve_vl_inherit: Cell::new(self.sve_vl_inherit.get()),
         })
+    }
+
+    /// Returns the CPUs this thread may run on.
+    fn cpu_affinity(&self) -> u32 {
+        self.remote.cpu_affinity.load(Ordering::Relaxed)
+    }
+
+    /// Sets the CPUs this thread may run on to those in `cpus` that exist, unless none do.
+    pub(crate) fn set_cpu_affinity(&self, cpus: u32) {
+        if cpus & ALL_CPUS != 0 {
+            self.remote
+                .cpu_affinity
+                .store(cpus & ALL_CPUS, Ordering::Relaxed);
+        }
     }
 
     /// The private signal queue that remains attached to this thread across exec rebinding.
@@ -508,14 +522,19 @@ struct ThreadRemote<Platform: ShimPlatform> {
     /// Handle to interrupt waits on this thread.
     handle: once_cell::race::OnceBox<litebox::event::wait::ThreadHandle<Platform>>,
     pending_signals: Arc<Mutex<Platform, PendingSignals>>,
+    /// The CPUs `sched_setaffinity` last allowed this thread, a nonempty subset of [`ALL_CPUS`].
+    /// Threads and processes created by this thread start with a copy, and `execve` keeps it.
+    /// LiteBox only reports it, as the host schedules the thread.
+    cpu_affinity: AtomicU32,
 }
 
 impl<Platform: ShimPlatform> ThreadRemote<Platform> {
-    fn new(pending_signals: Arc<Mutex<Platform, PendingSignals>>) -> Self {
+    fn new(pending_signals: Arc<Mutex<Platform, PendingSignals>>, cpu_affinity: u32) -> Self {
         Self {
             is_exiting: AtomicBool::new(false),
             handle: once_cell::race::OnceBox::new(),
             pending_signals,
+            cpu_affinity: AtomicU32::new(cpu_affinity),
         }
     }
 
@@ -717,6 +736,11 @@ impl<Platform: ShimPlatform> ProcessState<Platform> {
         self.inner.lock().threads.contains_key(&tid)
     }
 
+    /// Returns the state of this process's thread `tid`, if it has one.
+    fn remote_thread(&self, tid: i32) -> Option<Arc<ThreadRemote<Platform>>> {
+        self.inner.lock().threads.get(&tid).cloned()
+    }
+
     /// Queues `signal` with `siginfo` on the private queue of this process's thread `tid`, unless
     /// `handlers` ignore it and the thread does not block it, applying init's signal rules if this
     /// process is an init process, then interrupts the thread so it takes the signal.
@@ -789,9 +813,10 @@ impl<Platform: ShimPlatform> ProcessState<Platform> {
         &self,
         tid: i32,
         pending_signals: Arc<Mutex<Platform, PendingSignals>>,
+        cpu_affinity: u32,
     ) -> Option<Arc<ThreadRemote<Platform>>> {
         // Allocate outside the lock.
-        let remote = Arc::new(ThreadRemote::new(pending_signals));
+        let remote = Arc::new(ThreadRemote::new(pending_signals, cpu_affinity));
         let mut inner = self.inner.lock();
         if inner.group_exit || inner.is_killing_other_threads {
             return None;
@@ -2018,6 +2043,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             resource_limits: self.thread.process.limits.get(),
             dumpable: self.thread.process.dumpable.load(Ordering::Relaxed),
             no_new_privs: self.thread.no_new_privs.get(),
+            cpu_affinity: self.thread.cpu_affinity(),
             comm: self.comm.get(),
             blocked_signals,
             signal_actions,
@@ -2295,6 +2321,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             child_init_process,
             resource_limits,
             no_new_privs: self.thread.no_new_privs.get(),
+            cpu_affinity: self.thread.cpu_affinity(),
             parent_context,
             // Callers may keep values in callee-saved vector registers across the call.
             parent_vector_state: self.global.platform.get_guest_vector_state(),
@@ -4011,26 +4038,87 @@ fn set_ids(current: [u32; 3], request: SetIds, privileged: bool) -> Result<usize
 }
 
 /// Number of CPUs
-const NR_CPUS: usize = 2;
+const NR_CPUS: u32 = 2;
 
-pub(crate) struct CpuSet {
-    bits: bitvec::vec::BitVec<u8>,
-}
+/// The affinity mask of every CPU.
+const ALL_CPUS: u32 = (1 << NR_CPUS) - 1;
 
-impl CpuSet {
-    pub(crate) fn as_bytes(&self) -> &[u8] {
-        self.bits.as_raw_slice()
-    }
-}
+/// The size of an affinity mask in guest memory, which is a whole number of words, as on Linux.
+const CPU_MASK_SIZE: usize = size_of::<usize>();
 
 impl<Platform: ShimPlatform> Task<Platform> {
-    /// Handle syscall `sched_getaffinity`.
+    /// Handle syscall `sched_getaffinity`, returning the number of bytes written to `mask`.
     ///
-    /// Note this is a dummy implementation that always returns the same CPU set
-    pub(crate) fn sys_sched_getaffinity(&self, _pid: Option<i32>) -> CpuSet {
-        let mut cpuset = bitvec::bitvec![u8, bitvec::order::Lsb0; 0; NR_CPUS];
-        cpuset.iter_mut().for_each(|mut b| *b = true);
-        CpuSet { bits: cpuset }
+    /// A thread of another process is reported as allowed every CPU, as only its own process knows
+    /// its mask.
+    pub(crate) fn sys_sched_getaffinity(
+        &self,
+        pid: i32,
+        len: usize,
+        mask: UserPtrMut<u8>,
+    ) -> Result<usize, Errno> {
+        if len < CPU_MASK_SIZE || !len.is_multiple_of(size_of::<usize>()) {
+            return Err(Errno::EINVAL);
+        }
+        let cpus = if self.names_current_thread(pid) {
+            self.cpu_affinity()
+        } else if let Some(thread) = self.process().remote_thread(pid) {
+            thread.cpu_affinity.load(Ordering::Relaxed)
+        } else if self.has_process_or_thread(pid)? {
+            ALL_CPUS
+        } else {
+            return Err(Errno::ESRCH);
+        };
+        mask.copy_from_slice::<Platform>(0, &(cpus as usize).to_ne_bytes())
+            .ok_or(Errno::EFAULT)?;
+        Ok(CPU_MASK_SIZE)
+    }
+
+    /// Handle syscall `sched_setaffinity`.
+    ///
+    /// The mask is recorded for `sched_getaffinity` but does not affect scheduling, which is up to
+    /// the host. Threads of other processes are out of reach.
+    pub(crate) fn sys_sched_setaffinity(
+        &self,
+        pid: i32,
+        len: usize,
+        mask: UserPtr<u8>,
+    ) -> Result<(), Errno> {
+        // Like Linux, a short mask is zero-extended and the excess of a long one is ignored.
+        let mut bytes = [0; CPU_MASK_SIZE];
+        let len = len.min(CPU_MASK_SIZE);
+        bytes[..len].copy_from_slice(&mask.to_owned_slice::<Platform>(len).ok_or(Errno::EFAULT)?);
+        let cpus = u32::try_from(usize::from_ne_bytes(bytes) & ALL_CPUS as usize)
+            .expect("the mask of every CPU fits");
+
+        let remote = if self.names_current_thread(pid) {
+            None
+        } else {
+            let thread = self.process().remote_thread(pid);
+            Some(thread.ok_or_else(|| self.unreachable_target_error(pid))?)
+        };
+        if cpus == 0 {
+            return Err(Errno::EINVAL);
+        }
+        match (remote, self.vfork.borrow_mut().as_mut()) {
+            (Some(thread), _) => thread.cpu_affinity.store(cpus, Ordering::Relaxed),
+            (None, Some(vfork)) => vfork.cpu_affinity = cpus,
+            (None, None) => self.thread.set_cpu_affinity(cpus),
+        }
+        Ok(())
+    }
+
+    /// Returns whether `pid` names the calling thread, as zero does.
+    fn names_current_thread(&self, pid: i32) -> bool {
+        pid == 0 || pid == self.sys_gettid()
+    }
+
+    /// Returns the CPUs the calling thread may run on, which a `vfork` child keeps its own copy of.
+    fn cpu_affinity(&self) -> u32 {
+        match self.vfork.borrow().as_ref() {
+            Some(vfork) => vfork.cpu_affinity,
+            None => self.thread.cpu_affinity(),
+        }
     }
 
     /// Handle syscall `sched_getscheduler`.
@@ -4176,6 +4264,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             umask,
             resource_limits,
             no_new_privs: self.no_new_privs(),
+            cpu_affinity: self.cpu_affinity(),
             #[cfg(target_arch = "aarch64")]
             sve_vl_inherit: self.thread.sve_vl_inherit.get(),
             path,
@@ -6888,6 +6977,7 @@ mod fork_tests {
                 resource_limits: task.process().limits.get(),
                 dumpable: true,
                 no_new_privs: false,
+                cpu_affinity: super::ALL_CPUS,
                 comm: [0; litebox_common_linux::TASK_COMM_LEN],
                 blocked_signals,
                 signal_actions,

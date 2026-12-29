@@ -1,0 +1,182 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+// litebox-test: multiprocess
+
+// Checks CPU affinity masks: argument checks, and that threads, fork, vfork and execve carry a
+// thread's mask. Usage: scheduling [exec-child CPU]; an exec-child exits 0 if
+// CPU is the only one it may run on.
+
+#define _GNU_SOURCE
+#include <errno.h>
+#include <pthread.h>
+#include <sched.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern char **environ;
+
+static int failures;
+
+#define CHECK(condition)                                                                           \
+    do {                                                                                           \
+        if (!(condition)) {                                                                        \
+            printf("failed line=%d errno=%d\n", __LINE__, errno);                                  \
+            failures++;                                                                            \
+        }                                                                                          \
+    } while (0)
+#define CHECK_ERRNO(call, expected) CHECK((errno = 0, (call) == -1 && errno == (expected)))
+
+// No process or thread has this ID, which is past Linux's largest `pid_max`.
+#define NO_SUCH_TID 0x7fffffff
+
+static char vfork_stack[64 * 1024] __attribute__((aligned(16)));
+
+// Sets the mask of `tid` to `cpu` alone.
+static int pin(int tid, int cpu) {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(cpu, &set);
+    return sched_setaffinity(tid, sizeof(set), &set);
+}
+
+// Returns the only CPU in the mask of `tid`, or -1 if it has several.
+static int pinned(int tid) {
+    cpu_set_t set;
+    if (sched_getaffinity(tid, sizeof(set), &set) != 0 || CPU_COUNT(&set) != 1) {
+        return -1;
+    }
+    for (int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
+        if (CPU_ISSET(cpu, &set)) {
+            return cpu;
+        }
+    }
+    return -1;
+}
+
+static int exited_zero(pid_t pid) {
+    int status;
+    return pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+           WEXITSTATUS(status) == 0;
+}
+
+struct thread {
+    int first, second;
+    int tid;
+    pthread_barrier_t barrier;
+};
+
+static void *run_thread(void *arg) {
+    struct thread *thread = arg;
+    thread->tid = gettid();
+    CHECK(pinned(0) == thread->first);
+    pthread_barrier_wait(&thread->barrier);
+    // The main thread changes this thread's mask by its ID.
+    pthread_barrier_wait(&thread->barrier);
+    CHECK(pinned(0) == thread->second);
+    return NULL;
+}
+
+struct vfork_child {
+    int first, second;
+};
+
+// Changes only the child's mask, then leaves without running the parent's exit handlers.
+static int run_vfork_child(void *arg) {
+    struct vfork_child *child = arg;
+    int inherited = pinned(0) == child->first;
+    int changed = pin(0, child->second) == 0 && pinned(0) == child->second;
+    _exit(inherited && changed ? 0 : 1);
+}
+
+static void test_affinity(char *self_path) {
+    cpu_set_t all;
+    CHECK(sched_getaffinity(0, sizeof(all), &all) == 0);
+    int cpus[2];
+    int found = 0;
+    for (int cpu = 0; cpu < CPU_SETSIZE && found < 2; cpu++) {
+        if (CPU_ISSET(cpu, &all)) {
+            cpus[found++] = cpu;
+        }
+    }
+    if (found < 2) {
+        printf("needs two CPUs\n");
+        return;
+    }
+    int first = cpus[0], second = cpus[1];
+
+    // The raw call returns the mask's size, a whole number of words.
+    unsigned long words[CPU_SETSIZE / (8 * sizeof(unsigned long))] = {0};
+    long size = syscall(SYS_sched_getaffinity, 0, sizeof(words), words);
+    CHECK(size >= (long)sizeof(long) && size % sizeof(long) == 0);
+    CHECK_ERRNO(syscall(SYS_sched_getaffinity, 0, 0, words), EINVAL);
+    CHECK_ERRNO(syscall(SYS_sched_getaffinity, 0, size + 1, words), EINVAL);
+    CHECK_ERRNO(syscall(SYS_sched_getaffinity, 0, size, NULL), EFAULT);
+    CHECK_ERRNO(syscall(SYS_sched_getaffinity, NO_SUCH_TID, size, words), ESRCH);
+    CHECK_ERRNO(syscall(SYS_sched_getaffinity, -1, size, words), ESRCH);
+
+    // Setting the mask that was read succeeds, as .NET does for each thread it starts.
+    CHECK(sched_setaffinity(0, sizeof(all), &all) == 0);
+    unsigned long none = 0;
+    CHECK_ERRNO(syscall(SYS_sched_setaffinity, 0, sizeof(none), &none), EINVAL);
+    CHECK_ERRNO(syscall(SYS_sched_setaffinity, 0, 0, words), EINVAL);
+    CHECK_ERRNO(syscall(SYS_sched_setaffinity, 0, sizeof(none), NULL), EFAULT);
+    CHECK_ERRNO(syscall(SYS_sched_setaffinity, NO_SUCH_TID, sizeof(words), words), ESRCH);
+    CHECK_ERRNO(syscall(SYS_sched_setaffinity, -1, sizeof(words), words), ESRCH);
+    if (first < 8) {
+        unsigned char byte = 1 << first;
+        CHECK(syscall(SYS_sched_setaffinity, 0, 1, &byte) == 0 && pinned(0) == first);
+    }
+
+    CHECK(pin(gettid(), first) == 0 && pinned(0) == first && pinned(getpid()) == first);
+
+    struct thread thread = {.first = first, .second = second};
+    pthread_t handle;
+    CHECK(pthread_barrier_init(&thread.barrier, NULL, 2) == 0);
+    CHECK(pthread_create(&handle, NULL, run_thread, &thread) == 0);
+    pthread_barrier_wait(&thread.barrier);
+    CHECK(pin(thread.tid, second) == 0 && pinned(thread.tid) == second && pinned(0) == first);
+    pthread_barrier_wait(&thread.barrier);
+    CHECK(pthread_join(handle, NULL) == 0);
+
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        int inherited = pinned(0) == first;
+        _exit(inherited && pin(0, second) == 0 && pinned(0) == second ? 0 : 1);
+    }
+    CHECK(exited_zero(child));
+    CHECK(pinned(0) == first);
+
+    struct vfork_child vfork_child = {.first = first, .second = second};
+    child = clone(run_vfork_child, vfork_stack + sizeof(vfork_stack),
+                  CLONE_VM | CLONE_VFORK | SIGCHLD, &vfork_child);
+    CHECK(exited_zero(child));
+    CHECK(pinned(0) == first);
+
+    char cpu[16];
+    snprintf(cpu, sizeof(cpu), "%d", first);
+    char *args[] = {self_path, "exec-child", cpu, NULL};
+    CHECK(posix_spawn(&child, self_path, NULL, NULL, args, environ) == 0 && exited_zero(child));
+    child = fork();
+    if (child == 0) {
+        execv(self_path, args);
+        _exit(127);
+    }
+    CHECK(exited_zero(child));
+
+    CHECK(sched_setaffinity(0, sizeof(all), &all) == 0);
+}
+
+int main(int argc, char **argv) {
+    if (argc == 3 && strcmp(argv[1], "exec-child") == 0) {
+        return pinned(0) == atoi(argv[2]) ? 0 : 1;
+    }
+    test_affinity(argv[0]);
+    return failures != 0;
+}

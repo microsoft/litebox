@@ -549,6 +549,7 @@ impl<Platform: ShimPlatform> LinuxShim<Platform> {
             umask,
             resource_limits,
             no_new_privs,
+            cpu_affinity,
             #[cfg(target_arch = "aarch64")]
             sve_vl_inherit,
             execfn,
@@ -618,6 +619,9 @@ impl<Platform: ShimPlatform> LinuxShim<Platform> {
             },
         };
         entrypoints.task.thread.no_new_privs.set(no_new_privs);
+        if let Some(cpu_affinity) = cpu_affinity {
+            entrypoints.task.thread.set_cpu_affinity(cpu_affinity);
+        }
         #[cfg(target_arch = "aarch64")]
         entrypoints.task.thread.sve_vl_inherit.set(sve_vl_inherit);
         // A program started by `execve` keeps an ignored `SIGCHLD`, while the broker starts
@@ -709,6 +713,7 @@ impl<Platform: ShimPlatform> LinuxShim<Platform> {
             resource_limits,
             dumpable,
             no_new_privs,
+            cpu_affinity,
             comm,
             blocked_signals,
             signal_actions,
@@ -764,6 +769,7 @@ impl<Platform: ShimPlatform> LinuxShim<Platform> {
             resource_limits,
         );
         thread.no_new_privs.set(no_new_privs);
+        thread.set_cpu_affinity(cpu_affinity);
         #[cfg(target_arch = "aarch64")]
         thread.sve_vl_inherit.set(sve_vl_inherit);
         thread.set_forked_init_state(
@@ -1028,6 +1034,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     | SyscallRequest::Getrlimit { .. }
                     | SyscallRequest::Setrlimit { .. }
                     | SyscallRequest::Prlimit { pid: 0, .. }
+                    | SyscallRequest::SchedGetAffinity { .. }
+                    | SyscallRequest::SchedSetAffinity { .. }
                     | SyscallRequest::Prctl {
                         args: PrctlArg::GetDumpable
                             | PrctlArg::SetDumpable(_)
@@ -1831,15 +1839,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 self.sys_getdirent64(fd, dirp, count)
             }
             SyscallRequest::SchedGetAffinity { pid, len, mask } => {
-                let cpuset = self.sys_sched_getaffinity(pid);
-                let raw_bytes = cpuset.as_bytes();
-                if len < raw_bytes.len() || len & (core::mem::size_of::<usize>() - 1) != 0 {
-                    Err(Errno::EINVAL)
-                } else {
-                    mask.copy_from_slice::<Platform>(0, raw_bytes)
-                        .map(|()| raw_bytes.len())
-                        .ok_or(Errno::EFAULT)
-                }
+                self.sys_sched_getaffinity(pid, len, mask)
+            }
+            SyscallRequest::SchedSetAffinity { pid, len, mask } => {
+                syscall!(sys_sched_setaffinity(pid, len, mask))
             }
             SyscallRequest::SchedGetParam { pid, param } => {
                 syscall!(sys_sched_getparam(pid, param))
@@ -1948,6 +1951,8 @@ struct VforkState<Platform: ShimPlatform> {
     resource_limits: litebox_common_linux::ResourceLimitValues,
     /// The child's `no_new_privs`, which starts as the calling thread's.
     no_new_privs: bool,
+    /// The child's CPU affinity mask, which starts as the calling thread's.
+    cpu_affinity: u32,
     parent_context: litebox_common_linux::PtRegs,
     /// The parent's floating-point and vector state, which the child may change.
     parent_vector_state: litebox_common_linux::GuestVectorState,

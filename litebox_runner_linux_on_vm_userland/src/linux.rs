@@ -162,6 +162,7 @@ fn serve_requests(
         umask: None,
         resource_limits: None,
         no_new_privs: false,
+        cpu_affinity: None,
         execfn: None,
     };
     let program = shim
@@ -255,6 +256,7 @@ fn run_launched(
         umask,
         resource_limits,
         no_new_privs,
+        cpu_affinity,
         path,
         execfn,
         argv,
@@ -279,6 +281,7 @@ fn run_launched(
         umask: Some(umask),
         resource_limits: Some(resource_limits),
         no_new_privs,
+        cpu_affinity: Some(cpu_affinity),
         execfn: Some(execfn),
     };
     let program = shim
