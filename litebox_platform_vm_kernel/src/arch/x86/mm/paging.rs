@@ -488,6 +488,7 @@ impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
         flags: VmFlags,
         populate_pages: bool,
     ) -> Result<UserMutPtr<u8>, page_mgmt::AllocationError> {
+        self.assert_unpinned(range);
         if populate_pages {
             let flags = vmflags_to_pteflags(flags);
             for addr in range {
@@ -545,6 +546,7 @@ impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
         if range.is_empty() {
             return Ok(());
         }
+        self.assert_unpinned(range);
         let start = Page::<Size4KiB>::from_start_address(VirtAddr::new(range.start() as _))
             .or(Err(page_mgmt::DeallocationError::Unaligned))?;
         let end = Page::<Size4KiB>::from_start_address(VirtAddr::new(range.end() as _))
@@ -663,6 +665,7 @@ impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
         range: PageRange<ALIGN>,
         new_flags: VmFlags,
     ) -> Result<(), page_mgmt::PermissionUpdateError> {
+        self.assert_unpinned(range);
         let start = VirtAddr::new(range.start() as _);
         let end = VirtAddr::new(range.end() as _);
         let new_flags = vmflags_to_pteflags(new_flags) & Self::MPROTECT_PTE_MASK;
@@ -702,10 +705,16 @@ impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
         .map_err(|HugePage| page_mgmt::PermissionUpdateError::PlatformFailure)
     }
 
-    /// The frames of `range`, all present, user-accessible, and writable
-    /// (so none shared), which [`Self::clone_user_mappings`] leaves out of
-    /// clones (so they are never shared), until [`Self::unpin`]; `None` if
-    /// any is not.
+    /// Only private frames can be pinned. In particular, shrinking shared
+    /// memory can remove writable leaves via [`Self::zap_shmem_leaves`].
+    fn pinnable(flags: PageTableFlags) -> bool {
+        flags.contains(
+            PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::WRITABLE,
+        ) && !flags.intersects(COW | SHARED | SHMEM)
+    }
+
+    /// Returns the frames of `range` if all are private, present, user-accessible
+    /// and writable. [`Self::clone_user_mappings`] skips them until [`Self::unpin`].
     pub(crate) fn pin(&self, range: PageRange<ALIGN>) -> Option<Box<[PhysFrame]>> {
         let inner = self.inner.lock();
         let frames = range
@@ -715,14 +724,7 @@ impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
                     frame: MappedFrame::Size4KiB(frame),
                     offset: _,
                     flags,
-                } if flags.contains(
-                    PageTableFlags::PRESENT
-                        | PageTableFlags::USER_ACCESSIBLE
-                        | PageTableFlags::WRITABLE,
-                ) =>
-                {
-                    Some(frame)
-                }
+                } if Self::pinnable(flags) => Some(frame),
                 _ => None,
             })
             .collect::<Option<Box<_>>>()?;
@@ -740,19 +742,31 @@ impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
         pinned.swap_remove(index);
     }
 
+    /// Checks existing pins only. The spin lock cannot span a TLB shootdown.
+    #[track_caller]
+    fn assert_unpinned(&self, range: PageRange<ALIGN>) {
+        let range = range.start()..range.end();
+        let overlaps = self
+            .pinned
+            .lock()
+            .iter()
+            .any(|pin| pin.start < range.end && range.start < pin.end);
+        assert!(!overlaps, "{range:#x?} overlaps pinned pages");
+    }
+
     /// Pins `range` as [`Self::pin`] does, but its pages need not be present:
     /// [`Self::pinned_frame`] finds each, populating it if it has no leaf.
     ///
     /// # Safety
     ///
-    /// Until [`Self::unpin`], nothing may unmap or remap `range`, and those of
-    /// its pages with no leaf must be ones their owner may map read-write
-    /// (e.g., in a lazy read-write mapping).
+    /// Serialize pin acquisition with overlapping mapping changes and keep
+    /// the mapping stable until [`Self::unpin`]. The owner must be allowed
+    /// to populate absent leaves with private read-write pages.
     pub(crate) unsafe fn pin_lazily(&self, range: PageRange<ALIGN>) {
         self.pinned.lock().push(range.start()..range.end());
     }
 
-    /// The frame of `page`, if mapped writable, or, if it has no leaf,
+    /// The frame of `page`, if private and writable, or, if it has no leaf,
     /// populated so. Walks the table through the kernel mapping, so with
     /// whichever table is current.
     ///
@@ -765,8 +779,7 @@ impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
     /// # Errors
     ///
     /// `AllocationFailed` if populating runs out of frames, and `AccessError`
-    /// if the page is mapped but not writable (e.g., protected since it was
-    /// pinned).
+    /// if the existing mapping is not private and writable.
     pub(crate) unsafe fn pinned_frame(
         &self,
         page: Page<Size4KiB>,
@@ -785,21 +798,14 @@ impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
                 frame: MappedFrame::Size4KiB(frame),
                 offset: _,
                 flags,
-            } if flags.contains(
-                PageTableFlags::PRESENT
-                    | PageTableFlags::USER_ACCESSIBLE
-                    | PageTableFlags::WRITABLE,
-            ) =>
-            {
-                Ok(frame)
-            }
+            } if Self::pinnable(flags) => Ok(frame),
             TranslateResult::NotMapped => {
                 let flags = vmflags_to_pteflags(VmFlags::VM_READ | VmFlags::VM_WRITE);
                 // Safety: the caller's page is pinned lazily and has no leaf,
                 // so its owner may map it read-write (see `pin_lazily`).
                 unsafe { map_fresh_frame(&mut inner, page, flags) }
             }
-            _ => Err(PageFaultError::AccessError("pinned page not writable")),
+            _ => Err(PageFaultError::AccessError("page not pinnable")),
         }
     }
 

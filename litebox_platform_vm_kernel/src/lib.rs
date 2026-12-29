@@ -709,19 +709,18 @@ impl VmKernel {
         }
     }
 
-    /// Pins the present, writable pages of `range` in `address_space` for
+    /// Pins the private, present, writable pages of `range` in `address_space` for
     /// access through the kernel mapping, whichever address space is current.
     ///
     /// # Safety
     ///
-    /// Nothing may unmap or remap `range` while the result lives. The result
-    /// keeps the whole address space alive (see [`PinnedUserPages`]).
+    /// Serialize pin acquisition with overlapping mapping changes. While the
+    /// result lives, nothing may unmap, remap, or change permissions on `range`.
     ///
     /// # Errors
     ///
     /// `EINVAL` for an invalid range or [`AddressSpaceId::KERNEL`], `ENOENT`
-    /// for an unknown ID, and `EFAULT` for a page that is not present and
-    /// writable.
+    /// for an unknown ID, and `EFAULT` for a shared, absent, or non-writable page.
     pub unsafe fn pin_user_pages(
         &self,
         address_space: AddressSpaceId,
@@ -748,9 +747,9 @@ impl VmKernel {
     ///
     /// # Safety
     ///
-    /// As for [`Self::pin_user_pages`]; and `range` must stay mapped writable
-    /// (e.g., lazily) meanwhile: its pages are populated so, and each is found
-    /// only once, so a change of its permissions would go unseen.
+    /// As for [`Self::pin_user_pages`]; `range` must remain a private writable
+    /// mapping. Absent pages are populated as private pages, and permissions
+    /// are checked only on first access.
     ///
     /// # Errors
     ///
@@ -949,7 +948,7 @@ impl PinnedUserPages {
     ///
     /// `EINVAL` past the end; for a lazy pin, until the page is found,
     /// `ENOMEM` if populating it runs out of frames, and `EFAULT` if it is
-    /// mapped but not writable.
+    /// shared or mapped without write access.
     pub fn kernel_address(&self, offset: usize) -> Result<(*mut u8, usize), Errno> {
         if offset >= self.len() {
             return Err(Errno::EINVAL);

@@ -99,6 +99,21 @@ fn reads_and_writes_are_pread_and_pwrite() {
 }
 
 #[test]
+fn writable_shared_memory_frames_cannot_be_pinned() {
+    let (_memory, table) = mapped_memory(1, 0);
+    let pages = range(START, 1);
+    assert!(table.pin(pages).is_none());
+
+    // Safety: the leaf is present and the mapping stays unchanged.
+    unsafe { table.pin_lazily(pages) };
+    let page = Page::containing_address(VirtAddr::new(START as u64));
+    // Safety: the page is in the lazy pin and already present.
+    let result = unsafe { table.pinned_frame(page) };
+    assert!(matches!(result, Err(PageFaultError::AccessError(_))));
+    table.unpin(pages);
+}
+
+#[test]
 fn faults_map_the_memory_s_own_frames() {
     let before = live_frames();
     let memory = Memory::new(None);

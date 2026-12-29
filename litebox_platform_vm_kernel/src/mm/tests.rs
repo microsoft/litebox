@@ -655,6 +655,7 @@ fn clones_share_shared_memory_writable_and_free_it_with_its_last_leaf() {
     let grandchild = clone(&child);
     let pte = vmflags_to_pteflags(shared_rw);
     assert!(pte.contains(SHARED | PageTableFlags::WRITABLE));
+    assert!(parent.pin(range(start, 1)).is_none());
     for pgtable in [&parent, &child, &grandchild] {
         check_mapped(pgtable, start, pte);
         assert_eq!(mapped_frame(pgtable, start), frame);
@@ -1074,7 +1075,7 @@ fn lazily_pinned_pages_are_populated_as_found() {
     // Safety: nothing unmaps or remaps `pages` while pinned, and the test,
     // their owner, may map them read-write.
     unsafe { pgtable.pin_lazily(pages) };
-    // Safety: pinned lazily until the end.
+    // Safety: each call targets a page covered by the current lazy pin.
     let pinned_frame = |index| unsafe { pgtable.pinned_frame(page(index)) };
     let frame = pinned_frame(0).unwrap();
     check_mapped(&pgtable, start, vmflags_to_pteflags(RW));
@@ -1091,14 +1092,48 @@ fn lazily_pinned_pages_are_populated_as_found() {
     // Pinned: never shared.
     let child = clone(&pgtable);
     check_unmapped(&child, start);
-    // Protected since it was pinned: refused.
-    // Safety: nothing uses the page.
-    unsafe { pgtable.mprotect_pages(range(start, 1), VmFlags::VM_READ) }.unwrap();
+    pgtable.unpin(pages);
+
+    let first = range(start, 1);
+    // Safety: the page is unused and unpinned.
+    unsafe { pgtable.mprotect_pages(first, VmFlags::VM_READ) }.unwrap();
+    // Safety: the leaf is present and the mapping stays unchanged.
+    unsafe { pgtable.pin_lazily(first) };
     assert!(matches!(
         pinned_frame(0),
         Err(PageFaultError::AccessError(_))
     ));
-    pgtable.unpin(pages);
+    pgtable.unpin(first);
+}
+
+#[test]
+fn pin_overlap_rejected_before_changing_any_leaf() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let start = 0x1_0000;
+    let table = populated_table(start, 2);
+    let both = range(start, 2);
+    let pinned = range(start + PAGE_SIZE, 1);
+    let frame = table.pin(pinned).unwrap()[0];
+    let lazy = range(start + 2 * PAGE_SIZE, 1);
+    // Safety: the test exclusively owns this absent private writable page.
+    unsafe { table.pin_lazily(lazy) };
+
+    // Safety: the table is never loaded and no frame is in use.
+    let unmap = || unsafe { table.unmap_pages(both, UnmapOptions::RELEASE) };
+    // Safety: no concurrent accesses or mapping changes.
+    let protect = || unsafe { table.mprotect_pages(both, VmFlags::VM_READ) };
+    // Safety: the page has no leaf and belongs to the test.
+    let map = || unsafe { table.map_pages(lazy, RW, true) };
+    assert!(catch_unwind(AssertUnwindSafe(unmap)).is_err());
+    assert!(catch_unwind(AssertUnwindSafe(protect)).is_err());
+    assert!(catch_unwind(AssertUnwindSafe(map)).is_err());
+    check_mapped(&table, start, vmflags_to_pteflags(RW));
+    assert_eq!(mapped_frame(&table, pinned.start()), frame);
+    check_unmapped(&table, lazy.start());
+    assert_eq!(take_flushes(), []);
+    table.unpin(pinned);
+    table.unpin(lazy);
 }
 
 /// A lazy pin's page addresses (see `crate::Pages`), over several blocks: each
