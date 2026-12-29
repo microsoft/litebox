@@ -4162,10 +4162,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
     /// Handle syscall `sched_getscheduler`.
     ///
-    /// Every thread runs under the default `SCHED_OTHER` policy, as no syscall changes it.
+    /// Every thread runs under the default `SCHED_OTHER` policy, the only one that can be set.
     pub(crate) fn sys_sched_getscheduler(&self, pid: i32) -> Result<usize, Errno> {
         self.check_sched_target(pid)?;
-        Ok(SCHED_OTHER)
+        Ok(SCHED_OTHER.cast_unsigned() as usize)
     }
 
     /// Handle syscall `sched_getparam`.
@@ -4183,6 +4183,40 @@ impl<Platform: ShimPlatform> Task<Platform> {
             .ok_or(Errno::EFAULT)
     }
 
+    /// Handle syscall `sched_setscheduler`, or `sched_setparam` if `policy` is `None`.
+    ///
+    /// Only the policy and priority every thread already has can be set, since scheduling is up to
+    /// the host. The guest is unprivileged, so Linux would refuse it the real-time policies too.
+    pub(crate) fn sys_sched_setscheduler(
+        &self,
+        pid: i32,
+        policy: Option<i32>,
+        param: Option<UserPtr<SchedParam>>,
+    ) -> Result<(), Errno> {
+        let param = param.ok_or(Errno::EINVAL)?;
+        if pid < 0 || policy.is_some_and(|policy| policy < 0) {
+            return Err(Errno::EINVAL);
+        }
+        let priority = param
+            .read_at_offset::<Platform>(0)
+            .ok_or(Errno::EFAULT)?
+            .sched_priority;
+        self.check_sched_target(pid)?;
+        let policy = policy.unwrap_or(SCHED_OTHER);
+        let priorities = sched_priorities(policy)?;
+        if !usize::try_from(priority).is_ok_and(|priority| priorities.contains(&priority)) {
+            return Err(Errno::EINVAL);
+        }
+        match policy {
+            SCHED_OTHER => Ok(()),
+            SCHED_FIFO | SCHED_RR => Err(Errno::EPERM),
+            _ => {
+                log_unsupported!("sched_setscheduler(policy = {policy})");
+                Err(Errno::ENOSYS)
+            }
+        }
+    }
+
     /// Checks that `pid` names a thread, with zero naming the calling thread.
     fn check_sched_target(&self, pid: i32) -> Result<(), Errno> {
         if pid < 0 {
@@ -4196,8 +4230,21 @@ impl<Platform: ShimPlatform> Task<Platform> {
     }
 }
 
-/// Linux's `SCHED_OTHER` scheduling policy.
-const SCHED_OTHER: usize = 0;
+/// Linux's scheduling policies.
+const SCHED_OTHER: i32 = 0;
+const SCHED_FIFO: i32 = 1;
+const SCHED_RR: i32 = 2;
+const SCHED_BATCH: i32 = 3;
+const SCHED_IDLE: i32 = 5;
+
+/// Returns the static priorities of threads under `policy`.
+pub(crate) fn sched_priorities(policy: i32) -> Result<core::ops::RangeInclusive<usize>, Errno> {
+    match policy {
+        SCHED_FIFO | SCHED_RR => Ok(1..=99),
+        SCHED_OTHER | SCHED_BATCH | SCHED_IDLE => Ok(0..=0),
+        _ => Err(Errno::EINVAL),
+    }
+}
 
 const MAX_VEC: usize = 4096; // limit count
 const MAX_TOTAL_BYTES: usize = 256 * 1024; // size cap
@@ -5949,7 +5996,7 @@ mod tests {
         let task = crate::syscalls::tests::init_platform();
 
         for pid in [0, task.tid()] {
-            assert_eq!(task.sys_sched_getscheduler(pid), Ok(super::SCHED_OTHER));
+            assert_eq!(task.sys_sched_getscheduler(pid), Ok(0));
             let mut param = SchedParam { sched_priority: -1 };
             task.sys_sched_getparam(pid, Some(UserPtrMut::from_ptr(&raw mut param)))
                 .expect("sched_getparam of an existing thread succeeds");

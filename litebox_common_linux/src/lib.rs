@@ -3904,6 +3904,21 @@ pub enum SyscallRequest {
     SchedGetScheduler {
         pid: i32,
     },
+    SchedSetParam {
+        pid: i32,
+        param: Option<UserPtr<SchedParam>>,
+    },
+    SchedSetScheduler {
+        pid: i32,
+        policy: i32,
+        param: Option<UserPtr<SchedParam>>,
+    },
+    SchedGetPriorityMax {
+        policy: i32,
+    },
+    SchedGetPriorityMin {
+        policy: i32,
+    },
     SchedYield,
     Futex {
         args: FutexArgs,
@@ -4724,6 +4739,10 @@ impl SyscallRequest {
             Sysno::sched_setaffinity => sys_req!(SchedSetAffinity { pid, len, mask:* }),
             Sysno::sched_getparam => sys_req!(SchedGetParam { pid, param:* }),
             Sysno::sched_getscheduler => sys_req!(SchedGetScheduler { pid }),
+            Sysno::sched_setparam => sys_req!(SchedSetParam { pid, param:* }),
+            Sysno::sched_setscheduler => sys_req!(SchedSetScheduler { pid, policy, param:* }),
+            Sysno::sched_get_priority_max => sys_req!(SchedGetPriorityMax { policy }),
+            Sysno::sched_get_priority_min => sys_req!(SchedGetPriorityMin { policy }),
             Sysno::sched_yield => SyscallRequest::SchedYield,
             Sysno::futex => Self::parse_futex(ctx, TimeParam::timespec_old, unsupported_einval)?,
             Sysno::execve => sys_req!(Execve { pathname:*, argv:*, envp:* }),
