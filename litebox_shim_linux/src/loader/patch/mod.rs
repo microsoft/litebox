@@ -46,7 +46,7 @@ use litebox::utils::TruncateExt as _;
 use litebox_common_linux::vmem::VmFlags;
 use object::elf::{ET_DYN, FileHeader64, PT_LOAD, ProgramHeader64};
 use object::endian::LittleEndian;
-use rangemap::RangeSet;
+use rangemap::{RangeMap, RangeSet};
 
 // Architecture-specific parts of runtime ELF patching. Each module provides
 // the same interface, consumed below through `arch`.
@@ -83,8 +83,9 @@ enum ElfPatchInit {
     Untracked,
     /// The broker rejected a non-file descriptor before the mapping can be placed.
     NotAFile,
-    /// The broker no longer resolves the mapping's descriptor to this file.
-    StaleFile,
+    /// Reading the file's metadata failed, so the mapping must fail with this error. `EBADF`
+    /// means the broker no longer resolves the mapping's descriptor to this file.
+    ReadFailed(Errno),
     /// The file is a pre-patched `ET_DYN`, but this mapping does not reveal its load base.
     MissingLoadBase,
     /// The file carries malformed ELF or LiteBox trampoline metadata.
@@ -161,7 +162,8 @@ pub(crate) struct ElfPatchState {
     /// Pre-scanned, page-aligned trampoline capacity.
     trampoline_capacity: usize,
     /// Live file-backed mappings. Also used to find code when mprotect adds PROT_EXEC.
-    file_mappings: RangeSet<usize>,
+    /// The value is the mapping's [`file_base`], which converts file offsets to addresses.
+    file_mappings: RangeMap<usize, usize>,
     /// Mappings that have been executable, via mmap or mprotect.
     executable_mappings: RangeSet<usize>,
     /// Ranges that have already been patched by the runtime rewriter.
@@ -226,17 +228,13 @@ fn read_file_exact_at<Platform: ShimPlatform>(
     Ok(())
 }
 
-/// Reads the LiteBox trampoline header at the file tail.
+/// Reads the LiteBox trampoline header at the tail of the `file_size`-byte file.
 /// Returns `Ok(None)` if the file is unreadable or carries no LiteBox header.
 fn read_trampoline_layout<Platform: ShimPlatform>(
     file: &MappedFile<'_, Platform>,
+    file_size: u64,
 ) -> Result<Option<TrampolineLayout>, ElfPatchInit> {
-    let stat = match file.status() {
-        Ok(stat) => stat,
-        Err(Errno::EBADF) => return Err(ElfPatchInit::StaleFile),
-        Err(_) => return Ok(None),
-    };
-    let Some(header_offset) = stat.size.checked_sub(TRAMPOLINE_HEADER_SIZE as u64) else {
+    let Some(header_offset) = file_size.checked_sub(TRAMPOLINE_HEADER_SIZE as u64) else {
         return Ok(None);
     };
     let Ok(read_offset) = usize::try_from(header_offset) else {
@@ -246,7 +244,7 @@ fn read_trampoline_layout<Platform: ShimPlatform>(
     let mut tail = [0u8; TRAMPOLINE_HEADER_SIZE];
     match file.read(&mut tail, read_offset) {
         Ok(n) if n == TRAMPOLINE_HEADER_SIZE => {}
-        Err(Errno::EBADF) => return Err(ElfPatchInit::StaleFile),
+        Err(error @ Errno::EBADF) => return Err(ElfPatchInit::ReadFailed(error)),
         _ => return Ok(None),
     }
     parse_trampoline_header(&tail, header_offset).map_err(|error| {
@@ -307,6 +305,14 @@ enum RewriteOutcome {
     TrapFallback,
 }
 
+/// Address that file offset 0 has, or would have, in a mapping of `offset` at `start`.
+///
+/// Wraps if the mapping lies below its file offset; so must arithmetic on the result.
+#[inline]
+fn file_base(start: usize, offset: usize) -> usize {
+    start.wrapping_sub(offset)
+}
+
 #[inline]
 fn align_down(addr: usize, align: usize) -> usize {
     debug_assert!(align.is_power_of_two());
@@ -350,18 +356,21 @@ impl<Platform: ShimPlatform> Task<Platform> {
     }
 
     /// Forget unmapped coverage and drop state when the last file mapping or the whole
-    /// trampoline is gone. A same-file MAP_FIXED keeps the load base for its replacement.
+    /// trampoline is gone. A same-file MAP_FIXED, given as the `replacing` file and its new
+    /// offset, keeps the load base for its replacement.
     // XXX: A native fork child's descriptors have new broker handles, so its MAP_FIXED over
     // inherited mappings of the same file counts as a different file and drops their state.
     pub(crate) fn clear_file_mappings_for_range(
         &self,
         unmap_start: usize,
         unmap_len: usize,
-        replacing: Option<ObjectHandle>,
+        replacing: Option<(ObjectHandle, usize)>,
     ) {
         let unmap_end = unmap_start.saturating_add(unmap_len);
         let unmapped = unmap_start..unmap_end;
         self.global.elf_patch_cache.lock().retain(|&key, state| {
+            let replacing_offset =
+                replacing.and_then(|(file, offset)| (file == key).then_some(offset));
             let removes_trampoline = state.trampoline_mapped
                 && unmap_start <= state.trampoline_addr
                 && unmap_end
@@ -370,7 +379,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                         .saturating_add(state.trampoline_mapped_len);
             if removes_trampoline {
                 // The private x86 ELF loader maps the trampoline over its earlier copy.
-                if Some(key) != replacing || state.guest_fd.is_some() {
+                if replacing_offset.is_none() || state.guest_fd.is_some() {
                     return false;
                 }
             } else {
@@ -379,8 +388,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
             let removed_file_pages = state.file_mappings.overlaps(&unmapped);
             state.file_mappings.remove(unmapped.clone());
             state.executable_mappings.remove(unmapped.clone());
-            if Some(key) == replacing {
-                state.file_mappings.insert(unmapped.clone());
+            if let Some(offset) = replacing_offset {
+                state
+                    .file_mappings
+                    .insert(unmapped.clone(), file_base(unmap_start, offset));
             }
             state.patched_ranges.retain(|&(vaddr, seg_len)| {
                 let seg_end = vaddr.saturating_add(seg_len);
@@ -429,7 +440,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             let metadata = Self::read_elf_patch_metadata(file, offset);
             match metadata {
                 Err(ElfPatchInit::NotAFile) => return Err(Errno::ENODEV),
-                Err(ElfPatchInit::StaleFile) => return Err(Errno::EBADF),
+                Err(ElfPatchInit::ReadFailed(error)) => return Err(error),
                 metadata => Some(metadata),
             }
         } else {
@@ -544,7 +555,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
             let mut cache = self.global.elf_patch_cache.lock();
             if let Some(state) = cache.get_mut(&key) {
                 let start = mapped.as_usize();
-                state.file_mappings.insert(start..start + len);
+                state
+                    .file_mappings
+                    .insert(start..start + len, file_base(start, pending.offset));
                 if is_exec {
                     state.executable_mappings.insert(start..start + len);
                 }
@@ -615,23 +628,21 @@ impl<Platform: ShimPlatform> Task<Platform> {
             let mut cache = self.global.elf_patch_cache.lock();
             let mut result = alloc::vec::Vec::new();
             for (fd, state) in cache.iter_mut() {
-                let gaining_exec: alloc::vec::Vec<_> = state
+                // Merge adjacent mappings of different file offsets, so that branches between
+                // them are seen when they are patched.
+                let gaining_exec: RangeSet<usize> = state
                     .file_mappings
                     .overlapping(mprotect_start..mprotect_end)
-                    .map(|r| r.start.max(mprotect_start)..r.end.min(mprotect_end))
+                    .map(|(r, _)| r.start.max(mprotect_start)..r.end.min(mprotect_end))
                     .collect();
-                for range in gaining_exec {
-                    state.executable_mappings.insert(range);
-                }
+                state
+                    .executable_mappings
+                    .extend(gaining_exec.iter().cloned());
                 if state.pre_patched && !arch::PATCH_PRE_PATCHED_ON_MPROTECT_EXEC {
                     continue;
                 }
-                for segment in state
-                    .file_mappings
-                    .overlapping(mprotect_start..mprotect_end)
-                {
-                    let patch_start = segment.start.max(mprotect_start);
-                    let patch_end = segment.end.min(mprotect_end);
+                for segment in gaining_exec {
+                    let (patch_start, patch_end) = (segment.start, segment.end);
                     // A shared-object mapping that replaced this segment must not be patched:
                     // that would change the file for every process.
                     // TODO: Patch a private copy of the pages, or trap the code's syscalls,
@@ -722,7 +733,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         match file.read(&mut ehdr_buf, 0) {
             Ok(n) if n == ehdr_buf.len() => {}
             Err(Errno::ENODEV) => return Err(ElfPatchInit::NotAFile),
-            Err(Errno::EBADF) => return Err(ElfPatchInit::StaleFile),
+            Err(error @ Errno::EBADF) => return Err(ElfPatchInit::ReadFailed(error)),
             _ => return Err(ElfPatchInit::Untracked), // Not readable or short read, skip
         }
 
@@ -756,7 +767,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let mut phdrs_buf = alloc::vec![0u8; phdrs_size];
         match file.read(&mut phdrs_buf, e_phoff) {
             Ok(n) if n == phdrs_buf.len() => {}
-            Err(Errno::EBADF) => return Err(ElfPatchInit::StaleFile),
+            Err(error @ Errno::EBADF) => return Err(ElfPatchInit::ReadFailed(error)),
             _ => return Err(ElfPatchInit::Untracked),
         }
 
@@ -799,13 +810,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
             return Err(ElfPatchInit::Untracked); // No PT_LOAD segments
         }
 
-        let trampoline_layout = read_trampoline_layout(file)?;
+        let file_size = file.status().map_err(ElfPatchInit::ReadFailed)?.size;
+        let trampoline_layout = read_trampoline_layout(file, file_size)?;
 
         let (arch, trampoline_capacity) = if trampoline_layout.is_some() {
             // Pre-patched files carry their own trampoline.
             (arch::ArchPatchState::default(), 0)
         } else if Platform::patches_syscalls_at_load() {
-            Self::plan_runtime_trampoline(file)?
+            Self::plan_runtime_trampoline(file, ehdr, file_size)?
         } else {
             (arch::ArchPatchState::default(), 0)
         };
@@ -919,7 +931,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 runtime_patches_committed: false,
                 arch,
                 trampoline_capacity,
-                file_mappings: RangeSet::new(),
+                file_mappings: RangeMap::new(),
                 executable_mappings: RangeSet::new(),
                 patched_ranges: BTreeSet::new(),
             },
@@ -1175,8 +1187,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
     ///
     /// For pre-patched binaries: maps the trampoline from the file and writes
     /// the syscall entry point into its callback slot, if it has one.
-    /// For unpatched binaries: calls `patch_code_segment()` to rewrite syscall
-    /// instructions and places the generated stubs in the trampoline region.
+    /// For unpatched binaries: rewrites syscall instructions in the selected
+    /// code ranges and places the generated stubs in the trampoline region.
     ///
     /// Returns an error when the file's trampoline is unusable (partly unmapped
     /// on AArch64, or absent for an unpatched RISC-V file), a pre-patched
@@ -1279,7 +1291,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
         restore_protections: &[ProtectionRange],
         ended: &mut Vec<SegmentId>,
     ) -> Result<(), Errno> {
-        let rewriter = Self::code_rewriter(&state.arch, mapped_addr, file_offset, len);
+        let rewriter = Self::code_rewriter(state, mapped_addr, file_offset, len);
+        if rewriter.has_no_code() {
+            // An executable load can also contain pages of pure ELF metadata.
+            return Ok(());
+        }
         let code = mapped_addr.as_usize()..mapped_addr.as_usize().saturating_add(len);
         if !self.ensure_runtime_trampoline(state, code, syscall_entry, ended) {
             return self.apply_trap_fallback(
@@ -1593,7 +1609,7 @@ mod tests {
     use litebox::platform::page_mgmt::MemoryRegionPermissions;
     use litebox_broker_protocol::fs::FileMode as Mode;
     use litebox_common_linux::{MapFlags, OFlags, ProtFlags, errno::Errno};
-    use rangemap::RangeSet;
+    use rangemap::{RangeMap, RangeSet};
 
     use crate::UserPtrMut;
     use crate::syscalls::tests::{TestPlatform as Platform, create_file, init_platform};
@@ -1612,7 +1628,7 @@ mod tests {
     }
 
     fn runtime_patch_state(
-        file_mappings: RangeSet<usize>,
+        file_mappings: RangeMap<usize, usize>,
         trampoline_addr: usize,
         trampoline_mapped: bool,
     ) -> ElfPatchState {
@@ -1678,7 +1694,7 @@ mod tests {
             task.global
                 .elf_patch_cache
                 .lock()
-                .insert(key, runtime_patch_state(RangeSet::new(), 0, true));
+                .insert(key, runtime_patch_state(RangeMap::new(), 0, true));
         }
 
         for (prot, permissions) in [
@@ -2512,6 +2528,176 @@ mod tests {
 
     #[cfg(target_arch = "x86_64")]
     #[test]
+    fn runtime_rewrite_preserves_elf_data_in_executable_mappings() {
+        use object::elf::{SHF_ALLOC, SHF_EXECINSTR, SHT_DYNSYM, SHT_PROGBITS};
+
+        let task = init_platform();
+        let mut elf = dyn_elf_with_load_size(2 * PAGE_SIZE);
+        elf.resize(2 * PAGE_SIZE, 0);
+        elf[96..104].copy_from_slice(&(2 * PAGE_SIZE as u64).to_le_bytes()); // p_filesz
+        elf[40..48].copy_from_slice(&128u64.to_le_bytes()); // e_shoff
+        elf[58..60].copy_from_slice(&64u16.to_le_bytes());
+        elf[60..62].copy_from_slice(&3u16.to_le_bytes());
+        let data = PAGE_SIZE + 128;
+        let text = PAGE_SIZE + 256;
+        for (header, kind, flags, start) in [
+            (192, SHT_DYNSYM, SHF_ALLOC, data),
+            (256, SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, text),
+        ] {
+            elf[header + 4..header + 8].copy_from_slice(&kind.to_le_bytes());
+            elf[header + 8..header + 16].copy_from_slice(&u64::from(flags).to_le_bytes());
+            elf[header + 16..header + 24].copy_from_slice(&(start as u64).to_le_bytes());
+            elf[header + 24..header + 32].copy_from_slice(&(start as u64).to_le_bytes());
+            elf[header + 32..header + 40].copy_from_slice(&48u64.to_le_bytes());
+        }
+        // As in libjvm.so, a dynamic symbol's st_name looks like a syscall.
+        elf[320..PAGE_SIZE].fill(0x90);
+        elf[data + 24..data + 28].copy_from_slice(&0x050fu32.to_le_bytes());
+        elf[text..text + 48].fill(0x90);
+        elf[text + 16..text + 18].copy_from_slice(&[0x0f, 0x05]);
+
+        for (path, direct, trap) in [
+            ("/exec", true, false),
+            ("/protect", false, false),
+            ("/trap", false, true),
+        ] {
+            let fd = open_test_file(&task, path, &elf);
+            let offset = if direct { 0 } else { PAGE_SIZE };
+            let len = elf.len() - offset;
+            let prot = if direct {
+                ProtFlags::PROT_READ_EXEC
+            } else {
+                ProtFlags::PROT_READ
+            };
+            let address = task
+                .do_mmap_file(None, len, prot, MapFlags::MAP_PRIVATE, fd, offset)
+                .unwrap();
+            let key = elf_patch_key(&task, fd);
+            if trap {
+                task.global
+                    .elf_patch_cache
+                    .lock()
+                    .get_mut(&key)
+                    .unwrap()
+                    .trampoline_capacity = 0;
+            }
+            task.sys_close(fd).unwrap();
+            if !direct {
+                task.sys_mprotect(address, len, ProtFlags::PROT_READ_EXEC)
+                    .unwrap();
+            }
+            let mapped = address.to_owned_slice::<Platform>(len).unwrap();
+            assert_eq!(
+                &mapped[data - offset..data - offset + 48],
+                &elf[data..data + 48],
+                "{path}"
+            );
+            let site = text - offset + 16;
+            if trap {
+                assert_eq!(&mapped[site..site + 2], &[0xf1, 0xf4]);
+            } else {
+                // The jump to the trampoline also replaces the three NOPs before the syscall.
+                let jump = &mapped[site - 3..site + 2];
+                assert_eq!(jump[0], 0xe9, "{path}");
+                let displacement = i32::from_le_bytes(jump[1..].try_into().unwrap());
+                let target = (address.as_usize() + site + 2)
+                    .wrapping_add_signed(displacement.try_into().unwrap());
+                let cache = task.global.elf_patch_cache.lock();
+                let state = &cache[&key];
+                let stubs = state.trampoline_addr..state.trampoline_addr + state.trampoline_cursor;
+                assert!(stubs.contains(&target), "{path}");
+            }
+            task.sys_munmap(address, len).unwrap();
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn remapped_code_is_found_at_its_new_file_offset() {
+        let task = init_platform();
+        let mut elf = dyn_elf_with_load_size(3 * PAGE_SIZE);
+        elf.resize(3 * PAGE_SIZE, 0);
+        elf[96..104].copy_from_slice(&(3 * PAGE_SIZE as u64).to_le_bytes()); // p_filesz
+        elf[40..48].copy_from_slice(&128u64.to_le_bytes()); // e_shoff
+        elf[58..60].copy_from_slice(&64u16.to_le_bytes());
+        elf[60..62].copy_from_slice(&2u16.to_le_bytes());
+        elf[196..200].copy_from_slice(&object::elf::SHT_PROGBITS.to_le_bytes());
+        let flags = u64::from(object::elf::SHF_ALLOC | object::elf::SHF_EXECINSTR);
+        elf[200..208].copy_from_slice(&flags.to_le_bytes());
+        elf[216..224].copy_from_slice(&(2 * PAGE_SIZE as u64 + 256).to_le_bytes());
+        elf[224..232].copy_from_slice(&48u64.to_le_bytes());
+        elf[256..].fill(0x90);
+        for site in [128, 272] {
+            elf[2 * PAGE_SIZE + site..][..2].copy_from_slice(&[0x0f, 0x05]);
+        }
+        let fd = open_test_file(&task, "/remapped-code", &elf);
+        let key = elf_patch_key(&task, fd);
+
+        for completed in [true, false] {
+            let address = task
+                .do_mmap_file(
+                    None,
+                    2 * PAGE_SIZE,
+                    ProtFlags::PROT_READ,
+                    MapFlags::MAP_PRIVATE,
+                    fd,
+                    0,
+                )
+                .unwrap();
+            let code = address.as_usize() + PAGE_SIZE;
+            task.sys_mmap(
+                code,
+                PAGE_SIZE,
+                ProtFlags::PROT_READ,
+                MapFlags::MAP_PRIVATE | MapFlags::MAP_FIXED,
+                fd,
+                2 * PAGE_SIZE,
+            )
+            .unwrap();
+            if !completed {
+                // The state another thread sees before the replacing mmap completes.
+                task.clear_file_mappings_for_range(code, PAGE_SIZE, Some((key, 2 * PAGE_SIZE)));
+            }
+            task.sys_mprotect(address, 2 * PAGE_SIZE, ProtFlags::PROT_READ_EXEC)
+                .unwrap();
+            let mapped = UserPtrMut::<u8>::from_usize(code)
+                .to_owned_slice::<Platform>(PAGE_SIZE)
+                .unwrap();
+            assert_eq!(&mapped[128..130], &[0x0f, 0x05], "data was patched");
+            assert_ne!(&mapped[272..274], &[0x0f, 0x05], "code was not patched");
+            task.sys_munmap(address, 2 * PAGE_SIZE).unwrap();
+        }
+        task.sys_close(fd).unwrap();
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn malformed_text_section_keeps_whole_mapping_fallback() {
+        let task = init_platform();
+        let mut elf = minimal_dyn_elf();
+        elf[40..48].copy_from_slice(&128u64.to_le_bytes());
+        elf[58..60].copy_from_slice(&64u16.to_le_bytes());
+        elf[60..62].copy_from_slice(&3u16.to_le_bytes());
+        let flags = u64::from(object::elf::SHF_ALLOC | object::elf::SHF_EXECINSTR);
+        // A valid section without the syscall, then one whose sh_offset + sh_size overflows.
+        for (header, size) in [(192, 16), (256, u64::MAX)] {
+            elf[header + 4..header + 8].copy_from_slice(&object::elf::SHT_PROGBITS.to_le_bytes());
+            elf[header + 8..header + 16].copy_from_slice(&flags.to_le_bytes());
+            elf[header + 24..header + 32].copy_from_slice(&512u64.to_le_bytes());
+            elf[header + 32..header + 40].copy_from_slice(&size.to_le_bytes());
+        }
+        elf[320..].fill(0x90);
+        elf[384..386].copy_from_slice(&[0x0f, 0x05]);
+        let fd = open_test_file(&task, "/malformed-section", &elf);
+        let address = map_file_at_offset_zero(&task, fd, ProtFlags::PROT_READ_EXEC);
+        let mapped = address.to_owned_slice::<Platform>(PAGE_SIZE).unwrap();
+        assert_ne!(&mapped[384..386], &[0x0f, 0x05]);
+        task.sys_munmap(address, PAGE_SIZE).unwrap();
+        task.sys_close(fd).unwrap();
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
     fn removing_file_suffix_keeps_surviving_code_patchable() {
         let task = init_platform();
         let mut elf = minimal_dyn_elf();
@@ -2553,9 +2739,11 @@ mod tests {
                 let state = &cache[&key];
                 assert!(state.runtime_patches_committed);
                 assert_eq!(
-                    state.file_mappings.iter().cloned().collect::<Vec<_>>(),
-                    core::iter::once(address.as_usize()..address.as_usize() + PAGE_SIZE)
-                        .collect::<Vec<_>>(),
+                    state.file_mappings.iter().collect::<Vec<_>>(),
+                    [(
+                        &(address.as_usize()..address.as_usize() + PAGE_SIZE),
+                        &address.as_usize()
+                    )],
                 );
                 state.trampoline_addr..state.trampoline_addr + state.trampoline_mapped_len
             };
@@ -2599,13 +2787,11 @@ mod tests {
             let key = elf_patch_key(&task, fd);
             let cache = task.global.elf_patch_cache.lock();
             assert_eq!(
-                cache[&key]
-                    .file_mappings
-                    .iter()
-                    .cloned()
-                    .collect::<Vec<_>>(),
-                core::iter::once(address.as_usize()..address.as_usize() + 2 * PAGE_SIZE)
-                    .collect::<Vec<_>>(),
+                cache[&key].file_mappings.iter().collect::<Vec<_>>(),
+                [(
+                    &(address.as_usize()..address.as_usize() + 2 * PAGE_SIZE),
+                    &address.as_usize()
+                )],
             );
         }
         task.sys_mprotect(address, 2 * PAGE_SIZE, ProtFlags::PROT_READ_EXEC)
@@ -2625,7 +2811,8 @@ mod tests {
         let key = elf_patch_key(&task, fd);
         let start = 16 * PAGE_SIZE;
         let end = start + 4 * PAGE_SIZE;
-        let mut state = runtime_patch_state(core::iter::once(start..end).collect(), 0, false);
+        let mut state =
+            runtime_patch_state(core::iter::once((start..end, start)).collect(), 0, false);
         state.patched_ranges.insert((start, 4 * PAGE_SIZE));
         task.global.elf_patch_cache.lock().insert(key, state);
 
@@ -2633,12 +2820,11 @@ mod tests {
         {
             let cache = task.global.elf_patch_cache.lock();
             assert_eq!(
-                cache[&key]
-                    .file_mappings
-                    .iter()
-                    .cloned()
-                    .collect::<Vec<_>>(),
-                [start..start + PAGE_SIZE, start + 2 * PAGE_SIZE..end],
+                cache[&key].file_mappings.iter().collect::<Vec<_>>(),
+                [
+                    (&(start..start + PAGE_SIZE), &start),
+                    (&(start + 2 * PAGE_SIZE..end), &start),
+                ],
             );
             assert!(cache[&key].patched_ranges.is_empty());
         }
@@ -2647,12 +2833,8 @@ mod tests {
         {
             let cache = task.global.elf_patch_cache.lock();
             assert_eq!(
-                cache[&key]
-                    .file_mappings
-                    .iter()
-                    .cloned()
-                    .collect::<Vec<_>>(),
-                core::iter::once(start + 2 * PAGE_SIZE..end - PAGE_SIZE).collect::<Vec<_>>(),
+                cache[&key].file_mappings.iter().collect::<Vec<_>>(),
+                [(&(start + 2 * PAGE_SIZE..end - PAGE_SIZE), &start)],
             );
         }
         task.sys_close(fd).unwrap();
@@ -2666,7 +2848,7 @@ mod tests {
         let key = elf_patch_key(&task, fd);
         let start = 16 * PAGE_SIZE;
         for removes_all in [false, true] {
-            let mut state = runtime_patch_state(RangeSet::new(), start, true);
+            let mut state = runtime_patch_state(RangeMap::new(), start, true);
             state.trampoline_mapped_len = 2 * PAGE_SIZE;
             task.global.elf_patch_cache.lock().insert(key, state);
             task.clear_file_mappings_for_range(
@@ -2719,7 +2901,11 @@ mod tests {
         task.global.elf_patch_cache.lock().insert(
             key,
             runtime_patch_state(
-                core::iter::once(address.as_usize()..address.as_usize() + 3 * PAGE_SIZE).collect(),
+                core::iter::once((
+                    address.as_usize()..address.as_usize() + 3 * PAGE_SIZE,
+                    address.as_usize(),
+                ))
+                .collect(),
                 address.as_usize() + 3 * PAGE_SIZE,
                 false,
             ),

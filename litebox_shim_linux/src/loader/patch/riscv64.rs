@@ -12,6 +12,8 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use litebox_common_linux::{errno::Errno, mm::MprotectRequest};
+use object::LittleEndian;
+use object::elf::FileHeader64;
 
 use super::{ElfPatchState, MappedFile};
 use crate::{ShimPlatform, Task, UserPtrMut};
@@ -65,6 +67,12 @@ pub(super) fn finalize_trampoline(
 pub(super) struct CodeRewriter;
 
 impl CodeRewriter {
+    /// RISC-V does not skip segments without code.
+    #[expect(clippy::unused_self, reason = "shared interface with x86-64")]
+    pub(super) fn has_no_code(&self) -> bool {
+        false
+    }
+
     /// Always fails: RISC-V does not support runtime rewriting yet.
     #[expect(clippy::unused_self, reason = "shared interface with AArch64")]
     pub(super) fn patch(
@@ -99,13 +107,15 @@ impl<Platform: ShimPlatform> Task<Platform> {
     #[expect(clippy::unnecessary_wraps, reason = "shared interface with AArch64")]
     pub(super) fn plan_runtime_trampoline(
         _file: &MappedFile<'_, Platform>,
+        _ehdr: &FileHeader64<LittleEndian>,
+        _file_size: u64,
     ) -> Result<(ArchPatchState, usize), super::ElfPatchInit> {
         Ok((ArchPatchState { unrewritten: true }, 0))
     }
 
     /// Returns the placeholder rewriter; RISC-V keeps no per-mapping state.
     pub(super) fn code_rewriter(
-        _state: &ArchPatchState,
+        _state: &ElfPatchState,
         _code: UserPtrMut<u8>,
         _file_offset: Option<usize>,
         _len: usize,

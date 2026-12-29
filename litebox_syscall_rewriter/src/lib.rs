@@ -1011,6 +1011,7 @@ fn patch_syscalls_in_sections(
     let mut control_transfer_targets = control_transfer_targets;
     if redirect_jumps {
         let trampoline_len = trampoline_data.len();
+        // TODO: Also redirect jumps to a `syscall` in another section.
         for section in text_sections {
             if let Err(InternalError::Public(e)) = hook_syscalls_in_section(
                 arch,
@@ -1908,7 +1909,14 @@ pub fn patch_code_segment_with_options(
     #[cfg(target_arch = "x86_64")]
     {
         let _ = options;
-        patch_x86_64_code_segment(code, code_vaddr, trampoline_write_vaddr, syscall_entry_addr)
+        let whole = 0..code.len();
+        patch_x86_64_code_segment_with_ranges(
+            code,
+            code_vaddr,
+            core::slice::from_ref(&whole),
+            trampoline_write_vaddr,
+            syscall_entry_addr,
+        )
     }
     #[cfg(target_arch = "aarch64")]
     {
@@ -1922,23 +1930,27 @@ pub fn patch_code_segment_with_options(
     }
 }
 
-/// [`patch_code_segment`] for an x86-64 host.
+/// Like [`patch_code_segment`], but decode only the given sorted, disjoint, mapping-relative
+/// x86-64 code ranges. Collect branch targets across all ranges before patching any
+/// of them, without borrowing instructions across section boundaries.
 ///
 /// The emitted stubs jump *indirectly* through a shared 8-byte slot the caller
 /// places once per trampoline allocation, so `syscall_entry_addr` is the
 /// address of that slot.
 #[cfg(target_arch = "x86_64")]
-fn patch_x86_64_code_segment(
+pub fn patch_x86_64_code_segment_with_ranges(
     code: &mut [u8],
     code_vaddr: u64,
+    ranges: &[Range<usize>],
     trampoline_write_vaddr: u64,
     syscall_entry_addr: u64,
 ) -> Result<(Vec<u8>, Vec<u64>)> {
-    let sections = [TextSectionInfo {
-        vaddr: code_vaddr,
-        file_offset: 0,
-        size: code.len() as u64,
-    }];
+    if ranges.windows(2).any(|pair| pair[0].end > pair[1].start) {
+        return Err(Error::ParseError(
+            "overlapping or unsorted x86-64 code ranges".into(),
+        ));
+    }
+    let sections = scan_sections(code_vaddr, ranges, code.len())?;
     let control_transfer_targets = get_control_transfer_targets(Arch::X86_64, code, &sections)?;
     let mut trampoline_data = Vec::new();
     let result = patch_syscalls_in_sections(
@@ -2398,7 +2410,11 @@ fn decode_section_instructions(
             &mut instructions,
         )?;
 
-        offset = offset.checked_add(chunk_advance_len).unwrap();
+        // The last instruction may extend past the chunk. Resume after it, not inside it.
+        let chunk_end = instructions
+            .last()
+            .map_or(chunk_end_ip, iced_x86::Instruction::next_ip);
+        offset = usize::try_from(chunk_end - section_base_addr).unwrap();
     }
 
     Ok(instructions)
@@ -2892,6 +2908,40 @@ mod tests {
         assert_eq!(code[5], 0xe9);
         assert_eq!(&code[0xa..0xc], [0xcc, 0xcc]);
         assert_eq!(code[0xc], 0xe9);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn overlapping_code_ranges_are_rejected() {
+        let original = [0xb8, 0x27, 0, 0, 0, 0x0f, 0x05, 0xc3];
+        for ranges in [[0..6, 5..8], [5..8, 0..5]] {
+            let mut code = original;
+            let result = patch_x86_64_code_segment_with_ranges(
+                &mut code,
+                CODE_BASE,
+                &ranges,
+                TRAMPOLINE_BASE,
+                0x20_0000,
+            );
+            assert!(result.is_err());
+            assert_eq!(code, original);
+        }
+    }
+
+    #[test]
+    fn instruction_crossing_a_decode_chunk_is_decoded_once() {
+        let mov = TARGET_DECODE_CHUNK_LEN - 1;
+        let mut code = vec![0x90; TARGET_DECODE_CHUNK_LEN + 16];
+        // The immediate, which starts the next chunk, looks like a syscall.
+        code[mov..mov + 5].copy_from_slice(&[0xb8, 0x0f, 0x05, 0, 0]);
+        code[mov + 5..mov + 7].copy_from_slice(&[0x0f, 0x05]);
+        let instructions = decode_section_instructions(Arch::X86_64, &code, CODE_BASE).unwrap();
+        let syscalls: Vec<_> = instructions
+            .iter()
+            .filter(|inst| inst.code() == iced_x86::Code::Syscall)
+            .map(iced_x86::Instruction::ip)
+            .collect();
+        assert_eq!(syscalls, [CODE_BASE + mov as u64 + 5]);
     }
 
     #[test]
