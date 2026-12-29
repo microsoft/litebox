@@ -12,6 +12,8 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 /// `mach_msg_return_t` values (`MACH_SEND_*`, `MACH_RCV_*`).
 pub mod msg_return {
     pub const SUCCESS: u32 = 0;
+    /// `MACH_MSG_IPC_SPACE`: a status bit ORed into the error; a right could not be named.
+    pub const IPC_SPACE: u32 = 0x0000_2000;
     pub const SEND_INVALID_DATA: u32 = 0x1000_0002;
     pub const SEND_INVALID_DEST: u32 = 0x1000_0003;
     pub const SEND_TIMED_OUT: u32 = 0x1000_0004;
@@ -29,6 +31,7 @@ pub mod msg_return {
     pub const RCV_TIMED_OUT: u32 = 0x1000_4003;
     pub const RCV_TOO_LARGE: u32 = 0x1000_4004;
     pub const RCV_INTERRUPTED: u32 = 0x1000_4005;
+    pub const RCV_PORT_CHANGED: u32 = 0x1000_4006;
     pub const RCV_INVALID_DATA: u32 = 0x1000_4008;
     pub const RCV_INVALID_ARGUMENTS: u32 = 0x1000_4013;
 }

@@ -191,6 +191,7 @@ impl<P: ShimPlatform> MacosShimBuilder<P> {
                 pthread_registration: Mutex::new(None),
                 ulocks: Mutex::new(syscalls::ulock::UlockTable::default()),
                 psynch: Mutex::new(syscalls::psynch::PsynchTable::default()),
+                semaphores: Mutex::new(syscalls::semaphore::SemaphoreTable::default()),
                 #[cfg(all(test, target_os = "macos"))]
                 mapping_hook: syscalls::mm::hook::Slot::default(),
                 #[cfg(all(test, target_os = "macos"))]
@@ -384,7 +385,10 @@ pub struct MacosShimEntrypoints<P: ShimPlatform> {
 /// 4. `macho_trampolines`, then `shared_cache`, then `shared_cache_reservation`;
 ///    `maximum_protections`, only under `macho_mappings`;
 /// 5. the page manager's vmem lock (`mm`), released before a mapping's initializer runs;
-/// 6. leaves: `ipc` (taken under `ulocks` to resolve an owner), `ProcessState::threads`,
+/// 6. `ipc` (taken under `ulocks` to resolve an owner), then `semaphores` (a semaphore trap
+///    locks the table before it releases `ipc`);
+/// 7. leaves: each [`GuestThread`]'s `abort` (taken under `ulocks`, `ipc` and `semaphores` to
+///    pass by a queued waiter whose abort is pending), `ProcessState::threads`,
 ///    `restartable_ranges`, `pthread_registration`, `reported_unsupported`,
 ///    `reported_syscalls`, and each [`GuestThread`]'s `interrupt`.
 ///
@@ -415,6 +419,7 @@ struct GlobalState<P: ShimPlatform> {
     pthread_registration: Mutex<P, Option<syscalls::thread::PthreadRegistration>>,
     ulocks: Mutex<P, syscalls::ulock::UlockTable<P>>,
     psynch: Mutex<P, syscalls::psynch::PsynchTable<P>>,
+    semaphores: Mutex<P, syscalls::semaphore::SemaphoreTable<P>>,
     /// Test hook run at each [`syscalls::mm::hook::Point`] on the thread that set it.
     #[cfg(all(test, target_os = "macos"))]
     mapping_hook: syscalls::mm::hook::Slot,
@@ -489,6 +494,13 @@ struct GuestThread<P: ShimPlatform> {
     port: syscalls::mach_ipc::PortId,
     /// `uu_sigmask`; guest signals are never delivered.
     signal_mask: AtomicU32,
+    /// `uu_flag`'s signal and cancellation bits ([`syscalls::cancel::ut`]); other threads set
+    /// bits with atomic read-modify-writes.
+    flags: AtomicU32,
+    /// `TH_SFLAG_ABORTSAFELY`, with the instant it was posted: ends abort-safe waits until it
+    /// is taken or the thread returns to the guest. Only this thread clears it, never while
+    /// queued, so wakers that read it under the queue's lock pass the waiter by.
+    abort: Mutex<P, Option<P::Instant>>,
     /// `machine.cthread_self`: the TSD base.
     tsd_base: AtomicUsize,
     /// Set when the thread first enters the shim.
@@ -523,8 +535,8 @@ struct Task<P: ShimPlatform> {
 }
 
 impl<P: ShimPlatform> Task<P> {
-    /// Interrupted by process exit and by a host signal (Ctrl-C). A pause holds the wait in
-    /// its interrupt check without ending it.
+    /// Interrupted by process exit, a host signal (Ctrl-C) and a pending safe abort (XNU's
+    /// `PCATCH`). A pause holds the wait in its interrupt check without ending it.
     fn wait_cx(&self) -> litebox::event::wait::WaitContext<'_, P> {
         self.thread
             .wait_state
@@ -548,7 +560,9 @@ impl<P: ShimPlatform> Task<P> {
 impl<P: ShimPlatform> litebox::event::wait::CheckForInterrupt for Task<P> {
     fn check_for_interrupt(&self) -> bool {
         self.wait_while_paused();
-        self.take_host_signal() || self.process.exit_status().is_some()
+        self.take_host_signal()
+            || self.process.exit_status().is_some()
+            || self.thread.guest.abort_pending()
     }
 }
 
@@ -584,7 +598,13 @@ impl<P: ShimPlatform> Task<P> {
             return;
         }
         let is_mach = litebox_common_macos::syscall::is_mach_trap_selector(ctx.regs[16]);
+        if !is_mach {
+            self.enter_bsd_call();
+        }
         let result = self.do_syscall(ctx);
+        if !is_mach {
+            self.leave_bsd_call();
+        }
         let error_bits = self.thread.error_bits.take();
         litebox_util_log::trace!(
             number:? = ctx.regs[16].cast_signed(),
@@ -662,6 +682,9 @@ impl<P: ShimPlatform> Task<P> {
     }
 
     fn do_syscall(&self, ctx: &PtRegs) -> Result<usize, Errno> {
+        if litebox_common_macos::syscall::is_cancelable_bsd(ctx.regs[16]) {
+            self.testcancel()?;
+        }
         let request = SyscallRequest::try_from_raw(ctx.regs[16], ctx, |args| {
             if self
                 .global
@@ -774,6 +797,24 @@ impl<P: ShimPlatform> Task<P> {
                 old_mask,
             } => self
                 .sys_sigprocmask(how, mask, old_mask)
+                .to_syscall_result(),
+            SyscallRequest::DisableThreadsignal => {
+                self.sys_disable_threadsignal();
+                Ok(0)
+            }
+            SyscallRequest::PthreadMarkcancel { thread } => {
+                self.sys_pthread_markcancel(thread).to_syscall_result()
+            }
+            SyscallRequest::PthreadCanceled { action } => {
+                self.sys_pthread_canceled(action).to_syscall_result()
+            }
+            SyscallRequest::SemwaitSignal {
+                cancelable,
+                semaphore,
+                signal,
+                timeout,
+            } => self
+                .sys_semwait_signal(cancelable, semaphore, signal, timeout)
                 .to_syscall_result(),
             SyscallRequest::BsdthreadRegister {
                 threadstart,
@@ -1033,8 +1074,8 @@ impl<P: ShimPlatform> Task<P> {
             SyscallRequest::SemaphoreSignal { semaphore } => {
                 Ok(self.sys_semaphore_signal(semaphore).into())
             }
-            SyscallRequest::SemaphoreWait { semaphore } => {
-                Ok(self.sys_semaphore_wait(semaphore).into())
+            SyscallRequest::SemaphoreWait { semaphore, timeout } => {
+                Ok(self.sys_semaphore_wait(semaphore, timeout).into())
             }
             SyscallRequest::SharedRegionCheckNp { start_address } => self
                 .sys_shared_region_check_np(start_address)
@@ -1083,6 +1124,7 @@ impl<P: ShimPlatform> Task<P> {
         let resume = self.thread.wait_state.prepare_to_run_guest(|| {
             self.wait_while_paused();
             self.reset_pcs(ctx);
+            self.clear_abort();
             #[cfg(all(test, target_os = "macos"))]
             self.global
                 .mapping_hook

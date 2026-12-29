@@ -4,7 +4,8 @@
 //! Guest thread lifecycle (XNU `thread_terminate_self` / `proc_exit`).
 
 use crate::{
-    GlobalState, GuestThread, MacosShimEntrypoints, Process, ShimPlatform, Task, ThreadState,
+    GlobalState, GuestThread, MacosShimEntrypoints, Process, ShimPlatform, Task, ThreadId,
+    ThreadState,
 };
 use alloc::{boxed::Box, sync::Arc};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -74,6 +75,8 @@ impl<P: ShimPlatform> Task<P> {
             id,
             port,
             signal_mask: AtomicU32::new(0),
+            flags: AtomicU32::new(0),
+            abort: Mutex::new(None),
             tsd_base: AtomicUsize::new(0),
             interrupt: Mutex::new(None),
             reset_pcs: AtomicBool::new(false),
@@ -106,6 +109,10 @@ impl<P: ShimPlatform> Task<P> {
             thread,
             live: Some(live),
         })
+    }
+
+    pub(crate) fn guest_thread(&self, id: ThreadId) -> Option<Arc<GuestThread<P>>> {
+        self.process.0.threads.lock().get(&id).cloned()
     }
 
     pub(crate) fn for_each_thread(&self, mut f: impl FnMut(&GuestThread<P>)) {
