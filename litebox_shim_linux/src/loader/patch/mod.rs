@@ -2715,35 +2715,70 @@ mod tests {
                 .unwrap();
             assert!(mapped[128..].starts_with(&SYSCALL), "data was patched");
             assert!(!mapped[272..].starts_with(&SYSCALL), "code was not patched");
+            #[cfg(target_arch = "aarch64")]
+            {
+                let branch = u32::from_le_bytes(mapped[272..276].try_into().unwrap());
+                assert_eq!(branch & 0xfc00_0000, 0x1400_0000, "code was not redirected");
+                let displacement = (branch << 6).cast_signed() >> 4;
+                let target = (code + 272).wrapping_add_signed(displacement.try_into().unwrap());
+                assert!(trampoline_mapping(&task, fd).unwrap().contains(&target));
+            }
             task.sys_munmap(address, 2 * PAGE_SIZE).unwrap();
         }
         task.sys_close(fd).unwrap();
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn malformed_text_section_keeps_whole_mapping_fallback() {
+        // The section's sh_offset + sh_size overflows.
+        #[cfg(target_arch = "x86_64")]
+        const MALFORMED: (u64, u64) = (512, u64::MAX);
+        #[cfg(target_arch = "x86_64")]
+        const SYSCALL: [u8; 2] = [0x0f, 0x05];
+        // The section does not start at an instruction boundary.
+        #[cfg(target_arch = "aarch64")]
+        const MALFORMED: (u64, u64) = (514, 16);
+        #[cfg(target_arch = "aarch64")]
+        const SYSCALL: [u8; 4] = 0xd400_0001_u32.to_le_bytes(); // svc #0
+
         let task = init_platform();
         let mut elf = minimal_dyn_elf();
         elf[40..48].copy_from_slice(&128u64.to_le_bytes());
         elf[58..60].copy_from_slice(&64u16.to_le_bytes());
-        elf[60..62].copy_from_slice(&3u16.to_le_bytes());
+        elf[60..62].copy_from_slice(&4u16.to_le_bytes());
+        elf[62..64].copy_from_slice(&3u16.to_le_bytes()); // e_shstrndx
         let flags = u64::from(object::elf::SHF_ALLOC | object::elf::SHF_EXECINSTR);
-        // A valid section without the syscall, then one whose sh_offset + sh_size overflows.
-        for (header, size) in [(192, 16), (256, u64::MAX)] {
+        // A valid section without the syscall, then the malformed one.
+        for (header, (offset, size)) in [(192, (512, 16)), (256, MALFORMED)] {
             elf[header + 4..header + 8].copy_from_slice(&object::elf::SHT_PROGBITS.to_le_bytes());
             elf[header + 8..header + 16].copy_from_slice(&flags.to_le_bytes());
-            elf[header + 24..header + 32].copy_from_slice(&512u64.to_le_bytes());
+            elf[header + 24..header + 32].copy_from_slice(&offset.to_le_bytes());
             elf[header + 32..header + 40].copy_from_slice(&size.to_le_bytes());
         }
-        elf[320..].fill(0x90);
-        elf[384..386].copy_from_slice(&[0x0f, 0x05]);
-        let fd = open_test_file(&task, "/malformed-section", &elf);
-        let address = map_file_at_offset_zero(&task, fd, ProtFlags::PROT_READ_EXEC);
-        let mapped = address.to_owned_slice::<Platform>(PAGE_SIZE).unwrap();
-        assert_ne!(&mapped[384..386], &[0x0f, 0x05]);
-        task.sys_munmap(address, PAGE_SIZE).unwrap();
-        task.sys_close(fd).unwrap();
+        // The section names are one empty string: a zero byte of e_ident.
+        elf[324..328].copy_from_slice(&object::elf::SHT_STRTAB.to_le_bytes());
+        elf[344..352].copy_from_slice(&9u64.to_le_bytes());
+        elf[352..360].copy_from_slice(&1u64.to_le_bytes());
+        elf[384..].fill(0x90);
+        elf[448..][..SYSCALL.len()].copy_from_slice(&SYSCALL);
+        for (path, direct) in [("/malformed-exec", true), ("/malformed-protect", false)] {
+            let fd = open_test_file(&task, path, &elf);
+            let prot = if direct {
+                ProtFlags::PROT_READ_EXEC
+            } else {
+                ProtFlags::PROT_READ
+            };
+            let address = map_file_at_offset_zero(&task, fd, prot);
+            if !direct {
+                task.sys_mprotect(address, PAGE_SIZE, ProtFlags::PROT_READ_EXEC)
+                    .unwrap();
+            }
+            let mapped = address.to_owned_slice::<Platform>(PAGE_SIZE).unwrap();
+            assert!(!mapped[448..].starts_with(&SYSCALL), "{path}");
+            task.sys_munmap(address, PAGE_SIZE).unwrap();
+            task.sys_close(fd).unwrap();
+        }
     }
 
     #[cfg(target_arch = "x86_64")]

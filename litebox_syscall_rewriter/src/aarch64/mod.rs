@@ -93,6 +93,9 @@ pub struct ElfCodeMetadata {
 impl ElfCodeMetadata {
     /// Parse an ELF image in aligned storage, relocating an unaligned program
     /// header table within that storage if required by the object parser.
+    ///
+    /// Fails if executable code is misaligned in the file, because its mapping
+    /// could not be scanned.
     pub fn parse_aligned_in_place(aligned: &mut [u64], byte_len: usize) -> Result<Self> {
         let bytes = aligned.as_mut_bytes();
         if byte_len > bytes.len() {
@@ -108,14 +111,26 @@ impl ElfCodeMetadata {
                 "code metadata requires an AArch64 ELF".into(),
             ));
         }
-        match elf_code_metadata(&file) {
-            Ok(metadata) => Ok(metadata),
-            Err(InternalError::Public(error)) => Err(error),
-            Err(InternalError::NoTextSectionFound) => Err(Error::UnsupportedExecutable(
-                "AArch64 ELF has no executable code ranges".into(),
-            )),
+        let metadata = match elf_code_metadata(&file) {
+            Ok(metadata) => metadata,
+            Err(InternalError::Public(error)) => return Err(error),
+            Err(InternalError::NoTextSectionFound) => {
+                return Err(Error::UnsupportedExecutable(
+                    "AArch64 ELF has no executable code ranges".into(),
+                ));
+            }
             Err(error) => unreachable!("unexpected metadata error: {error:?}"),
+        };
+        if metadata
+            .executable
+            .iter()
+            .any(|range| range.size != 0 && !range.file_offset.is_multiple_of(INSN_BYTES_U64))
+        {
+            return Err(Error::ParseError(
+                "AArch64 executable range is not 4-byte aligned in the file".into(),
+            ));
         }
+        Ok(metadata)
     }
 
     /// Project ELF file ranges into one file-backed mapping.
