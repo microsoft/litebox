@@ -291,7 +291,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         ));
         if let Some(start) = suggested_addr.filter(|_| flags.contains(MapFlags::MAP_FIXED)) {
             if mapped.is_ok() {
-                self.clear_file_mappings_for_range(start, len, Some(file.identity()));
+                self.clear_file_mappings_for_range(start, len, Some((file.identity(), offset)));
             } else {
                 self.clear_replaced_file_mappings(start, len, false);
             }

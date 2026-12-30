@@ -10,6 +10,8 @@ use core::ops::Range;
 use litebox_common_linux::{PAGE_SIZE, errno::Errno, mm::MprotectRequest};
 use litebox_syscall_rewriter::RewriteOptions;
 use litebox_syscall_rewriter::aarch64::{CodeScanRanges, ElfCodeMetadata};
+use object::LittleEndian;
+use object::elf::FileHeader64;
 use zerocopy::FromZeros as _;
 
 use super::{ElfPatchInit, ElfPatchState, MappedFile, read_file_exact_at};
@@ -116,6 +118,12 @@ pub(super) struct CodeRewriter {
 }
 
 impl CodeRewriter {
+    /// AArch64 does not skip segments without code.
+    #[expect(clippy::unused_self, reason = "shared interface with x86-64")]
+    pub(super) fn has_no_code(&self) -> bool {
+        false
+    }
+
     /// Patches `code` and returns the trampoline stubs plus addresses that
     /// could not be patched.
     pub(super) fn patch(
@@ -175,13 +183,16 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// site at the start that a `MOVPRFX` there prefixes is trapped. A `MOVPRFX` mapped there
     /// only after this rewrite is not re-checked.
     pub(super) fn code_rewriter(
-        state: &ArchPatchState,
+        state: &ElfPatchState,
         code: UserPtrMut<u8>,
         file_offset: Option<usize>,
         len: usize,
     ) -> CodeRewriter {
+        // TODO: Find the ranges through `state.file_mappings`, as x86-64 does, so that `mprotect`
+        // does not scan data as code, and remove `file_offset`.
         let ranges = file_offset.and_then(|file_offset| {
             state
+                .arch
                 .code_metadata
                 .as_ref()
                 .and_then(|metadata| metadata.ranges_for_mapping(file_offset as u64, len).ok())
@@ -202,10 +213,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// back to one page (with trap fallback on exhaustion) if scanning fails.
     pub(super) fn plan_runtime_trampoline(
         file: &MappedFile<'_, Platform>,
+        _ehdr: &FileHeader64<LittleEndian>,
+        file_size: u64,
     ) -> Result<(ArchPatchState, usize), ElfPatchInit> {
         let scanned = (|| {
-            let stat = file.status()?;
-            let file_size = usize::try_from(stat.size).map_err(|_| Errno::EOVERFLOW)?;
+            let file_size = usize::try_from(file_size).map_err(|_| Errno::EOVERFLOW)?;
             let word_len = file_size.div_ceil(8);
             let mut words = u64::new_vec_zeroed(word_len).map_err(|_| Errno::ENOMEM)?;
             let bytes = zerocopy::IntoBytes::as_mut_bytes(words.as_mut_slice());
@@ -222,7 +234,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         })();
         let (metadata, upper_bound) = match scanned {
             Ok(scanned) => scanned,
-            Err(Errno::EBADF) => return Err(ElfPatchInit::StaleFile),
+            Err(error @ Errno::EBADF) => return Err(ElfPatchInit::ReadFailed(error)),
             Err(_) => {
                 litebox_util_log::warn!(
                     "AArch64 ELF pre-scan unavailable; using one-page trampoline with trap fallback"
