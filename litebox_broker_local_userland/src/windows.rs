@@ -17,7 +17,7 @@ use litebox_broker_transport_windows_userland::control_ring::{
 use litebox_broker_transport_windows_userland::named_pipe::WindowsNamedPipeLocalSetupChannel;
 use litebox_broker_transport_windows_userland::process_image::WindowsReceivedProcessImage;
 
-const SETUP_TIMEOUT: Duration = Duration::from_secs(5);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// An active Windows-userland broker association.
 pub struct BrokerConnection {
@@ -31,15 +31,14 @@ pub struct BrokerConnection {
 
 /// Connects to and negotiates an association with a Windows-userland broker.
 pub fn connect(control_pipe: &OsStr) -> Result<(BrokerConnection, Option<ProcessStartupData>)> {
-    let deadline = Instant::now() + SETUP_TIMEOUT;
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
     let setup =
-        WindowsNamedPipeLocalSetupChannel::connect_with_setup_deadline(control_pipe, deadline)
-            .with_context(|| {
-                format!(
-                    "failed to connect to broker at {}",
-                    std::path::Path::new(control_pipe).display()
-                )
-            })?;
+        WindowsNamedPipeLocalSetupChannel::connect(control_pipe, deadline).with_context(|| {
+            format!(
+                "failed to connect to broker at {}",
+                std::path::Path::new(control_pipe).display()
+            )
+        })?;
     let (local, startup, (notifications, process_image)) =
         BrokerLocal::negotiate(setup, |mut setup| {
             let shared_memory = Arc::new(setup.receive_shared_memory(SHARED_BUFFER_POOL_SIZE)?);

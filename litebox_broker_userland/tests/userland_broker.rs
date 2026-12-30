@@ -2,8 +2,6 @@
 // Licensed under the MIT license.
 
 use std::ffi::{OsStr, OsString};
-#[cfg(target_os = "linux")]
-use std::io::Result;
 use std::io::{ErrorKind, Write as _};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus};
@@ -43,6 +41,10 @@ const NETWORK_RUNNER_ARGUMENT: &str = "broker-userland-network-test-runner";
 #[cfg(target_os = "linux")]
 const HELD_CONTROL_STREAM_RUNNER_ARGUMENT: &str = "broker-userland-held-control-stream-runner";
 const CHILD_START_RUNNER_ARGUMENT: &str = "broker-userland-child-start-runner";
+const EXIT_BEFORE_CONNECT: &str = "broker-userland-exit-before-connect";
+const EXIT_DURING_SETUP: &str = "broker-userland-exit-during-setup";
+#[cfg(target_os = "linux")]
+const SLOW_SETUP: &str = "broker-userland-slow-setup";
 const BROKER_PROCESS_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn main() {
@@ -118,10 +120,45 @@ fn run_parent_test() {
     assert!(child_result.ends_with("\nstarted\nfinished\n"));
     std::fs::remove_file(child_marker).unwrap();
 
+    for (mode, expected_error) in [
+        (EXIT_BEFORE_CONNECT, "runner exited before connecting"),
+        (
+            EXIT_DURING_SETUP,
+            "runner closed before control-ring setup acknowledgement",
+        ),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_litebox-broker-userland"));
+        command
+            .arg("--runner")
+            .arg(&test_executable)
+            .arg(mode)
+            .stderr(std::process::Stdio::piped());
+        let (status, stderr) = wait_for_broker_exit(command);
+        assert!(!status.success());
+        assert!(
+            stderr.contains(expected_error),
+            "unexpected broker error: {stderr}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    run_slow_setup_test(&test_executable);
     #[cfg(target_os = "linux")]
     run_network_test(&test_executable);
     #[cfg(target_os = "linux")]
     run_held_control_stream_test(&test_executable);
+}
+
+#[cfg(target_os = "linux")]
+fn run_slow_setup_test(test_executable: &Path) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_litebox-broker-userland"));
+    command
+        .arg("--runner")
+        .arg(test_executable)
+        .arg(SLOW_SETUP)
+        .stderr(std::process::Stdio::piped());
+    let (status, stderr) = wait_for_broker_exit(command);
+    assert!(status.success(), "broker failed with {status}: {stderr}");
 }
 
 #[cfg(target_os = "linux")]
@@ -213,31 +250,37 @@ fn run_fake_runner(args: &[OsString]) {
         Some(OsStr::new("--broker-control-channel"))
     );
 
+    let mode = args.get(3).and_then(|argument| argument.to_str());
+    if mode == Some(EXIT_BEFORE_CONNECT) {
+        std::process::exit(1);
+    }
+
     let control_channel = args.get(2).unwrap();
     #[cfg(target_os = "linux")]
-    let (setup_channel, control_stream) =
-        connect_control_with_retry(Path::new(control_channel)).unwrap();
+    let control_stream =
+        std::os::unix::net::UnixStream::connect(Path::new(control_channel)).unwrap();
+    #[cfg(target_os = "linux")]
+    let setup_channel =
+        UnixStreamLocalSetupChannel::from_connected(control_stream.try_clone().unwrap());
     #[cfg(windows)]
-    let setup_channel = WindowsNamedPipeLocalSetupChannel::connect_with_setup_deadline(
+    let setup_channel = WindowsNamedPipeLocalSetupChannel::connect(
         control_channel,
         Instant::now() + Duration::from_secs(5),
     )
     .unwrap();
+
+    #[cfg(target_os = "linux")]
+    if mode == Some(SLOW_SETUP) {
+        // Delay the handshake until after the old broker timeout.
+        std::thread::sleep(Duration::from_secs(6));
+    }
     let (local, startup, memory) = BrokerLocal::negotiate(setup_channel, |mut setup| {
         #[cfg(target_os = "linux")]
         let (shared_memory, control_memory, process_image) = {
-            let shared_memory = setup.receive_memfd(
-                SHARED_BUFFER_POOL_SIZE,
-                Some(Instant::now() + Duration::from_secs(5)),
-            )?;
-            let control_memory = setup.receive_control_ring(
-                ControlRingLayout::MULTI_LANE,
-                Some(Instant::now() + Duration::from_secs(5)),
-            )?;
-            let _shared_objects = setup
-                .receive_shared_object_channel(Some(Instant::now() + Duration::from_secs(5)))?;
-            let process_image =
-                setup.receive_process_image(Some(Instant::now() + Duration::from_secs(5)))?;
+            let shared_memory = setup.receive_memfd(SHARED_BUFFER_POOL_SIZE)?;
+            let control_memory = setup.receive_control_ring(ControlRingLayout::MULTI_LANE)?;
+            let _shared_objects = setup.receive_shared_object_channel()?;
+            let process_image = setup.receive_process_image()?;
             (shared_memory, control_memory, process_image)
         };
         #[cfg(windows)]
@@ -248,6 +291,11 @@ fn run_fake_runner(args: &[OsString]) {
             (shared_memory, control_memory, process_image)
         };
         assert!(process_image.is_none());
+        if mode == Some(EXIT_DURING_SETUP) {
+            // The broker has authenticated us and sent the setup objects, but
+            // is still waiting for the control-ring acknowledgement.
+            std::process::exit(1);
+        }
         let control_ring = ControlRing::new(control_memory, ControlRingLayout::MULTI_LANE)
             .map_err(|error| {
                 std::io::Error::new(
@@ -268,6 +316,12 @@ fn run_fake_runner(args: &[OsString]) {
         return;
     }
     let local = Arc::new(local);
+
+    #[cfg(target_os = "linux")]
+    if mode == Some(SLOW_SETUP) {
+        create_eventfd(&local, 0);
+        return;
+    }
 
     #[cfg(target_os = "linux")]
     if args.get(3).and_then(|argument| argument.to_str())
@@ -675,35 +729,6 @@ impl Drop for ChildGuard {
         if !matches!(self.child.try_wait(), Ok(Some(_status))) {
             let _ = self.child.kill();
             let _ = self.child.wait();
-        }
-    }
-}
-
-/// Connects to the broker's control socket, returning a setup channel over it and another handle
-/// to the connected stream.
-#[cfg(target_os = "linux")]
-fn connect_control_with_retry(
-    socket_path: &Path,
-) -> Result<(UnixStreamLocalSetupChannel, std::os::unix::net::UnixStream)> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match std::os::unix::net::UnixStream::connect(socket_path) {
-            Ok(stream) => {
-                let held = stream.try_clone()?;
-                let channel = UnixStreamLocalSetupChannel::from_connected_with_setup_deadline(
-                    stream, deadline,
-                );
-                return Ok((channel, held));
-            }
-            Err(error) if Instant::now() < deadline => {
-                if error.kind() != ErrorKind::NotFound
-                    && error.kind() != ErrorKind::ConnectionRefused
-                {
-                    return Err(error);
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(error) => return Err(error),
         }
     }
 }

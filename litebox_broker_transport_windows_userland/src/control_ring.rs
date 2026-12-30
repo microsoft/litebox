@@ -14,7 +14,6 @@ pub use crate::local::{
 use std::io::{Error, ErrorKind, Result as IoResult};
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
 
 use litebox_broker_transport::ring_association::AssociationStream;
 use windows_sys::Win32::Foundation::ERROR_PIPE_NOT_CONNECTED;
@@ -29,7 +28,6 @@ pub(crate) struct PipeAssociationStream {
     /// Whether this end is the pipe server, which disconnects the pipe instance
     /// on shutdown so the client observes it.
     server: bool,
-    setup_deadline: Option<Instant>,
     /// Signaled on shutdown to cancel the liveness read.
     shutdown_event: OwnedEvent,
     /// The peer's process, whose exit ends the association as if the peer had closed the pipe,
@@ -41,17 +39,14 @@ pub(crate) struct PipeAssociationStream {
 }
 
 impl PipeAssociationStream {
-    /// Wraps `stream`, bounding the remaining setup I/O by `setup_deadline`, and also ending the
-    /// association when `peer_process`, if any, exits.
+    /// Wraps `stream` and ends the active association when `peer_process`, if any, exits.
     pub(crate) fn new(
         stream: WindowsNamedPipeStream,
         server: bool,
-        setup_deadline: Option<Instant>,
         peer_process: Option<OwnedHandle>,
     ) -> IoResult<Self> {
         Ok(Self {
             server,
-            setup_deadline,
             shutdown_event: OwnedEvent::manual_reset()?,
             peer_process,
             stream: Mutex::new(Some(Arc::new(stream))),
@@ -81,13 +76,11 @@ impl PipeAssociationStream {
 
 impl AssociationStream for PipeAssociationStream {
     fn read_frame(&mut self) -> IoResult<Option<Vec<u8>>> {
-        let deadline = self.setup_deadline;
-        self.setup_stream()?.read_frame(deadline)
+        self.setup_stream()?.read_frame()
     }
 
     fn write_frame(&mut self, frame: &[u8]) -> IoResult<()> {
-        let deadline = self.setup_deadline;
-        self.setup_stream()?.write_frame(frame, deadline)
+        self.setup_stream()?.write_frame(frame)
     }
 
     fn wait_for_close(&self) -> IoResult<()> {

@@ -5,7 +5,6 @@
 
 use std::io::{Error, ErrorKind, Result as IoResult};
 use std::os::windows::io::OwnedHandle;
-use std::time::Instant;
 
 use litebox_broker_protocol::message::{BrokerHandshakeRequest, BrokerHandshakeResponse};
 use litebox_broker_protocol::wire::{
@@ -31,7 +30,6 @@ use crate::shared_memory::{TransferredSharedMemory, WindowsSharedMemory};
 pub struct WindowsNamedPipeHostSetupChannel {
     stream: WindowsNamedPipeStream,
     peer_credential: PeerCredential,
-    setup_deadline: Option<Instant>,
     negotiated: bool,
     peer_process: Option<OwnedHandle>,
 }
@@ -52,14 +50,10 @@ pub type WindowsControlRingHostShutdown = ControlRingHostShutdown<WindowsSharedM
 
 impl WindowsNamedPipeHostSetupChannel {
     /// Creates a host setup channel after the deployment has authenticated the client.
-    pub const fn from_host_guaranteed(
-        stream: WindowsNamedPipeStream,
-        setup_deadline: Instant,
-    ) -> Self {
+    pub const fn from_host_guaranteed(stream: WindowsNamedPipeStream) -> Self {
         Self {
             stream,
             peer_credential: PeerCredential::HostGuaranteed,
-            setup_deadline: Some(setup_deadline),
             negotiated: false,
             peer_process: None,
         }
@@ -80,8 +74,7 @@ impl WindowsNamedPipeHostSetupChannel {
         runner_process: HANDLE,
     ) -> IoResult<()> {
         let transfer = memory.duplicate_to_process(runner_process)?;
-        self.stream
-            .write_frame(&encode_transfer(&transfer)?, self.setup_deadline)
+        self.stream.write_frame(&encode_transfer(&transfer)?)
     }
 
     /// Duplicates one shared-memory object into this process and sends its handle values.
@@ -112,8 +105,7 @@ impl WindowsNamedPipeHostSetupChannel {
                 handles: Vec::new(),
             },
         };
-        self.stream
-            .write_frame(&encode_transfer(&transfer)?, self.setup_deadline)
+        self.stream.write_frame(&encode_transfer(&transfer)?)
     }
 
     /// Activates host call-lane, notification, and shutdown control-ring endpoints.
@@ -132,8 +124,7 @@ impl WindowsNamedPipeHostSetupChannel {
                 "broker host setup channel activated before negotiation completed",
             ));
         }
-        let stream =
-            PipeAssociationStream::new(self.stream, true, self.setup_deadline, self.peer_process)?;
+        let stream = PipeAssociationStream::new(self.stream, true, self.peer_process)?;
         ring_association::activate_host(ring, Box::new(stream))
     }
 }
@@ -146,7 +137,7 @@ impl HostSetupChannel for WindowsNamedPipeHostSetupChannel {
     }
 
     fn recv_handshake_request(&mut self) -> IoResult<HostReceive<BrokerHandshakeRequest>> {
-        let Some(frame) = self.stream.read_frame(self.setup_deadline)? else {
+        let Some(frame) = self.stream.read_frame()? else {
             return Ok(HostReceive::PeerClosed);
         };
         match decode_handshake_request(&frame) {
@@ -158,7 +149,7 @@ impl HostSetupChannel for WindowsNamedPipeHostSetupChannel {
 
     fn send_handshake_response(&mut self, response: &BrokerHandshakeResponse) -> IoResult<()> {
         self.stream
-            .write_frame(&encode_handshake_response(response), self.setup_deadline)?;
+            .write_frame(&encode_handshake_response(response))?;
         self.negotiated = matches!(response, BrokerHandshakeResponse::Negotiated { .. });
         Ok(())
     }

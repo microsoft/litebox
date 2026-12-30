@@ -142,6 +142,12 @@ impl SenderIdentifyingStream {
         ))
     }
 
+    /// Duplicates the underlying stream. Shutting the duplicate down ends a wait in
+    /// [`Self::verify_first_sender`], as if the peer had closed the stream.
+    pub fn try_clone_stream(&self) -> IoResult<UnixStream> {
+        self.stream.try_clone()
+    }
+
     /// Waits until `deadline` for the first data on this stream and checks that
     /// `expected_process_id` sent it, failing with [`ErrorKind::PermissionDenied`] otherwise.
     ///
@@ -158,7 +164,7 @@ impl SenderIdentifyingStream {
         pin: impl FnOnce() -> IoResult<OwnedFd>,
     ) -> IoResult<(UnixStream, OwnedFd)> {
         let Self {
-            mut stream,
+            stream,
             identification,
         } = self;
         let pinned = match identification {
@@ -170,7 +176,7 @@ impl SenderIdentifyingStream {
                 Some(pinned)
             }
         };
-        let sender = with_read_deadline(&mut stream, Some(deadline), wait_for_first_sender)?;
+        let sender = with_read_deadline(&stream, deadline, wait_for_first_sender)?;
         if identification == SenderIdentification::Pidfd {
             set_socket_passpidfd(&stream, false)?;
         }
@@ -259,7 +265,7 @@ struct Sender {
 }
 
 /// Returns the sender of the first data on `stream`, waiting for it until `deadline`.
-fn wait_for_first_sender(stream: &mut UnixStream, deadline: Option<Instant>) -> IoResult<Sender> {
+fn wait_for_first_sender(stream: &UnixStream, deadline: Instant) -> IoResult<Sender> {
     loop {
         refresh_read_deadline(stream, deadline)?;
         match peek_queued_data(stream, 0) {
@@ -370,7 +376,6 @@ fn peek_queued_data(stream: &UnixStream, flags: libc::c_int) -> IoResult<QueuedD
 pub struct UnixStreamHostSetupChannel {
     stream: UnixStream,
     peer_credential: PeerCredential,
-    setup_deadline: Option<Instant>,
     negotiated: bool,
     peer_process: Option<OwnedFd>,
 }
@@ -395,19 +400,17 @@ impl UnixStreamHostSetupChannel {
         Self {
             stream,
             peer_credential: PeerCredential::Unauthenticated,
-            setup_deadline: None,
             negotiated: false,
             peer_process: None,
         }
     }
 
     /// Creates a host setup channel after the deployment has authenticated
-    /// and bound the accepted peer. `setup_deadline` bounds handshake I/O.
-    pub const fn from_host_guaranteed(stream: UnixStream, setup_deadline: Instant) -> Self {
+    /// and bound the accepted peer.
+    pub const fn from_host_guaranteed(stream: UnixStream) -> Self {
         Self {
             stream,
             peer_credential: PeerCredential::HostGuaranteed,
-            setup_deadline: Some(setup_deadline),
             negotiated: false,
             peer_process: None,
         }
@@ -424,32 +427,20 @@ impl UnixStreamHostSetupChannel {
     }
 
     /// Sends a memfd during association setup.
-    pub fn send_memfd(
-        &mut self,
-        shared_memory: &MemfdSharedMemory,
-        deadline: Option<Instant>,
-    ) -> IoResult<()> {
-        crate::memfd::send_memfd(&mut self.stream, shared_memory, deadline)
+    pub fn send_memfd(&mut self, shared_memory: &MemfdSharedMemory) -> IoResult<()> {
+        crate::memfd::send_memfd(&mut self.stream, shared_memory)
     }
 
     /// Sends the runner's end of its shared-object socket during association setup, after the
     /// control ring. See [`crate::shared_objects`].
-    pub fn send_shared_object_channel(
-        &mut self,
-        socket: BorrowedFd<'_>,
-        deadline: Option<Instant>,
-    ) -> IoResult<()> {
-        crate::memfd::send_shared_object_channel(&mut self.stream, socket, deadline)
+    pub fn send_shared_object_channel(&mut self, socket: BorrowedFd<'_>) -> IoResult<()> {
+        crate::memfd::send_shared_object_channel(&mut self.stream, socket)
     }
 
     /// Sends the optional process image during association setup, after the
     /// shared-object socket.
-    pub fn send_process_image(
-        &mut self,
-        image: Option<&MemfdProcessImage>,
-        deadline: Option<Instant>,
-    ) -> IoResult<()> {
-        crate::memfd::send_process_image(&mut self.stream, image, deadline)
+    pub fn send_process_image(&mut self, image: Option<&MemfdProcessImage>) -> IoResult<()> {
+        crate::memfd::send_process_image(&mut self.stream, image)
     }
 
     /// Consumes a negotiated setup channel into independently usable active
@@ -469,8 +460,7 @@ impl UnixStreamHostSetupChannel {
                 "broker host setup channel activated before negotiation completed",
             ));
         }
-        let stream =
-            UnixAssociationStream::new(self.stream, self.setup_deadline, self.peer_process)?;
+        let stream = UnixAssociationStream::new(self.stream, self.peer_process)?;
         ring_association::activate_host(ring, Box::new(stream))
     }
 }
@@ -483,7 +473,7 @@ impl HostSetupChannel for UnixStreamHostSetupChannel {
     }
 
     fn recv_handshake_request(&mut self) -> IoResult<HostReceive<BrokerHandshakeRequest>> {
-        let Some(frame) = read_setup_frame(&mut self.stream, self.setup_deadline)? else {
+        let Some(frame) = read_setup_frame(&mut self.stream)? else {
             return Ok(HostReceive::PeerClosed);
         };
         match decode_handshake_request(&frame) {
@@ -494,11 +484,7 @@ impl HostSetupChannel for UnixStreamHostSetupChannel {
     }
 
     fn send_handshake_response(&mut self, response: &BrokerHandshakeResponse) -> IoResult<()> {
-        write_setup_frame(
-            &mut self.stream,
-            &encode_handshake_response(response),
-            self.setup_deadline,
-        )?;
+        write_setup_frame(&mut self.stream, &encode_handshake_response(response))?;
         self.negotiated = matches!(response, BrokerHandshakeResponse::Negotiated { .. });
         Ok(())
     }
@@ -560,7 +546,6 @@ mod tests {
         UnixStreamHostSetupChannel {
             stream,
             peer_credential: PeerCredential::HostGuaranteed,
-            setup_deadline: Some(Instant::now() + Duration::from_secs(2)),
             negotiated: true,
             peer_process: None,
         }
@@ -571,10 +556,7 @@ mod tests {
     fn negotiated_pair() -> (UnixStreamLocalSetupChannel, UnixStreamHostSetupChannel) {
         let (local_stream, host_stream) = UnixStream::pair().unwrap();
         let mut local = UnixStreamLocalSetupChannel::from_connected(local_stream);
-        let mut host = UnixStreamHostSetupChannel::from_host_guaranteed(
-            host_stream,
-            Instant::now() + Duration::from_secs(2),
-        );
+        let mut host = UnixStreamHostSetupChannel::from_host_guaranteed(host_stream);
         local
             .send_handshake_request(&BrokerHandshakeRequest {
                 protocol_version: BROKER_PROTOCOL_VERSION,
@@ -622,9 +604,9 @@ mod tests {
         let (peer_stream, host_stream) = UnixStream::pair().unwrap();
         let mut ack_stream = peer_stream.try_clone().unwrap();
         let acknowledgement = thread::spawn(move || {
-            write_setup_frame(&mut ack_stream, LAYOUT.ready_token(), None).unwrap();
+            write_setup_frame(&mut ack_stream, LAYOUT.ready_token()).unwrap();
             assert_eq!(
-                read_setup_frame(&mut ack_stream, None).unwrap().unwrap(),
+                read_setup_frame(&mut ack_stream).unwrap().unwrap(),
                 LAYOUT.ready_token()
             );
         });
@@ -1332,7 +1314,7 @@ mod tests {
     fn host_setup_rejects_active_frames_and_requires_negotiation() {
         let (mut peer_stream, host_stream) = UnixStream::pair().unwrap();
         let mut channel = UnixStreamHostSetupChannel::from_accepted(host_stream);
-        write_setup_frame(&mut peer_stream, &encode_request(&request(0)), None).unwrap();
+        write_setup_frame(&mut peer_stream, &encode_request(&request(0))).unwrap();
         assert_eq!(
             channel.recv_handshake_request().unwrap(),
             HostReceive::ProtocolViolation
@@ -1345,28 +1327,6 @@ mod tests {
             panic!("host control channel activated before negotiation");
         };
         assert_eq!(error.kind(), ErrorKind::InvalidData);
-    }
-
-    #[test]
-    fn host_handshake_reads_use_absolute_setup_deadlines() {
-        let (mut local_stream, host_stream) = UnixStream::pair().unwrap();
-        let mut host = UnixStreamHostSetupChannel::from_host_guaranteed(
-            host_stream,
-            Instant::now() + Duration::from_millis(50),
-        );
-        let host_reader = thread::spawn(move || host.recv_handshake_request().unwrap_err());
-        local_stream.write_all(&8u32.to_le_bytes()).unwrap();
-        for _ in 0..8 {
-            thread::sleep(Duration::from_millis(20));
-            if local_stream.write_all(&[0]).is_err() {
-                break;
-            }
-        }
-        let error = host_reader.join().unwrap();
-        assert!(
-            matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
-            "unexpected host timeout error: {error:?}"
-        );
     }
 
     #[test]

@@ -1734,11 +1734,9 @@ fn run_test_broker_connection(
     let control_ring =
         litebox_broker_transport::control_ring::ControlRing::new(control_memory, layout)
             .expect("failed to attach broker test control ring");
-    let setup_deadline = std::time::Instant::now() + BROKER_HELPER_TIMEOUT;
     let mut channel =
         litebox_broker_transport_linux_userland::unix_socket::UnixStreamHostSetupChannel::from_host_guaranteed(
             control_stream,
-            setup_deadline,
         );
     let readiness =
         std::sync::Arc::new(litebox_broker_userland::readiness::ReadinessPublisherRuntime::new());
@@ -1758,13 +1756,10 @@ fn run_test_broker_connection(
         std::sync::Arc::clone(&shared_buffers),
         readiness.clone(),
         |channel| {
-            channel.send_memfd(shared_buffers.memory(), Some(setup_deadline))?;
-            channel.send_memfd(control_ring.memory(), Some(setup_deadline))?;
-            channel.send_shared_object_channel(
-                std::os::fd::AsFd::as_fd(&runner_shared_objects),
-                Some(setup_deadline),
-            )?;
-            channel.send_process_image(None, Some(setup_deadline))
+            channel.send_memfd(shared_buffers.memory())?;
+            channel.send_memfd(control_ring.memory())?;
+            channel.send_shared_object_channel(std::os::fd::AsFd::as_fd(&runner_shared_objects))?;
+            channel.send_process_image(None)
         },
     )
     .expect("broker host setup failed")

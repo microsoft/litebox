@@ -29,7 +29,6 @@ const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(10);
 /// Local-side broker setup channel over a Windows named pipe.
 pub struct WindowsNamedPipeLocalSetupChannel {
     pub(crate) stream: WindowsNamedPipeStream,
-    setup_deadline: Option<Instant>,
     negotiated: bool,
 }
 
@@ -41,8 +40,8 @@ pub type WindowsControlRingLocalNotificationChannel =
     ControlRingLocalNotificationChannel<WindowsSharedMemory>;
 
 impl WindowsNamedPipeLocalSetupChannel {
-    /// Connects to a broker setup pipe until `deadline` expires.
-    pub fn connect_with_setup_deadline(name: &OsStr, deadline: Instant) -> IoResult<Self> {
+    /// Opens a broker setup pipe, retrying failed opens until `deadline`.
+    pub fn connect(name: &OsStr, deadline: Instant) -> IoResult<Self> {
         loop {
             match OpenOptions::new()
                 .read(true)
@@ -53,7 +52,6 @@ impl WindowsNamedPipeLocalSetupChannel {
                 Ok(stream) => {
                     return Ok(Self {
                         stream: WindowsNamedPipeStream::from_file(stream),
-                        setup_deadline: Some(deadline),
                         negotiated: false,
                     });
                 }
@@ -73,15 +71,12 @@ impl WindowsNamedPipeLocalSetupChannel {
         &mut self,
         expected_length: usize,
     ) -> IoResult<WindowsSharedMemory> {
-        let frame = self
-            .stream
-            .read_frame(self.setup_deadline)?
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorKind::UnexpectedEof,
-                    "broker closed before transferring shared memory",
-                )
-            })?;
+        let frame = self.stream.read_frame()?.ok_or_else(|| {
+            Error::new(
+                ErrorKind::UnexpectedEof,
+                "broker closed before transferring shared memory",
+            )
+        })?;
         let transfer = decode_transfer(&frame)?;
         if transfer.length != expected_length {
             return Err(invalid_data("transferred shared-memory length mismatch"));
@@ -97,15 +92,12 @@ impl WindowsNamedPipeLocalSetupChannel {
         &mut self,
         layout: ControlRingLayout,
     ) -> IoResult<WindowsSharedMemory> {
-        let frame = self
-            .stream
-            .read_frame(self.setup_deadline)?
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorKind::UnexpectedEof,
-                    "broker closed before transferring control-ring memory",
-                )
-            })?;
+        let frame = self.stream.read_frame()?.ok_or_else(|| {
+            Error::new(
+                ErrorKind::UnexpectedEof,
+                "broker closed before transferring control-ring memory",
+            )
+        })?;
         let transfer = decode_transfer(&frame)?;
         // SAFETY: The authenticated broker duplicated these handles into this process and encoded
         // their target-process values in the setup frame.
@@ -115,15 +107,12 @@ impl WindowsNamedPipeLocalSetupChannel {
     /// Receives and maps the optional process image the broker sent with
     /// [`WindowsNamedPipeHostSetupChannel::send_process_image`](crate::named_pipe::WindowsNamedPipeHostSetupChannel::send_process_image).
     pub fn receive_process_image(&mut self) -> IoResult<Option<WindowsReceivedProcessImage>> {
-        let frame = self
-            .stream
-            .read_frame(self.setup_deadline)?
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorKind::UnexpectedEof,
-                    "broker closed before transferring the process image",
-                )
-            })?;
+        let frame = self.stream.read_frame()?.ok_or_else(|| {
+            Error::new(
+                ErrorKind::UnexpectedEof,
+                "broker closed before transferring the process image",
+            )
+        })?;
         let transfer = decode_transfer(&frame)?;
         // SAFETY: The authenticated broker duplicated these handles into this process and encoded
         // their target-process values in the setup frame.
@@ -145,7 +134,7 @@ impl WindowsNamedPipeLocalSetupChannel {
                 "broker local setup channel activated before negotiation completed",
             ));
         }
-        let stream = PipeAssociationStream::new(self.stream, false, self.setup_deadline, None)?;
+        let stream = PipeAssociationStream::new(self.stream, false, None)?;
         let (calls, notifications, _shutdown) =
             ring_association::activate_local(ring, Box::new(stream), || {})?;
         Ok((calls, notifications))
@@ -156,14 +145,13 @@ impl LocalSetupChannel for WindowsNamedPipeLocalSetupChannel {
     type Error = Error;
 
     fn send_handshake_request(&mut self, request: &BrokerHandshakeRequest) -> IoResult<()> {
-        self.stream
-            .write_frame(&encode_handshake_request(request), self.setup_deadline)
+        self.stream.write_frame(&encode_handshake_request(request))
     }
 
     fn recv_handshake_response(&mut self) -> IoResult<Option<BrokerHandshakeResponse>> {
         let response = self
             .stream
-            .read_frame(self.setup_deadline)?
+            .read_frame()?
             .map(|frame| decode_handshake_response(&frame).map_err(wire_error))
             .transpose()?;
         self.negotiated = matches!(response, Some(BrokerHandshakeResponse::Negotiated { .. }));

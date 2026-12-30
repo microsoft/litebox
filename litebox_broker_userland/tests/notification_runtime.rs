@@ -95,8 +95,8 @@ fn spawn_host(
             Arc::clone(&shared_buffers),
             Arc::new(ReadinessPublisherRuntime::new()),
             |channel| {
-                channel.send_memfd(shared_buffers.memory(), None)?;
-                channel.send_memfd(control_ring.memory(), None)
+                channel.send_memfd(shared_buffers.memory())?;
+                channel.send_memfd(control_ring.memory())
             },
         )
         .unwrap()
@@ -123,8 +123,8 @@ fn negotiate_local(
     let (local, _startup, notifications) = BrokerLocal::negotiate(
         UnixStreamLocalSetupChannel::from_connected(stream),
         |mut setup| {
-            let shared_memory = setup.receive_memfd(SHARED_BUFFER_POOL_SIZE, None)?;
-            let control_memory = setup.receive_control_ring(LAYOUT, None)?;
+            let shared_memory = setup.receive_memfd(SHARED_BUFFER_POOL_SIZE)?;
+            let control_memory = setup.receive_control_ring(LAYOUT)?;
             let control_ring = ControlRing::new(control_memory, LAYOUT).map_err(|error| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -187,8 +187,8 @@ fn host_serves_control_requests_and_notifications_over_shared_rings() {
             Arc::clone(&host_shared_buffers),
             Arc::new(ReadinessPublisherRuntime::new()),
             |channel| {
-                channel.send_memfd(host_shared_buffers.memory(), None)?;
-                channel.send_memfd(host_control_ring.memory(), None)
+                channel.send_memfd(host_shared_buffers.memory())?;
+                channel.send_memfd(host_control_ring.memory())
             },
         )
         .unwrap()
@@ -201,8 +201,8 @@ fn host_serves_control_requests_and_notifications_over_shared_rings() {
     let (local, _startup, notification_channel) = BrokerLocal::negotiate(
         UnixStreamLocalSetupChannel::from_connected(local_control),
         |mut setup| {
-            let shared_memory = setup.receive_memfd(SHARED_BUFFER_POOL_SIZE, None)?;
-            let control_memory = setup.receive_control_ring(LAYOUT, None)?;
+            let shared_memory = setup.receive_memfd(SHARED_BUFFER_POOL_SIZE)?;
+            let control_memory = setup.receive_control_ring(LAYOUT)?;
             let control_ring = ControlRing::new(control_memory, LAYOUT).map_err(|error| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,

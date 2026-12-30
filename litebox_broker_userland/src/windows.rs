@@ -8,7 +8,6 @@ use std::ffi::OsString;
 use std::io::Result as IoResult;
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Instant;
 
 use clap::Parser as _;
 use litebox_broker_core::{BrokerCoreLimits, BrokerProcess, ObjectRights, PolicyEngine};
@@ -21,7 +20,7 @@ use litebox_broker_transport_windows_userland::named_pipe::{
 use litebox_broker_transport_windows_userland::shared_memory::WindowsSharedMemory;
 use litebox_broker_userland::stdio::UserlandStdioProvider;
 
-use super::{SETUP_TIMEOUT, configured_socket_policy};
+use super::configured_socket_policy;
 
 pub(super) fn run(
     mut args: super::CliArgs,
@@ -101,9 +100,7 @@ fn serve_runner_in_process(
     mut control_listener: WindowsNamedPipeListener,
     runner: &JoinHandle<super::InProcessRunnerResult>,
 ) -> IoResult<()> {
-    let setup_deadline = Instant::now() + SETUP_TIMEOUT;
     let control_stream = crate::accept_runner_channel(
-        setup_deadline,
         "control",
         || Ok(runner.is_finished().then(|| "thread stopped".to_owned())),
         || control_listener.try_accept(),
@@ -112,7 +109,6 @@ fn serve_runner_in_process(
     serve_control_stream(
         root,
         control_stream,
-        setup_deadline,
         |channel, shared_memory, control_memory| {
             channel.send_shared_memory_to_current_process(shared_memory)?;
             channel.send_shared_memory_to_current_process(control_memory)?;
@@ -124,15 +120,13 @@ fn serve_runner_in_process(
 fn serve_control_stream(
     root: &Arc<BrokerProcess>,
     control_stream: WindowsNamedPipeStream,
-    setup_deadline: Instant,
     send_shared_memory: impl FnOnce(
         &mut WindowsNamedPipeHostSetupChannel,
         &WindowsSharedMemory,
         &WindowsSharedMemory,
     ) -> IoResult<()>,
 ) -> IoResult<()> {
-    let control_channel =
-        WindowsNamedPipeHostSetupChannel::from_host_guaranteed(control_stream, setup_deadline);
+    let control_channel = WindowsNamedPipeHostSetupChannel::from_host_guaranteed(control_stream);
     litebox_broker_userland::runtime::serve_in_process_runner_association(
         root,
         control_channel,

@@ -199,10 +199,7 @@ mod tests {
     fn accept_host_guaranteed(
         listener: WindowsNamedPipeListener,
     ) -> WindowsNamedPipeHostSetupChannel {
-        WindowsNamedPipeHostSetupChannel::from_host_guaranteed(
-            accept_stream_guaranteed(listener),
-            Instant::now() + Duration::from_secs(5),
-        )
+        WindowsNamedPipeHostSetupChannel::from_host_guaranteed(accept_stream_guaranteed(listener))
     }
 
     fn accept_stream_guaranteed(mut listener: WindowsNamedPipeListener) -> WindowsNamedPipeStream {
@@ -220,11 +217,8 @@ mod tests {
     }
 
     fn connect_local(name: &OsStr) -> WindowsNamedPipeLocalSetupChannel {
-        WindowsNamedPipeLocalSetupChannel::connect_with_setup_deadline(
-            name,
-            Instant::now() + Duration::from_secs(5),
-        )
-        .unwrap()
+        WindowsNamedPipeLocalSetupChannel::connect(name, Instant::now() + Duration::from_secs(5))
+            .unwrap()
     }
 
     fn negotiated() -> BrokerHandshakeResponse {
@@ -298,13 +292,10 @@ mod tests {
             host = host.with_peer_process(peer_process);
         }
         let (local_ring, host_ring) = control_rings();
-        local
-            .stream
-            .write_frame(LAYOUT.ready_token(), None)
-            .unwrap();
+        local.stream.write_frame(LAYOUT.ready_token()).unwrap();
         let (lanes, _notifications, shutdown) = host.into_active(host_ring).unwrap();
         assert_eq!(
-            local.stream.read_frame(None).unwrap().unwrap(),
+            local.stream.read_frame().unwrap().unwrap(),
             LAYOUT.ready_token()
         );
         (lanes, shutdown, local_ring.into_local(), local)
@@ -325,18 +316,15 @@ mod tests {
         let mut local = connect_local(&name);
         let host = accept_stream_guaranteed(listener);
         send_handshake_request(&mut local);
-        host.read_frame(None).unwrap().unwrap();
-        host.write_frame(&encode_handshake_response(&negotiated()), None)
+        host.read_frame().unwrap().unwrap();
+        host.write_frame(&encode_handshake_response(&negotiated()))
             .unwrap();
         local.recv_handshake_response().unwrap().unwrap();
         let (local_ring, broker_ring) = control_rings();
         let (calls, notifications) = thread::scope(|scope| {
             scope.spawn(|| {
-                assert_eq!(
-                    host.read_frame(None).unwrap().unwrap(),
-                    LAYOUT.ready_token()
-                );
-                host.write_frame(LAYOUT.ready_token(), None).unwrap();
+                assert_eq!(host.read_frame().unwrap().unwrap(), LAYOUT.ready_token());
+                host.write_frame(LAYOUT.ready_token()).unwrap();
             });
             local.into_active(local_ring).unwrap()
         });
@@ -419,65 +407,10 @@ mod tests {
     }
 
     #[test]
-    fn setup_deadline_interrupts_silent_client() {
-        let name = pipe_name("setup-deadline");
-        let listener = WindowsNamedPipeListener::bind(&name).unwrap();
-        let (release_client, wait_for_release) = std::sync::mpsc::channel();
-        let client = std::thread::spawn(move || {
-            let _client = WindowsNamedPipeLocalSetupChannel::connect_with_setup_deadline(
-                &name,
-                Instant::now() + Duration::from_secs(5),
-            )
-            .unwrap();
-            wait_for_release.recv().unwrap();
-        });
-        let stream = accept_stream_guaranteed(listener);
-        let mut host = WindowsNamedPipeHostSetupChannel::from_host_guaranteed(
-            stream,
-            Instant::now() + Duration::from_millis(50),
-        );
-
-        let result = host.recv_handshake_request();
-        release_client.send(()).unwrap();
-        client.join().unwrap();
-        let Err(error) = result else {
-            panic!("silent setup client must not outlive the setup deadline");
-        };
-        assert_eq!(error.kind(), ErrorKind::TimedOut);
-    }
-
-    #[test]
-    fn expired_setup_deadline_rejects_ready_io() {
-        let name = pipe_name("expired-setup-deadline");
-        let listener = WindowsNamedPipeListener::bind(&name).unwrap();
-        let client = std::thread::spawn(move || {
-            WindowsNamedPipeLocalSetupChannel::connect_with_setup_deadline(
-                &name,
-                Instant::now() + Duration::from_secs(5),
-            )
-            .unwrap()
-        });
-        let stream = accept_stream_guaranteed(listener);
-        let local = client.join().unwrap();
-        local.stream.write_frame(b"ready", None).unwrap();
-        let mut host =
-            WindowsNamedPipeHostSetupChannel::from_host_guaranteed(stream, Instant::now());
-
-        let error = host.recv_handshake_request().unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::TimedOut);
-    }
-
-    #[test]
     fn presignaled_shutdown_cancels_liveness_read() {
         let name = pipe_name("presignaled-shutdown");
         let listener = WindowsNamedPipeListener::bind(&name).unwrap();
-        let client = std::thread::spawn(move || {
-            WindowsNamedPipeLocalSetupChannel::connect_with_setup_deadline(
-                &name,
-                Instant::now() + Duration::from_secs(5),
-            )
-            .unwrap()
-        });
+        let client = std::thread::spawn(move || connect_local(&name));
         let stream = accept_stream_guaranteed(listener);
         let _client = client.join().unwrap();
         let shutdown = OwnedEvent::manual_reset().unwrap();
@@ -510,10 +443,9 @@ mod tests {
             memory.write(0, b"shared").unwrap();
             host.send_shared_memory_to_current_process(&memory).unwrap();
         });
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut local =
-            WindowsNamedPipeLocalSetupChannel::connect_with_setup_deadline(&name, deadline)
-                .unwrap();
+        // The pipe already exists, so it can be opened without retrying. Setup must still succeed
+        // after the open retry deadline expires.
+        let mut local = WindowsNamedPipeLocalSetupChannel::connect(&name, Instant::now()).unwrap();
         local
             .send_handshake_request(&BrokerHandshakeRequest {
                 protocol_version: BROKER_PROTOCOL_VERSION,
@@ -573,10 +505,7 @@ mod tests {
             wait_for_messages.recv().unwrap();
         });
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut setup =
-            WindowsNamedPipeLocalSetupChannel::connect_with_setup_deadline(&control_name, deadline)
-                .unwrap();
+        let mut setup = connect_local(&control_name);
         setup
             .send_handshake_request(&BrokerHandshakeRequest {
                 protocol_version: BROKER_PROTOCOL_VERSION,
@@ -645,10 +574,7 @@ mod tests {
             wait_for_responses.recv().unwrap();
         });
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut setup =
-            WindowsNamedPipeLocalSetupChannel::connect_with_setup_deadline(&control_name, deadline)
-                .unwrap();
+        let mut setup = connect_local(&control_name);
         setup
             .send_handshake_request(&BrokerHandshakeRequest {
                 protocol_version: BROKER_PROTOCOL_VERSION,
@@ -707,10 +633,7 @@ mod tests {
             );
         });
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut setup =
-            WindowsNamedPipeLocalSetupChannel::connect_with_setup_deadline(&control_name, deadline)
-                .unwrap();
+        let mut setup = connect_local(&control_name);
         setup
             .send_handshake_request(&BrokerHandshakeRequest {
                 protocol_version: BROKER_PROTOCOL_VERSION,
@@ -820,7 +743,7 @@ mod tests {
         child.wait().unwrap();
         // Teardown disconnects whoever still holds the pipe.
         drop(shutdown);
-        assert!(peer.stream.read_frame(None).unwrap().is_none());
+        assert!(peer.stream.read_frame().unwrap().is_none());
     }
 
     #[test]

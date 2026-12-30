@@ -16,7 +16,6 @@ use std::net::Shutdown;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
-use std::time::Instant;
 
 use litebox_broker_protocol::wire::WireError;
 use litebox_broker_transport::ring_association::AssociationStream;
@@ -29,46 +28,25 @@ use rustix::event::{PollFd, PollFlags, poll};
 use rustix::io::Errno;
 use rustix::net::{RecvFlags, recv};
 
-use crate::unix_io::{
-    refresh_read_deadline, refresh_write_deadline, with_read_deadline, with_write_deadline,
-};
-
-/// Reads one length-prefixed setup frame, bounded by `deadline`.
+/// Reads one length-prefixed setup frame.
 ///
 /// Returns `Ok(None)` when the peer closed cleanly on a frame boundary.
-pub(crate) fn read_setup_frame(
-    stream: &mut UnixStream,
-    deadline: Option<Instant>,
-) -> IoResult<Option<Vec<u8>>> {
-    with_read_deadline(stream, deadline, |stream, deadline| {
-        read_frame(
-            |buffer| {
-                refresh_read_deadline(stream, deadline)?;
-                stream.read(buffer)
-            },
-            |error| error.kind() == ErrorKind::Interrupted,
-        )
-        .map_err(frame_error)
-    })
+pub(crate) fn read_setup_frame(stream: &mut UnixStream) -> IoResult<Option<Vec<u8>>> {
+    read_frame(
+        |buffer| stream.read(buffer),
+        |error| error.kind() == ErrorKind::Interrupted,
+    )
+    .map_err(frame_error)
 }
 
-/// Writes one length-prefixed setup frame, bounded by `deadline`.
-pub(crate) fn write_setup_frame(
-    stream: &mut UnixStream,
-    frame: &[u8],
-    deadline: Option<Instant>,
-) -> IoResult<()> {
-    with_write_deadline(stream, deadline, |stream, deadline| {
-        write_frame(
-            frame,
-            |buffer| {
-                refresh_write_deadline(stream, deadline)?;
-                stream.write(buffer)
-            },
-            |error| error.kind() == ErrorKind::Interrupted,
-        )
-        .map_err(frame_error)
-    })
+/// Writes one length-prefixed setup frame.
+pub(crate) fn write_setup_frame(stream: &mut UnixStream, frame: &[u8]) -> IoResult<()> {
+    write_frame(
+        frame,
+        |buffer| stream.write(buffer),
+        |error| error.kind() == ErrorKind::Interrupted,
+    )
+    .map_err(frame_error)
 }
 
 fn frame_error(error: SetupFrameError<Error>) -> Error {
@@ -100,7 +78,6 @@ pub(crate) struct UnixAssociationStream {
     /// A duplicate of `stream` that teardown shuts down, so a sandbox can
     /// permit shutting down only this descriptor.
     shutdown_stream: Arc<UnixStream>,
-    setup_deadline: Option<Instant>,
     /// A pidfd for the peer's process, whose exit ends the association as if the peer had closed
     /// `stream`, which other processes may still hold open. It is only polled, never waited on,
     /// so it leaves reaping the process to its parent.
@@ -108,17 +85,12 @@ pub(crate) struct UnixAssociationStream {
 }
 
 impl UnixAssociationStream {
-    /// Wraps `stream`, bounding the remaining setup I/O by `setup_deadline`, and also ending the
-    /// association when the process `peer_process` refers to exits, if any.
-    pub(crate) fn new(
-        stream: UnixStream,
-        setup_deadline: Option<Instant>,
-        peer_process: Option<OwnedFd>,
-    ) -> IoResult<Self> {
+    /// Wraps `stream` and, if given a `peer_process`, also ends the active association when
+    /// that process exits.
+    pub(crate) fn new(stream: UnixStream, peer_process: Option<OwnedFd>) -> IoResult<Self> {
         Ok(Self {
             shutdown_stream: Arc::new(stream.try_clone()?),
             stream,
-            setup_deadline,
             peer_process,
         })
     }
@@ -131,11 +103,11 @@ impl UnixAssociationStream {
 
 impl AssociationStream for UnixAssociationStream {
     fn read_frame(&mut self) -> IoResult<Option<Vec<u8>>> {
-        read_setup_frame(&mut self.stream, self.setup_deadline)
+        read_setup_frame(&mut self.stream)
     }
 
     fn write_frame(&mut self, frame: &[u8]) -> IoResult<()> {
-        write_setup_frame(&mut self.stream, frame, self.setup_deadline)
+        write_setup_frame(&mut self.stream, frame)
     }
 
     fn wait_for_close(&self) -> IoResult<()> {
@@ -208,15 +180,12 @@ mod tests {
     #[test]
     fn setup_frames_round_trip_and_reject_invalid_boundaries() {
         let (mut writer, mut reader) = UnixStream::pair().unwrap();
-        write_setup_frame(&mut writer, &[1, 2, 3], None).unwrap();
-        assert_eq!(
-            read_setup_frame(&mut reader, None).unwrap().unwrap(),
-            [1, 2, 3]
-        );
+        write_setup_frame(&mut writer, &[1, 2, 3]).unwrap();
+        assert_eq!(read_setup_frame(&mut reader).unwrap().unwrap(), [1, 2, 3]);
 
         let (writer, mut reader) = UnixStream::pair().unwrap();
         drop(writer);
-        assert!(read_setup_frame(&mut reader, None).unwrap().is_none());
+        assert!(read_setup_frame(&mut reader).unwrap().is_none());
 
         for frame_prefix in [
             vec![1, 0],
@@ -230,7 +199,7 @@ mod tests {
             writer.write_all(&frame_prefix).unwrap();
             drop(writer);
             assert_eq!(
-                read_setup_frame(&mut reader, None).unwrap_err().kind(),
+                read_setup_frame(&mut reader).unwrap_err().kind(),
                 ErrorKind::InvalidData
             );
         }
@@ -240,7 +209,7 @@ mod tests {
         writer.write_all(&[1, 2]).unwrap();
         drop(writer);
         assert_eq!(
-            read_setup_frame(&mut reader, None).unwrap_err().kind(),
+            read_setup_frame(&mut reader).unwrap_err().kind(),
             ErrorKind::InvalidData
         );
     }

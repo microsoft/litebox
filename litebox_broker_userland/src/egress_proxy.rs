@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 
 use litebox_broker_core::socket::{HOST_GATEWAY_IPV4_ADDRESS, SocketAddressing};
 
-use super::{CliArgs, SETUP_TIMEOUT};
+use super::CliArgs;
 
+const PROXY_SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 const PROXY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A running `litebox_egress_proxy`, listening at a port on the host's loopback, that serves
@@ -80,7 +81,7 @@ impl ManagedEgressProxy {
             let _ = sender.send(read_proxy_ready(stdout));
         });
 
-        let readiness = match receiver.recv_timeout(SETUP_TIMEOUT) {
+        let readiness = match receiver.recv_timeout(PROXY_SETUP_TIMEOUT) {
             Ok(readiness) => readiness,
             Err(RecvTimeoutError::Timeout) => {
                 return Err(IoError::new(

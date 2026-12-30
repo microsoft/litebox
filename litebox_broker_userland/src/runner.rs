@@ -14,10 +14,10 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use litebox_broker_core::BrokerCore;
 use litebox_broker_core::fs::FileService;
 use litebox_broker_core::pid_namespace::PidNamespace;
 use litebox_broker_core::terminal::TerminalEndpoint;
+use litebox_broker_core::{BrokerCore, BrokerProcess};
 use litebox_broker_protocol::process::{CpuTime, ProcessExitStatus, ResourceKind, ResourceLimit};
 
 #[cfg(target_os = "linux")]
@@ -53,7 +53,6 @@ pub(crate) use windows::{
     ChildConnection, SharedObjectSenders, deliver_child_connection, is_out_of_descriptors,
 };
 
-const SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 const PROCESS_EXIT_OBSERVATION_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often runner connections and exits are rechecked where readiness waits
 /// are unavailable (Windows, and Linux when a runner's pidfd cannot be opened).
@@ -154,7 +153,6 @@ pub(crate) struct RunnerInstance {
     runner: Arc<Mutex<RunnerProcess>>,
     shutdown: Arc<RunnerShutdown>,
     endpoint: PlatformRunnerEndpoint,
-    setup_deadline: Instant,
 }
 
 struct RunnerShutdown {
@@ -407,7 +405,6 @@ fn use_null_standard_streams(command: &mut Command) {
 impl RunnerInstance {
     /// Creates the runner's dedicated control endpoint and starts the runner.
     pub(crate) fn start(config: RunnerConfig) -> IoResult<Self> {
-        let setup_deadline = Instant::now() + SETUP_TIMEOUT;
         let endpoint = PlatformRunnerEndpoint::create()?;
         let mut command = Command::new(&config.executable);
         command.args(config.arguments(endpoint.control_channel()));
@@ -435,20 +432,18 @@ impl RunnerInstance {
             runner,
             shutdown,
             endpoint,
-            setup_deadline,
         })
     }
 
-    /// Authenticates the runner that `runner_descriptor` names.
+    /// Authenticates the runner that `runner_descriptor` names, which is to run `process`.
+    ///
+    /// This may wait for the runner until `process` is shut down.
     pub(crate) fn authenticate_clone(
+        process: &BrokerProcess,
         runner_descriptor: Vec<u8>,
         connection: Option<ChildConnection>,
     ) -> IoResult<AuthenticatedClone> {
-        authenticate_clone(
-            runner_descriptor,
-            connection,
-            Instant::now() + SETUP_TIMEOUT,
-        )
+        authenticate_clone(process, runner_descriptor, connection)
     }
 
     /// Adopts `clone`, a runner natively cloned by `parent`.
@@ -462,7 +457,6 @@ impl RunnerInstance {
         clone: AuthenticatedClone,
         supervised: &SupervisedRunners,
     ) -> IoResult<Self> {
-        let setup_deadline = Instant::now() + SETUP_TIMEOUT;
         let (runner, endpoint) = adopt(parent, clone, supervised)?;
         let runner = Arc::new(Mutex::new(runner));
         let shutdown = Arc::new(RunnerShutdown {
@@ -475,7 +469,6 @@ impl RunnerInstance {
             runner,
             shutdown,
             endpoint,
-            setup_deadline,
         })
     }
 
@@ -488,10 +481,6 @@ impl RunnerInstance {
     }
     pub(crate) fn runner_process(&self) -> Arc<Mutex<RunnerProcess>> {
         Arc::clone(&self.runner)
-    }
-
-    pub(crate) const fn setup_deadline(&self) -> Instant {
-        self.setup_deadline
     }
 
     pub(crate) fn run_process_to_completion(
@@ -509,9 +498,7 @@ impl RunnerInstance {
                 .expect("runner process mutex poisoned")
                 .enforce_limit(resource, limit);
         }));
-        let association_result =
-            self.endpoint
-                .serve(&self.runner, association, self.setup_deadline, launcher);
+        let association_result = self.endpoint.serve(&self.runner, association, launcher);
         self.endpoint.close();
         let shutdown_was_expected = process.shutdown_was_expected();
         let mut abnormal = association_result.abnormal;
@@ -648,11 +635,10 @@ const _: () = {
 };
 
 fn accept_runner_channel<Channel>(
-    deadline: Instant,
     channel_name: &'static str,
     mut runner_status: impl FnMut() -> IoResult<Option<String>>,
     mut try_accept: impl FnMut() -> IoResult<Channel>,
-    mut wait: impl FnMut(Duration) -> IoResult<()>,
+    mut wait: impl FnMut() -> IoResult<()>,
 ) -> IoResult<Channel> {
     loop {
         if let Some(status) = runner_status()? {
@@ -661,19 +647,12 @@ fn accept_runner_channel<Channel>(
                 format!("runner {status} before connecting its {channel_name} channel"),
             ));
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(IoError::new(
-                ErrorKind::TimedOut,
-                format!("timed out waiting for runner {channel_name} channel"),
-            ));
-        }
         match try_accept() {
             Ok(channel) => return Ok(channel),
             Err(error) if error.kind() == ErrorKind::WouldBlock => {}
             Err(error) => return Err(error),
         }
-        wait(remaining)?;
+        wait()?;
     }
 }
 

@@ -9,9 +9,9 @@ use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::ExitStatusExt;
 use std::process::ExitStatus;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use litebox_broker_core::{BrokerError, ProcessImage};
+use litebox_broker_core::{BrokerError, BrokerProcess, ProcessImage};
 use litebox_broker_protocol::process::CpuTime;
 use litebox_broker_protocol::shared_buffer::SHARED_BUFFER_POOL_SIZE;
 use litebox_broker_transport_windows_userland::existing_runner::ExistingRunnerDescriptor;
@@ -319,14 +319,11 @@ impl PlatformRunnerEndpoint {
         &mut self,
         runner: &Arc<Mutex<RunnerProcess>>,
         startup: PendingRunnerAssociation,
-        setup_deadline: Instant,
         launcher: Arc<UserlandProcessLauncher>,
     ) -> AssociationOutcome {
         let control_channel = match std::mem::replace(self, Self::Closed) {
             // The runner's one connection is accepted, so the listener closes with it.
-            Self::Listening { mut listener, .. } => {
-                accept_control_channel(&mut listener, runner, setup_deadline)
-            }
+            Self::Listening { mut listener, .. } => accept_control_channel(&mut listener, runner),
             Self::Closed => Err(std::io::Error::new(
                 std::io::ErrorKind::NotConnected,
                 "the runner control endpoint is closed",
@@ -383,9 +380,9 @@ pub(crate) struct AuthenticatedClone(Vec<u8>);
     reason = "shares the signature of the Linux check, which can fail"
 )]
 pub(super) fn authenticate_clone(
+    _process: &BrokerProcess,
     runner_descriptor: Vec<u8>,
     _connection: Option<ChildConnection>,
-    _deadline: Instant,
 ) -> IoResult<AuthenticatedClone> {
     Ok(AuthenticatedClone(runner_descriptor))
 }
@@ -521,20 +518,17 @@ fn serve_association(
 fn accept_control_channel(
     control_listener: &mut WindowsNamedPipeListener,
     runner: &Arc<Mutex<RunnerProcess>>,
-    setup_deadline: Instant,
 ) -> IoResult<WindowsNamedPipeHostSetupChannel> {
     let control_stream = accept_runner_channel(
-        setup_deadline,
         "control",
         || runner_has_exited(runner).map(|exited| exited.then(|| "exited".to_owned())),
         || control_listener.try_accept(),
-        |remaining| wait_for_runner_event(runner, None, Some(remaining)),
+        || wait_for_runner_event(runner, None, None),
     )?;
     let runner_id = runner.lock().expect("runner process mutex poisoned").id();
     validate_client_process(&control_stream, runner_id)?;
     Ok(WindowsNamedPipeHostSetupChannel::from_host_guaranteed(
         control_stream,
-        setup_deadline,
     ))
 }
 
@@ -565,6 +559,7 @@ fn unique_control_pipe_name() -> OsString {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     fn spawn_waiting_child() -> std::process::Child {
         std::process::Command::new("cmd")

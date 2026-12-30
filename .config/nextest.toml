@@ -9,16 +9,13 @@ failure-output = "immediate-final"
 # Any tests that take longer than 10 minutes should be killed as a failure
 slow-timeout = { period = "60s", terminate-after = 10 }
 # RV64 runs the runner's tests in an emulated VM (`dev_tools/run_riscv64_vm_tests.sh`), many times
-# slower than natively, where under load a runner can miss its broker's setup timeout, or a test
-# its timing bounds.
+# slower than natively, where tests can miss their timing bounds under load.
 [[profile.ci.overrides]]
 platform = 'cfg(target_arch = "riscv64")'
 filter = 'package(litebox_runner_linux_userland)'
 retries = 2
-# The integration tests of `litebox_containerd_shim` each start a shim daemon, which starts a
-# broker. LiteBox's broker gives each runner 5 s to set up (`SETUP_TIMEOUT` in
-# `litebox_broker_userland`), and under heavy load a guest `fork` then fails with `EIO`: bound how
-# many of these tests run at once, so that the suite does not overload the machine by itself.
+# The integration tests of `litebox_containerd_shim` each start a shim daemon and a broker.
+# Limit concurrency so the suite does not overload the machine by itself.
 [test-groups]
 litebox-brokers = { max-threads = 8 }
 litebox-windows-brokers = { max-threads = 2 }
@@ -29,7 +26,6 @@ test-group = 'litebox-brokers'
 [[profile.ci.overrides]]
 filter = 'package(litebox_containerd_shim) and binary(=shim_windows)'
 test-group = 'litebox-windows-brokers'
-# On a loaded machine the same runner setup timeout can still make a guest `fork` fail with `EIO`.
-[[profile.ci.overrides]]
-filter = 'package(litebox_containerd_shim) and kind(test)'
+# A Windows clone gives the broker 5 s to create its control pipe (`CONNECT_TIMEOUT` in
+# `litebox_broker_local_userland`), so on a loaded machine a guest `fork` can still fail.
 retries = 2
