@@ -3,10 +3,6 @@
 
 // litebox-test: multiprocess
 
-// Checks CPU affinity masks and scheduling policies: argument checks, and that threads, fork, vfork
-// and execve carry a thread's mask. Usage: scheduling [exec-child CPU]; an exec-child exits 0 if
-// CPU is the only one it may run on.
-
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
