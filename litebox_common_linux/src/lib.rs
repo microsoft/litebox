@@ -3889,12 +3889,12 @@ pub enum SyscallRequest {
     },
     SchedGetAffinity {
         pid: i32,
-        len: usize,
+        len: u32,
         mask: UserPtrMut<u8>,
     },
     SchedSetAffinity {
         pid: i32,
-        len: usize,
+        len: u32,
         mask: UserPtr<u8>,
     },
     SchedGetParam {

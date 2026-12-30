@@ -668,11 +668,25 @@ struct ProcessInner<Platform: ShimPlatform> {
     exit_status: ExitStatus,
     /// The thread list for the process, mapped by thread ID.
     threads: BTreeMap<i32, Arc<ThreadRemote<Platform>>>,
+    leader_tid: i32,
+    /// Linux keeps the exited leader's affinity accessible by PID until group exit or exec.
+    exited_leader_affinity: Option<AtomicU32>,
     /// The thread pausing the others for `fork`, if any.
     pausing_thread: Option<Arc<ThreadRemote<Platform>>>,
     /// Number of threads paused for `fork`, which each count themselves until no thread pauses
     /// them.
     paused_threads: u32,
+}
+
+impl<Platform: ShimPlatform> ProcessInner<Platform> {
+    /// Keep the lookup and access under the same lock as the leader's removal.
+    fn thread_affinity(&self, tid: i32) -> Option<&AtomicU32> {
+        match self.threads.get(&tid) {
+            Some(thread) => Some(&thread.cpu_affinity),
+            None if tid == self.leader_tid => self.exited_leader_affinity.as_ref(),
+            None => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -696,6 +710,8 @@ impl<Platform: ShimPlatform> ProcessState<Platform> {
             group_exit: false,
             is_killing_other_threads: false,
             threads: BTreeMap::from_iter([(pid, remote)]),
+            leader_tid: pid,
+            exited_leader_affinity: None,
             pausing_thread: None,
             paused_threads: 0,
         }));
@@ -734,11 +750,6 @@ impl<Platform: ShimPlatform> ProcessState<Platform> {
     /// Returns whether `tid` is the ID of one of this process's threads.
     pub(crate) fn has_thread(&self, tid: i32) -> bool {
         self.inner.lock().threads.contains_key(&tid)
-    }
-
-    /// Returns the state of this process's thread `tid`, if it has one.
-    fn remote_thread(&self, tid: i32) -> Option<Arc<ThreadRemote<Platform>>> {
-        self.inner.lock().threads.get(&tid).cloned()
     }
 
     /// Queues `signal` with `siginfo` on the private queue of this process's thread `tid`, unless
@@ -834,10 +845,13 @@ impl<Platform: ShimPlatform> ProcessState<Platform> {
     /// Panics if the thread ID does not exist in this process.
     fn remove_thread(&self, tid: i32) -> bool {
         let mut inner = self.inner.lock();
-        let data = inner.threads.remove(&tid);
+        let data = inner.threads.remove(&tid).expect("thread must be attached");
         let last = inner.threads.is_empty();
+        if tid == inner.leader_tid && !last {
+            inner.exited_leader_affinity =
+                Some(AtomicU32::new(data.cpu_affinity.load(Ordering::Relaxed)));
+        }
         drop(inner);
-        assert!(data.is_some());
         last
     }
 
@@ -890,6 +904,7 @@ impl<Platform: ShimPlatform> ProcessState<Platform> {
             .threads
             .remove(&old_tid)
             .expect("exec caller must be attached under its old thread ID");
+        inner.exited_leader_affinity = None;
         assert!(inner.threads.insert(new_tid, remote).is_none());
     }
 }
@@ -4049,26 +4064,32 @@ const CPU_MASK_SIZE: usize = size_of::<usize>();
 impl<Platform: ShimPlatform> Task<Platform> {
     /// Handle syscall `sched_getaffinity`, returning the number of bytes written to `mask`.
     ///
-    /// A thread of another process is reported as allowed every CPU, as only its own process knows
-    /// its mask.
+    /// Report every CPU for targets whose mask is unavailable to this runner.
     pub(crate) fn sys_sched_getaffinity(
         &self,
         pid: i32,
-        len: usize,
+        len: u32,
         mask: UserPtrMut<u8>,
     ) -> Result<usize, Errno> {
+        let len = len as usize;
         if len < CPU_MASK_SIZE || !len.is_multiple_of(size_of::<usize>()) {
             return Err(Errno::EINVAL);
         }
         let pid = self.affinity_target_tid(pid)?;
         let cpus = if pid == 0 {
             self.cpu_affinity()
-        } else if let Some(thread) = self.process().remote_thread(pid) {
-            thread.cpu_affinity.load(Ordering::Relaxed)
-        } else if self.has_process_or_thread(pid)? {
-            ALL_CPUS
         } else {
-            return Err(Errno::ESRCH);
+            let local = self
+                .process()
+                .inner
+                .lock()
+                .thread_affinity(pid)
+                .map(|mask| mask.load(Ordering::Relaxed));
+            match local {
+                Some(cpus) => cpus,
+                None if self.has_process_or_thread(pid)? => ALL_CPUS,
+                None => return Err(Errno::ESRCH),
+            }
         };
         mask.copy_from_slice::<Platform>(0, &(cpus as usize).to_ne_bytes())
             .ok_or(Errno::EFAULT)?;
@@ -4078,34 +4099,34 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// Handle syscall `sched_setaffinity`.
     ///
     /// The mask is recorded for `sched_getaffinity` but does not affect scheduling, which is up to
-    /// the host. Threads of other processes are out of reach.
+    /// the host.
     pub(crate) fn sys_sched_setaffinity(
         &self,
         pid: i32,
-        len: usize,
+        len: u32,
         mask: UserPtr<u8>,
     ) -> Result<(), Errno> {
         // Like Linux, a short mask is zero-extended and the excess of a long one is ignored.
         let mut bytes = [0; CPU_MASK_SIZE];
-        let len = len.min(CPU_MASK_SIZE);
-        bytes[..len].copy_from_slice(&mask.to_owned_slice::<Platform>(len).ok_or(Errno::EFAULT)?);
+        let len = (len as usize).min(CPU_MASK_SIZE);
+        mask.copy_to_slice::<Platform>(0, &mut bytes[..len])
+            .ok_or(Errno::EFAULT)?;
         let cpus = u32::try_from(usize::from_ne_bytes(bytes) & ALL_CPUS as usize)
             .expect("the mask of every CPU fits");
 
         let pid = self.affinity_target_tid(pid)?;
-        let remote = if pid == 0 {
-            None
+        let cpus = (cpus != 0).then_some(cpus).ok_or(Errno::EINVAL);
+        if pid != 0 {
+            let inner = self.process().inner.lock();
+            let Some(affinity) = inner.thread_affinity(pid) else {
+                drop(inner);
+                return Err(self.unreachable_target_error(pid));
+            };
+            affinity.store(cpus?, Ordering::Relaxed);
+        } else if let Some(vfork) = self.vfork.borrow_mut().as_mut() {
+            vfork.cpu_affinity = cpus?;
         } else {
-            let thread = self.process().remote_thread(pid);
-            Some(thread.ok_or_else(|| self.unreachable_target_error(pid))?)
-        };
-        if cpus == 0 {
-            return Err(Errno::EINVAL);
-        }
-        match (remote, self.vfork.borrow_mut().as_mut()) {
-            (Some(thread), _) => thread.cpu_affinity.store(cpus, Ordering::Relaxed),
-            (None, Some(vfork)) => vfork.cpu_affinity = cpus,
-            (None, None) => self.thread.set_cpu_affinity(cpus),
+            self.thread.set_cpu_affinity(cpus?);
         }
         Ok(())
     }

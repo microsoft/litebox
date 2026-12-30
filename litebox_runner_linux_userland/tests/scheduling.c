@@ -82,6 +82,30 @@ static void *run_thread(void *arg) {
     return NULL;
 }
 
+static struct {
+    pthread_t id;
+    int first, second;
+} leader;
+
+static void *after_leader_exit(void *arg) {
+    char *self_path = arg;
+    if (pthread_join(leader.id, NULL) != 0) {
+        _exit(1);
+    }
+    // The leader's ID still names its own mask, not the surviving worker's.
+    pid_t pid = getpid();
+    if (pinned(pid) != leader.first || pin(pid, leader.second) != 0 ||
+        pinned(pid) != leader.second || pinned(0) != leader.first) {
+        _exit(2);
+    }
+    // On exec the worker takes the leader's ID but keeps its own mask.
+    char cpu[16];
+    snprintf(cpu, sizeof(cpu), "%d", leader.first);
+    char *args[] = {self_path, "exec-child", cpu, NULL};
+    execv(self_path, args);
+    _exit(127);
+}
+
 struct vfork_child {
     int first, second;
     char **args;
@@ -122,6 +146,7 @@ static void test_affinity(char *self_path) {
     long size = syscall(SYS_sched_getaffinity, 0, sizeof(words), words);
     CHECK(size >= (long)sizeof(long) && size % sizeof(long) == 0);
     CHECK_ERRNO(syscall(SYS_sched_getaffinity, 0, 0, words), EINVAL);
+    CHECK_ERRNO(syscall(SYS_sched_getaffinity, 0, 1UL << 32, words), EINVAL);
     CHECK_ERRNO(syscall(SYS_sched_getaffinity, 0, size + 1, words), EINVAL);
     CHECK_ERRNO(syscall(SYS_sched_getaffinity, 0, size, NULL), EFAULT);
     CHECK_ERRNO(syscall(SYS_sched_getaffinity, NO_SUCH_TID, size, words), ESRCH);
@@ -141,19 +166,33 @@ static void test_affinity(char *self_path) {
     }
 
     CHECK(pin(gettid(), first) == 0 && pinned(0) == first && pinned(getpid()) == first);
-
+    // Linux takes a 32-bit length. The rejected call must not widen the mask.
+    CHECK_ERRNO(syscall(SYS_sched_setaffinity, 0, 1UL << 32, &all), EINVAL);
+    CHECK(pinned(0) == first);
     if (found < 2) {
         return;
     }
     int second = cpus[1];
     struct thread thread = {.first = first, .second = second};
     pthread_t handle;
-    CHECK(pthread_barrier_init(&thread.barrier, NULL, 2) == 0);
-    CHECK(pthread_create(&handle, NULL, run_thread, &thread) == 0);
+    int error = pthread_barrier_init(&thread.barrier, NULL, 2);
+    if (error != 0) {
+        fprintf(stderr, "pthread_barrier_init: %s\n", strerror(error));
+        failures++;
+        return;
+    }
+    error = pthread_create(&handle, NULL, run_thread, &thread);
+    if (error != 0) {
+        fprintf(stderr, "pthread_create: %s\n", strerror(error));
+        failures++;
+        CHECK(pthread_barrier_destroy(&thread.barrier) == 0);
+        return;
+    }
     pthread_barrier_wait(&thread.barrier);
     CHECK(pin(thread.tid, second) == 0 && pinned(thread.tid) == second && pinned(0) == first);
     pthread_barrier_wait(&thread.barrier);
     CHECK(pthread_join(handle, NULL) == 0);
+    CHECK(pthread_barrier_destroy(&thread.barrier) == 0);
 
     fflush(stdout);
     pid_t child = fork();
@@ -163,6 +202,18 @@ static void test_affinity(char *self_path) {
     }
     CHECK(exited_zero(child));
     CHECK(pinned(0) == first);
+
+    child = fork();
+    if (child == 0) {
+        leader.id = pthread_self();
+        leader.first = first;
+        leader.second = second;
+        if (pthread_create(&handle, NULL, after_leader_exit, self_path) != 0) {
+            _exit(3);
+        }
+        pthread_exit(NULL);
+    }
+    CHECK(exited_zero(child));
 
     char cpu[16];
     snprintf(cpu, sizeof(cpu), "%d", second);
