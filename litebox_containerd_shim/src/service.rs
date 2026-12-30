@@ -353,7 +353,7 @@ impl containerd_shim::Shim for Shim {
         }
         let (events, outgoing) = mpsc::channel();
         let namespace = self.namespace.clone();
-        std::thread::spawn(move || publish_events(&publisher, &namespace, &outgoing));
+        std::thread::spawn(move || publish_events(publisher, &namespace, &outgoing));
         Service(Arc::new(Inner {
             backend: self.backend,
             lifecycle: Mutex::default(),
@@ -384,12 +384,81 @@ enum Outgoing {
     Flush(mpsc::SyncSender<()>),
 }
 
+// RemotePublisher owns the initial connection and cannot take a preconnected socket.
+enum Publisher {
+    Remote(RemotePublisher),
+    #[cfg(unix)]
+    Reconnected(containerd_shim::protos::EventsClient),
+}
+
+#[cfg(unix)]
+fn event_socket(address: &str) -> rustix::io::Result<std::os::fd::OwnedFd> {
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+
+    // A full accept queue must not stall the event queue. The RPC deadline only
+    // applies after connect, and ttrpc expects a blocking socket once connected.
+    let socket = rustix::net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        None,
+    )?;
+    rustix::net::connect(&socket, &SocketAddrUnix::new(address)?)?;
+    rustix::io::ioctl_fionbio(&socket, false)?;
+    Ok(socket)
+}
+
+impl Publisher {
+    fn reconnect() -> containerd_shim::Result<Self> {
+        let address = std::env::var("TTRPC_ADDRESS")?;
+        #[cfg(windows)]
+        return RemotePublisher::new(address).map(Self::Remote);
+        #[cfg(unix)]
+        {
+            use containerd_shim::protos::EventsClient;
+
+            let socket = event_socket(&address).map_err(|err| containerd_shim::Error::IoError {
+                context: "connecting to containerd".into(),
+                err: err.into(),
+            })?;
+            let client = crate::sandbox::client(socket.into())?;
+            Ok(Self::Reconnected(EventsClient::new(client)))
+        }
+    }
+
+    fn publish(
+        &self,
+        topic: &str,
+        namespace: &str,
+        event: Box<dyn MessageDyn>,
+    ) -> containerd_shim::Result<()> {
+        let timeout = deadline(Duration::from_secs(5));
+        match self {
+            Self::Remote(publisher) => publisher.publish(timeout, topic, namespace, event),
+            #[cfg(unix)]
+            Self::Reconnected(client) => {
+                use containerd_shim::protos::shim::events::ForwardRequest;
+
+                let mut request = ForwardRequest::new();
+                let envelope = request.mut_envelope();
+                envelope.set_topic(topic.to_owned());
+                envelope.set_namespace(namespace.to_owned());
+                envelope.set_timestamp(containerd_shim::util::timestamp()?);
+                envelope.set_event(containerd_shim::util::convert_to_any(event)?);
+                client.forward(timeout, &request)?;
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Publishes the events in order, each with a short retry.
 fn publish_events(
-    publisher: &RemotePublisher,
+    publisher: RemotePublisher,
     namespace: &str,
     outgoing: &mpsc::Receiver<Outgoing>,
 ) {
+    let mut publisher = Some(Publisher::Remote(publisher));
     for message in outgoing {
         let (topic, event) = match message {
             Outgoing::Event(topic, event) => (topic, event),
@@ -398,14 +467,23 @@ fn publish_events(
                 continue;
             }
         };
+        let mut publish = || -> containerd_shim::Result<()> {
+            // Release a failed connection before the next attempt needs its descriptors.
+            let connection = match publisher.take() {
+                Some(connection) => connection,
+                None => Publisher::reconnect()?,
+            };
+            connection.publish(topic, namespace, event.clone_box())?;
+            publisher = Some(connection);
+            Ok(())
+        };
         for attempt in 1..=3 {
-            let timeout = context::with_timeout(5_000_000_000);
-            match publisher.publish(timeout, topic, namespace, event.clone_box()) {
+            if attempt > 1 {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            match publish() {
                 Ok(()) => break,
-                Err(error) => {
-                    log::warn!("cannot publish {topic} (attempt {attempt}): {error}");
-                    std::thread::sleep(Duration::from_secs(1));
-                }
+                Err(error) => log::warn!("cannot publish {topic} (attempt {attempt}): {error}"),
             }
         }
     }
@@ -1700,6 +1778,23 @@ mod tests {
 
     use super::{answered, deadline, pod};
     use crate::error;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_full_accept_queue_does_not_block_event_reconnection() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        // Linux admits one connection even with a zero backlog.
+        rustix::net::listen(&listener, 0).unwrap();
+        let _queued = UnixStream::connect(&path).unwrap();
+        assert_eq!(
+            super::event_socket(path.to_str().unwrap()).unwrap_err(),
+            rustix::io::Errno::AGAIN
+        );
+    }
 
     struct TimingOut;
 
