@@ -34,10 +34,13 @@ tar-core = { version = "0.1", default-features = false }
 url = "2.5.8"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+futures-util = { version = "0.3", default-features = false }
 netlink-packet-core = "0.9.0"
 netlink-packet-route = "0.34.0"
 netlink-sys = "0.9.0"
 serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["net", "rt", "time"] }
+zbus = { version = "5.19", default-features = false, features = ["tokio"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2.177", default-features = false }

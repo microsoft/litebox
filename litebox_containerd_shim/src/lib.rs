@@ -25,10 +25,13 @@
 //! `LITEBOX_ROOT_BROKER=1` drops privileges only for runners: binds use the daemon's identity, and
 //! the state root must be at most 40 bytes long.
 //!
-//! An absolute `linux.cgroupsPath` reserves a cgroup v2 leaf until the last task's `Delete`.
-//! Relative and systemd paths are ignored. Limits apply at `Create`, not `Update`, to the broker
-//! tree but not the shim daemon. A VM's host limit allows 256 MiB beyond guest RAM for the VMM,
-//! devices and page tables. Large VMs can exhaust that allowance before guest RAM runs out.
+//! An absolute `linux.cgroupsPath` reserves a cgroup v2 leaf. `slice:prefix:name` requests a
+//! transient `prefix-name.scope` under the given systemd slice, with a delegated `pod` leaf. Scopes
+//! need a D-Bus daemon: the system bus, or the user's for rootless containerd. Relative paths with
+//! a slash or without a colon are ignored. Limits apply at `Create`, not `Update`, to the broker
+//! tree but not the shim daemon. A VM's leaf allows 256 MiB beyond guest RAM for the VMM, devices
+//! and page tables. Large VMs can exhaust that allowance. The parent slice still limits the whole
+//! VM.
 //!
 //! In the daemon's network namespace (the spec names none, or names the daemon's), guests get a
 //! private network whose gateway, `10.0.2.1`, is the namespace's loopback. There, clients outside

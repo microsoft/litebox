@@ -9,8 +9,14 @@ use super::SANDBOX_MEMORY;
 use crate::{Backend, Result, invalid, unsupported};
 
 #[derive(Debug)]
+pub enum Target {
+    Path(PathBuf),
+    Scope { slice: String, unit: String },
+}
+
+#[derive(Debug)]
 pub struct Cgroup {
-    pub path: PathBuf,
+    pub target: Target,
     pub files: Vec<(String, String)>,
     pub explicit_swap: bool,
 }
@@ -22,22 +28,39 @@ pub fn plan(spec: &Spec, backend: Backend, cpu_max: Option<&str>) -> Result<Opti
     let Some(path) = linux.cgroups_path() else {
         return Ok(None);
     };
-    let Ok(path) = path.strip_prefix("/") else {
+    let target = if let Ok(below) = path.strip_prefix("/") {
+        if below.as_os_str().is_empty()
+            || below
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_)))
+        {
+            return Err(invalid("linux.cgroupsPath must be below / without .."));
+        }
+        Target::Path(below.to_owned())
+    } else if let Some(value) = path
+        .to_str()
+        .filter(|s| s.contains(':') && !s.contains('/'))
+    {
+        let bad = || invalid("expected linux.cgroupsPath <slice>.slice:<prefix>:<name>");
+        let [slice, prefix, name] = value.split(':').collect::<Vec<_>>()[..] else {
+            return Err(bad());
+        };
+        if slice.strip_suffix(".slice").is_none_or(str::is_empty)
+            || prefix.is_empty()
+            || name.is_empty()
+        {
+            return Err(bad());
+        }
+        Target::Scope {
+            slice: slice.to_owned(),
+            unit: format!("{prefix}-{name}.scope"),
+        }
+    } else {
         if !path.as_os_str().is_empty() {
-            log::warn!(
-                "ignoring relative or systemd cgroupsPath {}",
-                path.display()
-            );
+            log::warn!("ignoring relative cgroupsPath {}", path.display());
         }
         return Ok(None);
     };
-    if path.as_os_str().is_empty()
-        || path
-            .components()
-            .any(|c| !matches!(c, Component::Normal(_)))
-    {
-        return Err(invalid("linux.cgroupsPath must be below / without .."));
-    }
 
     let empty = LinuxResources::default();
     let resources = linux.resources().as_ref().unwrap_or(&empty);
@@ -145,6 +168,13 @@ pub fn plan(spec: &Spec, backend: Backend, cpu_max: Option<&str>) -> Result<Opti
                 "linux.resources.unified has the invalid key {key:?}"
             )));
         }
+        // These only count among siblings, and the scope has no simple property for them.
+        if matches!(target, Target::Scope { .. })
+            && (matches!(key.as_str(), "io.bfq.weight" | "io.latency")
+                || key == "io.weight" && value.contains(':'))
+        {
+            return Err(unsupported(format!("{key} {value:?} in a systemd scope")));
+        }
         if key == "memory.max" {
             if matches!(backend, Backend::Vm(_)) {
                 return Err(unsupported(
@@ -179,7 +209,7 @@ pub fn plan(spec: &Spec, backend: Backend, cpu_max: Option<&str>) -> Result<Opti
     // Linux checks the burst against the quota at write time.
     files.sort_by_key(|(name, _)| name == "cpu.max.burst");
     Ok(Some(Cgroup {
-        path: path.to_owned(),
+        target,
         files,
         explicit_swap,
     }))

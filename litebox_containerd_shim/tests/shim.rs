@@ -196,6 +196,7 @@ macro_rules! on_both_backends {
 on_both_backends! {
     a_container_runs_and_reports_its_exit,
     the_broker_group_dies_with_the_daemon,
+    the_systemd_scope_contains_the_broker_but_not_the_daemon,
     sigterm_ends_the_daemon_with_a_running_container,
     a_container_with_a_small_memory_limit_runs,
     the_guest_reaches_the_namespace_s_loopback_as_far_as_egress_rules_allow,
@@ -2207,6 +2208,106 @@ fn with_litebox_user_the_vm_runs_as_that_user(backend: Backend) {
     shim.kill_and_finish(vmm);
 }
 
+#[test]
+fn an_unreachable_systemd_manager_never_leaves_a_pod_running_unlimited() {
+    let dir = tempfile::tempdir().unwrap();
+    // With a full queue, on which a blocking connection would hang.
+    let bus = dir.path().join("bus");
+    let listener = std::os::unix::net::UnixListener::bind(&bus).unwrap();
+    rustix::net::listen(&listener, 0).unwrap();
+    let _queued = std::os::unix::net::UnixStream::connect(&bus).unwrap();
+    let bus = format!("unix:path={}", bus.display());
+    let shim = Shim::launch_as(
+        Backend::Userland,
+        &process(&["guest", "exit", "0"]),
+        &[
+            ("DBUS_SYSTEM_BUS_ADDRESS", &bus),
+            ("DBUS_SESSION_BUS_ADDRESS", &bus),
+        ],
+        0,
+    );
+    shim.configure(|spec| {
+        spec["linux"]["cgroupsPath"] = "system.slice:cri-containerd:missing".into();
+    });
+    let err = format!("{:?}", shim.create().unwrap_err());
+    assert!(err.contains("cri-containerd-missing.scope"), "{err}");
+    assert!(!shim.state_dir().exists());
+}
+
+fn the_systemd_scope_contains_the_broker_but_not_the_daemon(backend: Backend) {
+    let Ok(bus) = std::env::var("LITEBOX_TEST_SYSTEMD_BUS") else {
+        eprintln!("skipped: LITEBOX_TEST_SYSTEMD_BUS is unset");
+        return;
+    };
+    let manager = if bus == "system" {
+        "--system"
+    } else {
+        "--user"
+    };
+    let mut shim = Shim::launch(backend, &process(&["guest", "exit", "0"]));
+    // Root's broker runs as another user.
+    std::fs::set_permissions(shim.dir.path(), std::fs::Permissions::from_mode(0o711)).unwrap();
+    let id = shim.daemon.id();
+    let slice = "app.slice";
+    // systemd escapes a leading underscore in the directory's name.
+    let unit = format!("_litebox-{id}.scope");
+    let scope = format!("_{unit}");
+    shim.configure(|spec| {
+        spec["linux"]["cgroupsPath"] = format!("{slice}:_litebox:{id}").into();
+        spec["annotations"] = serde_json::json!({
+            "io.kubernetes.cri.sandbox-cpu-quota":"25000",
+            "io.kubernetes.cri.sandbox-cpu-period":"100000",
+        });
+        spec["linux"]["resources"]["unified"] =
+            serde_json::json!({"cpu.weight.nice": "10", "memory.low": "64M"});
+    });
+    // A predecessor of the same name that is still ending.
+    let mut old = Command::new("systemd-run")
+        .args([manager, "--scope", "--slice", slice, "--unit", &unit])
+        .args(["sh", "-c", "echo && exec sleep 1"])
+        .env("DBUS_SESSION_BUS_ADDRESS", &bus)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut started = [0];
+    old.stdout.take().unwrap().read_exact(&mut started).unwrap();
+    let pid = shim.create().unwrap();
+    assert!(old.wait().unwrap().success());
+    let member = |pid| std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+    let membership = member(pid);
+    assert!(
+        membership
+            .trim()
+            .ends_with(&format!("/{slice}/{scope}/pod")),
+        "{membership}"
+    );
+    let guardian: u32 = stat_fields(pid).unwrap()[1].parse().unwrap();
+    assert_eq!(member(guardian), membership);
+    assert!(!member(id).contains(&scope));
+    let dir = Path::new("/sys/fs/cgroup").join(membership.trim().strip_prefix("0::/").unwrap());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("cpu.max")).unwrap(),
+        "25000 100000\n"
+    );
+    // The scope, not its only child, competes with other pods.
+    for (file, value) in [("cpu.weight", "11\n"), ("memory.low", "67108864\n")] {
+        let scope = dir.parent().unwrap().join(file);
+        assert_eq!(std::fs::read_to_string(scope).unwrap(), value, "{file}");
+    }
+    // Outside the guardian's process tree.
+    let mut extra = Command::new("sleep").arg("1000").spawn().unwrap();
+    std::fs::write(dir.join("cgroup.procs"), extra.id().to_string()).unwrap();
+    shim.start("").unwrap();
+    assert_eq!(shim.wait(""), 0);
+    shim.finish(pid);
+    wait_until("Delete left a process", || {
+        extra.try_wait().unwrap().is_some()
+    });
+    wait_until("systemd did not collect the scope", || {
+        !dir.parent().unwrap().exists()
+    });
+}
+
 fn test_cgroup(backend: Backend) -> Option<(PathBuf, PathBuf)> {
     let Some(parent) = std::env::var_os("LITEBOX_TEST_CGROUP") else {
         eprintln!("skipped: LITEBOX_TEST_CGROUP is unset");
@@ -3474,6 +3575,11 @@ fn refused_or_unsupported_specs_and_annotations_fail_create(backend: Backend) {
         (
             "linux",
             serde_json::json!({"cgroupsPath": "/a/../b"}),
+            Code::INVALID_ARGUMENT,
+        ),
+        (
+            "linux",
+            serde_json::json!({"cgroupsPath": "pod.slice:cri-containerd:"}),
             Code::INVALID_ARGUMENT,
         ),
         // No path holds a NUL.

@@ -30,6 +30,7 @@ use crate::stdio::spawn_with_fds;
 pub const GUARDIAN_MODE: &str = "__litebox-guardian";
 /// The leading argument of the VM's guardian mode, which containerd never passes.
 pub const VM_GUARDIAN_MODE: &str = "__litebox-vm-guardian";
+pub(super) const WAIT_SCOPE: &str = "--wait-scope";
 /// A `listen` daemon's listening socket (see [`guard_vm`]).
 pub const LISTENER_FD: RawFd = 3;
 /// The VMM's connection to its `connect` daemon (see [`guard_vm`]).
@@ -43,6 +44,20 @@ const DAEMON_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) fn main(guard: fn(&[OsString]) -> io::Result<i32>, args: &[OsString]) -> ! {
     // The broker's sockets are its user's only, whatever containerd's umask.
     rustix::process::umask(Mode::from_raw_mode(0o077));
+    // EOF before the release means that Create failed.
+    let args = if let [first, rest @ ..] = args
+        && first == WAIT_SCOPE
+    {
+        if !matches!(
+            rustix::io::read(rustix::stdio::stdin(), &mut [0u8; 1]),
+            Ok(1)
+        ) {
+            std::process::exit(125);
+        }
+        rest
+    } else {
+        args
+    };
     let code = guard(args);
     std::process::exit(code.unwrap_or_else(|error| {
         eprintln!("litebox guardian: {error}");
@@ -118,7 +133,7 @@ pub(super) fn guard_broker(args: &[OsString]) -> io::Result<i32> {
 
 const TAP_SPACE: usize = rustix::cmsg_space!(ScmRights(1));
 
-/// Queue the TAP before spawning the guardian. Only the VMM should inherit it across exec.
+/// Only the VMM should inherit the TAP across exec.
 pub(super) fn send_tap(lifeline: &UnixStream, tap: &impl AsFd) -> io::Result<()> {
     use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
     let mut space = Vec::with_capacity(TAP_SPACE);
@@ -144,7 +159,7 @@ fn receive_tap(lifeline: &UnixStream) -> io::Result<OwnedFd> {
         lifeline,
         &mut [io::IoSliceMut::new(&mut [0])],
         &mut control,
-        RecvFlags::CMSG_CLOEXEC | RecvFlags::DONTWAIT,
+        RecvFlags::CMSG_CLOEXEC,
     )?;
     let tap = match control.drain().next() {
         Some(RecvAncillaryMessage::ScmRights(mut fds)) => fds.next(),
@@ -362,4 +377,32 @@ fn children(parent: u32) -> Vec<Pid> {
                 .flatten()
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_guardian_waits_for_a_late_tap() {
+        let (daemon, guardian) = UnixStream::pair().unwrap();
+        let (sender, tid) = std::sync::mpsc::channel();
+        let receiver = std::thread::spawn(move || {
+            sender.send(rustix::thread::gettid()).unwrap();
+            receive_tap(&guardian)
+        });
+        let stat = format!("/proc/self/task/{}/stat", tid.recv().unwrap());
+        let deadline = Instant::now() + Duration::from_mins(1);
+        while !receiver.is_finished()
+            && !std::fs::read_to_string(&stat).is_ok_and(|stat| stat.contains(") S "))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the receiver neither ended nor slept"
+            );
+            std::thread::yield_now();
+        }
+        send_tap(&daemon, &std::fs::File::open("/dev/null").unwrap()).unwrap();
+        receiver.join().unwrap().unwrap();
+    }
 }

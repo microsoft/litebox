@@ -314,6 +314,24 @@ jobs:
           ./.github/tools/delegate_test_cgroup unshare --map-auto --map-root-user --mount -- \
             ./.github/tools/github_actions_run_cargo nextest -p litebox_containerd_shim \
             --run-ignored only -E 'test(/^(vm|ch)::(with_mount_privilege|with_litebox_user|as_root_)/)'
+      - name: Test pod scopes under the runner's and the system's systemd managers
+        # The manager can move the guardian only within its own delegation. The user namespace is
+        # rootless containerd's, and the shim must find the user's bus without the environment.
+        run: |
+          export XDG_RUNTIME_DIR=/run/user/$(id -u)
+          sudo systemctl start "user@$(id -u).service"
+          systemd-run --user --wait --pipe --collect --same-dir --setenv=PATH --setenv=RUSTFLAGS \
+            --setenv=LITEBOX_TEST_SYSTEMD_BUS="unix:path=$XDG_RUNTIME_DIR/bus" \
+            env -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR unshare --map-auto --map-root-user \
+            "$PWD/.github/tools/github_actions_run_cargo" nextest -p litebox_containerd_shim \
+            --run-ignored all -E 'test(the_systemd_scope)'
+          # As the host's root.
+          sudo systemd-run --wait --pipe --collect --same-dir --setenv=PATH="$PATH" \
+            --setenv=HOME="$HOME" --setenv=RUSTFLAGS="$RUSTFLAGS" \
+            --setenv=LITEBOX_TEST_SYSTEMD_BUS=system \
+            "$PWD/.github/tools/github_actions_run_cargo" nextest -p litebox_containerd_shim \
+            -E 'test(userland::the_systemd_scope)'
+          sudo chown -R "$(id -u):$(id -g)" target
       - name: Run OP-TEE TAs in a QEMU VM with stacked runners on 2 CPUs (KVM)
         run: |
           VM_CPUS=2 QEMU_ACCEL=kvm CARGO_BUILD="$PWD/.github/tools/github_actions_run_cargo build" \

@@ -13,7 +13,7 @@ mod vm;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, OsString};
 use std::fs::{File, Permissions};
-use std::io::{self, Read as _};
+use std::io::{self, Read as _, Write as _};
 use std::net::Shutdown;
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
@@ -54,13 +54,20 @@ pub enum Deprivileged {
     Runners(u32, u32),
 }
 
+fn uid_map() -> io::Result<String> {
+    match std::fs::read_to_string("/proc/self/uid_map") {
+        // Without user namespaces, there is only the initial one.
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok("0 0 4294967295".to_owned()),
+        map => map,
+    }
+}
+
 /// Who runs as an unprivileged host user (see the crate's doc); fails if `LITEBOX_USER` or
 /// `LITEBOX_ROOT_BROKER` is malformed.
 pub fn deprivileged() -> Result<Deprivileged> {
     let var = |name| std::env::var_os(name).map(|value| value.to_string_lossy().into_owned());
-    // Without user namespaces, there is only the initial one.
-    let uid_map = std::fs::read_to_string("/proc/self/uid_map")
-        .unwrap_or_else(|_| "0 0 4294967295".to_owned());
+    let uid_map =
+        uid_map().map_err(|err| internal(format!("cannot read /proc/self/uid_map: {err}")))?;
     let root = rustix::process::geteuid().is_root();
     choose(
         root,
@@ -695,6 +702,17 @@ impl Broker {
         let (lifeline, guardian_socket) = UnixStream::pair().map_err(failed)?;
         // The child's own link to the daemon's executable, which it can follow after `setresuid`.
         let mut command = Command::new("/proc/self/exe");
+        let scope = matches!(
+            plan.cgroup.as_ref().map(|c| &c.target),
+            Some(crate::spec::cgroup::Target::Scope { .. })
+        );
+        command.arg(match backend {
+            Backend::Userland => GUARDIAN_MODE,
+            Backend::Vm(_) => VM_GUARDIAN_MODE,
+        });
+        if scope {
+            command.arg(guardian::WAIT_SCOPE);
+        }
         let mut attachment = None;
         let mut ram = None;
         match backend {
@@ -714,11 +732,7 @@ impl Broker {
                     Deprivileged::Runners(..) => "plain",
                     Deprivileged::Nobody | Deprivileged::Broker(..) => "fd",
                 };
-                command
-                    .arg(GUARDIAN_MODE)
-                    .arg(state.temp())
-                    .arg(how)
-                    .arg(broker_program());
+                command.arg(state.temp()).arg(how).arg(broker_program());
                 if let Deprivileged::Runners(uid, gid) = state.deprivileged {
                     command.arg("--runner-user").arg(format!("{uid}:{gid}"));
                 }
@@ -739,7 +753,6 @@ impl Broker {
                 ));
             }
             Backend::Vm(vmm) => {
-                command.arg(VM_GUARDIAN_MODE);
                 if mode == NetworkMode::Direct {
                     let namespace = joined
                         .as_ref()
@@ -748,7 +761,6 @@ impl Broker {
                         internal(format!("cannot attach the VM to the pod network: {error}"))
                     })?;
                     command.args(["tap", "--"]);
-                    guardian::send_tap(&lifeline, &device.tap).map_err(failed)?;
                     attachment = Some(device);
                 }
                 ram = Some(vm::guardian_arguments(
@@ -851,6 +863,23 @@ impl Broker {
         })?;
         // Release the guardian's end so that an early exit gives EOF instead of a stuck PID read.
         drop(command);
+        let release = || -> Result<()> {
+            if scope {
+                cgroup::start_scope(state, plan, ram, guardian.id())?;
+                (&lifeline).write_all(&[1]).map_err(failed)?;
+            }
+            if let Some(device) = &attachment {
+                guardian::send_tap(&lifeline, &device.tap).map_err(failed)?;
+            }
+            Ok(())
+        };
+        if let Err(error) = release() {
+            // It has no children yet. If stopped, it would miss its lifeline's end.
+            drop(lifeline);
+            let _ = guardian.kill();
+            let _ = guardian.wait();
+            return Err(error);
+        }
         let vsock_started = Arc::new(AtomicBool::new(backend == Backend::Userland));
         let seen = Arc::clone(&vsock_started);
         let _ = log_lines(
