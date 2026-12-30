@@ -523,8 +523,6 @@ struct ThreadRemote<Platform: ShimPlatform> {
     handle: once_cell::race::OnceBox<litebox::event::wait::ThreadHandle<Platform>>,
     pending_signals: Arc<Mutex<Platform, PendingSignals>>,
     /// The CPUs `sched_setaffinity` last allowed this thread, a nonempty subset of [`ALL_CPUS`].
-    /// Threads and processes created by this thread start with a copy, and `execve` keeps it.
-    /// LiteBox only reports it, as the host schedules the thread.
     cpu_affinity: AtomicU32,
 }
 
