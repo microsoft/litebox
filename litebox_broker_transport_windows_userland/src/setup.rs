@@ -2,13 +2,12 @@
 // Licensed under the MIT license.
 
 use std::io::{Error, ErrorKind, Result as IoResult};
-use std::time::Instant;
 
 use litebox_broker_protocol::wire::WireError;
 use litebox_broker_transport::setup_frame::{SetupFrameError, read_setup_frame, write_setup_frame};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NOT_FOUND, ERROR_PIPE_NOT_CONNECTED,
-    HANDLE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    HANDLE, WAIT_FAILED, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
@@ -26,35 +25,35 @@ pub(crate) struct OverlappedOperation {
 pub(crate) struct OwnedEvent(HANDLE);
 
 impl WindowsNamedPipeStream {
-    /// Reads one setup frame, bounded by `deadline`.
+    /// Reads one setup frame.
     ///
     /// Returns `Ok(None)` when the peer closed cleanly on a frame boundary.
-    pub(crate) fn read_frame(&self, deadline: Option<Instant>) -> IoResult<Option<Vec<u8>>> {
+    pub(crate) fn read_frame(&self) -> IoResult<Option<Vec<u8>>> {
         read_setup_frame(
-            |buffer| read_pipe(self.handle(), buffer, deadline, &[]),
+            |buffer| read_pipe(self.handle(), buffer, &[]),
             |error| error.kind() == ErrorKind::Interrupted,
         )
         .map_err(frame_error)
     }
 
-    /// Writes one setup frame, bounded by `deadline`.
-    pub(crate) fn write_frame(&self, frame: &[u8], deadline: Option<Instant>) -> IoResult<()> {
+    /// Writes one setup frame.
+    pub(crate) fn write_frame(&self, frame: &[u8]) -> IoResult<()> {
         write_setup_frame(
             frame,
-            |buffer| write_pipe(self.handle(), buffer, deadline),
+            |buffer| write_pipe(self.handle(), buffer),
             |error| error.kind() == ErrorKind::Interrupted,
         )
         .map_err(frame_error)
     }
 
-    /// Reads into `buffer` without a deadline, failing with
-    /// [`ErrorKind::ConnectionAborted`] once any of the few `cancellations` is signaled.
+    /// Reads into `buffer`, failing with [`ErrorKind::ConnectionAborted`] once any of the few
+    /// `cancellations` is signaled.
     pub(crate) fn read_until_cancelled(
         &self,
         buffer: &mut [u8],
         cancellations: &[HANDLE],
     ) -> IoResult<usize> {
-        read_pipe(self.handle(), buffer, None, cancellations)
+        read_pipe(self.handle(), buffer, cancellations)
     }
 }
 
@@ -71,13 +70,7 @@ fn frame_error(error: SetupFrameError<Error>) -> Error {
     }
 }
 
-fn read_pipe(
-    stream: HANDLE,
-    buffer: &mut [u8],
-    deadline: Option<Instant>,
-    cancellations: &[HANDLE],
-) -> IoResult<usize> {
-    reject_expired_deadline(deadline)?;
+fn read_pipe(stream: HANDLE, buffer: &mut [u8], cancellations: &[HANDLE]) -> IoResult<usize> {
     let length = u32::try_from(buffer.len())
         .map_err(|_| Error::new(ErrorKind::InvalidInput, "pipe read buffer is too large"))?;
     let mut operation = OverlappedOperation::new()?;
@@ -92,11 +85,10 @@ fn read_pipe(
             operation.as_mut_ptr(),
         )
     };
-    finish_io(stream, &operation, started, deadline, cancellations).or_else(pipe_read_eof)
+    finish_io(stream, &operation, started, cancellations).or_else(pipe_read_eof)
 }
 
-fn write_pipe(stream: HANDLE, buffer: &[u8], deadline: Option<Instant>) -> IoResult<usize> {
-    reject_expired_deadline(deadline)?;
+fn write_pipe(stream: HANDLE, buffer: &[u8]) -> IoResult<usize> {
     let length = u32::try_from(buffer.len())
         .map_err(|_| Error::new(ErrorKind::InvalidInput, "pipe write buffer is too large"))?;
     let mut operation = OverlappedOperation::new()?;
@@ -111,14 +103,13 @@ fn write_pipe(stream: HANDLE, buffer: &[u8], deadline: Option<Instant>) -> IoRes
             operation.as_mut_ptr(),
         )
     };
-    finish_io(stream, &operation, started, deadline, &[])
+    finish_io(stream, &operation, started, &[])
 }
 
 fn finish_io(
     stream: HANDLE,
     operation: &OverlappedOperation,
     started: i32,
-    deadline: Option<Instant>,
     cancellations: &[HANDLE],
 ) -> IoResult<usize> {
     if started == 0 {
@@ -128,14 +119,13 @@ fn finish_io(
         }
     }
 
-    let timeout = deadline.map_or(INFINITE, deadline_timeout);
     // The operation event comes first, so a completed operation wins over a cancellation.
     let handles = [&[operation.event()], cancellations].concat();
     let count = u32::try_from(handles.len()).expect("pipe operations have few cancellations");
     // SAFETY: `handles` holds `count` handles that remain live for the wait. The operation event
     // is signaled on I/O completion, and each cancellation, such as a manual-reset event set on
     // association shutdown or a process that exits, once the operation should be abandoned.
-    let wait = unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, timeout) };
+    let wait = unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, INFINITE) };
     match wait {
         WAIT_OBJECT_0 => operation.result(stream, false).map(|bytes| bytes as usize),
         wait if (WAIT_OBJECT_0 + 1..WAIT_OBJECT_0 + count).contains(&wait) => {
@@ -145,13 +135,6 @@ fn finish_io(
                 "broker association shut down",
             ))
         }
-        WAIT_TIMEOUT => {
-            operation.cancel_and_wait(stream)?;
-            Err(Error::new(
-                ErrorKind::TimedOut,
-                "broker setup deadline elapsed",
-            ))
-        }
         WAIT_FAILED => {
             let error = Error::last_os_error();
             operation.cancel_and_wait(stream)?;
@@ -159,24 +142,6 @@ fn finish_io(
         }
         _ => unreachable!("waiting for a pipe operation returned an unknown status"),
     }
-}
-
-fn deadline_timeout(deadline: Instant) -> u32 {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    let milliseconds =
-        remaining.as_millis() + u128::from(!remaining.subsec_nanos().is_multiple_of(1_000_000));
-    u32::try_from(milliseconds.min(u128::from(INFINITE - 1)))
-        .expect("deadline timeout is clamped to u32")
-}
-
-fn reject_expired_deadline(deadline: Option<Instant>) -> IoResult<()> {
-    if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
-        return Err(Error::new(
-            ErrorKind::TimedOut,
-            "broker setup deadline elapsed",
-        ));
-    }
-    Ok(())
 }
 
 fn pipe_read_eof(error: Error) -> IoResult<usize> {

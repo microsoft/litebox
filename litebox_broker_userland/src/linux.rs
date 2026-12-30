@@ -8,7 +8,6 @@ use std::os::fd::AsFd as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Instant;
 
 use clap::Parser as _;
 use litebox_broker_core::stdio::StdioProvider as _;
@@ -23,7 +22,7 @@ use litebox_broker_transport_linux_userland::unix_socket::{
 use litebox_broker_userland::shared_objects::linux::MemfdDelivery;
 use litebox_broker_userland::stdio::UserlandStdioProvider;
 
-use super::{SETUP_TIMEOUT, configured_socket_policy};
+use super::configured_socket_policy;
 
 /// `--runner-user`'s `UID[:GID]`: neither root's nor 4294967295, which `setuid` refuses and
 /// `chown` takes for "unchanged".
@@ -167,24 +166,17 @@ fn serve_runner_in_process(
     control_listener: &UnixListener,
     runner: &JoinHandle<super::InProcessRunnerResult>,
 ) -> IoResult<()> {
-    let setup_deadline = Instant::now() + SETUP_TIMEOUT;
     let control_stream = crate::accept_runner_channel(
-        setup_deadline,
         "control",
         || Ok(runner.is_finished().then(|| "thread stopped".to_owned())),
         || control_listener.accept().map(|(stream, _)| stream),
     )?;
     validate_peer_process(&control_stream, std::process::id())?;
-    serve_control_stream(root, control_stream, setup_deadline)
+    serve_control_stream(root, control_stream)
 }
 
-fn serve_control_stream(
-    root: &Arc<BrokerProcess>,
-    control_stream: UnixStream,
-    setup_deadline: Instant,
-) -> IoResult<()> {
-    let control_channel =
-        UnixStreamHostSetupChannel::from_host_guaranteed(control_stream, setup_deadline);
+fn serve_control_stream(root: &Arc<BrokerProcess>, control_stream: UnixStream) -> IoResult<()> {
+    let control_channel = UnixStreamHostSetupChannel::from_host_guaranteed(control_stream);
     let (shared_objects, runner_shared_objects) = SharedObjectSender::pair()?;
     litebox_broker_userland::runtime::serve_in_process_runner_association(
         root,
@@ -192,11 +184,10 @@ fn serve_control_stream(
         || MemfdSharedMemory::create(SHARED_BUFFER_POOL_SIZE),
         MemfdSharedMemory::create_control_ring,
         |channel, shared_memory, control_memory| {
-            channel.send_memfd(shared_memory, Some(setup_deadline))?;
-            channel.send_memfd(control_memory, Some(setup_deadline))?;
-            channel
-                .send_shared_object_channel(runner_shared_objects.as_fd(), Some(setup_deadline))?;
-            channel.send_process_image(None, Some(setup_deadline))
+            channel.send_memfd(shared_memory)?;
+            channel.send_memfd(control_memory)?;
+            channel.send_shared_object_channel(runner_shared_objects.as_fd())?;
+            channel.send_process_image(None)
         },
         UnixStreamHostSetupChannel::into_active,
         Some(MemfdDelivery(Arc::new(shared_objects))),

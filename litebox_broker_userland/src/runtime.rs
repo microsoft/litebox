@@ -60,8 +60,8 @@ pub(crate) fn is_peer_closed_error(error: &IoError) -> bool {
 /// Serves `process`'s association for the development-only in-process runner.
 ///
 /// The caller creates `process`, keeps it, and ends it once this returns.
-/// `control_channel` must already be configured with whatever deadline and
-/// peer authentication its transport requires; this function only negotiates
+/// `control_channel` must already be configured with whatever peer
+/// authentication its transport requires; this function only negotiates
 /// the broker protocol and control-ring setup over it. `create_shared_memory`
 /// and `create_control_memory` (for the given control-ring layout) allocate
 /// the transport's shared-memory resources, `send_shared_memory` transfers
@@ -666,7 +666,7 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use std::sync::Arc;
     use std::sync::mpsc::{Receiver, sync_channel};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use litebox_broker_core::test_support::TestBrokerBuilder;
     use litebox_broker_core::{CallerCredential, ObjectRights, PolicyEngine};
@@ -690,8 +690,7 @@ mod tests {
     use super::*;
     use crate::random;
 
-    /// Setup deadline used only to bound test I/O; unrelated to any deadline
-    /// the userland binary chooses for real runner processes.
+    /// Bounds waits for test outcomes.
     const TEST_SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 
     const LAYOUT: ControlRingLayout = ControlRingLayout::MULTI_LANE;
@@ -844,8 +843,8 @@ mod tests {
             litebox_broker_local::BrokerLocal::negotiate(
                 UnixStreamLocalSetupChannel::from_connected(stream),
                 |mut setup| {
-                    let shared_memory = setup.receive_memfd(SHARED_BUFFER_POOL_SIZE, None)?;
-                    let control_memory = setup.receive_control_ring(LAYOUT, None)?;
+                    let shared_memory = setup.receive_memfd(SHARED_BUFFER_POOL_SIZE)?;
+                    let control_memory = setup.receive_control_ring(LAYOUT)?;
                     let control_ring =
                         ControlRing::new(control_memory, LAYOUT).map_err(|error| {
                             IoError::new(
@@ -899,10 +898,7 @@ mod tests {
                 Arc::new(SharedBufferPool::new(shared_memory, SHARED_BUFFER_LAYOUT).unwrap());
             let control_memory = MemfdSharedMemory::create_control_ring(LAYOUT).unwrap();
             let control_ring = ControlRing::new(control_memory, LAYOUT).unwrap();
-            let mut control = UnixStreamHostSetupChannel::from_host_guaranteed(
-                host_stream,
-                Instant::now() + TEST_SETUP_TIMEOUT,
-            );
+            let mut control = UnixStreamHostSetupChannel::from_host_guaranteed(host_stream);
             let association = setup_connection(
                 &process,
                 None,
@@ -910,8 +906,8 @@ mod tests {
                 Arc::clone(&shared_buffers),
                 readiness.clone(),
                 |channel| {
-                    channel.send_memfd(shared_buffers.memory(), None)?;
-                    channel.send_memfd(control_ring.memory(), None)
+                    channel.send_memfd(shared_buffers.memory())?;
+                    channel.send_memfd(control_ring.memory())
                 },
             )
             .unwrap()

@@ -5,6 +5,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::{Error as IoError, ErrorKind, Result as IoResult};
+use std::net::Shutdown;
 use std::ops::Range;
 use std::os::fd::{AsFd as _, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -16,7 +17,7 @@ use std::process::ExitStatus;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use litebox_broker_core::{BrokerError, ProcessImage, ProcessKey};
+use litebox_broker_core::{BrokerError, BrokerProcess, ProcessImage, ProcessKey};
 use litebox_broker_protocol::SharedObjectToken;
 use litebox_broker_protocol::process::CpuTime;
 use litebox_broker_protocol::shared_buffer::SHARED_BUFFER_POOL_SIZE;
@@ -33,6 +34,10 @@ use super::{
 };
 use crate::runtime::{AssociationOutcome, is_peer_closed_error};
 use crate::shared_objects::linux::MemfdDelivery;
+
+// A clone can be alive but stuck, so bound how long its parent's fork waits for it, generously
+// enough for slow forks under load. Teardown does not wait this long (see `authenticate_clone`).
+const CLONE_AUTHENTICATION_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Memory image passed to a runner as a sealed memfd.
 struct RunnerProcessImage(MemfdProcessImage);
@@ -214,25 +219,19 @@ impl PlatformRunnerEndpoint {
         &mut self,
         runner: &Arc<Mutex<RunnerProcess>>,
         startup: PendingRunnerAssociation,
-        setup_deadline: Instant,
         launcher: Arc<UserlandProcessLauncher>,
     ) -> AssociationOutcome {
         let control_channel = match std::mem::replace(self, Self::Closed) {
             // Adoption authenticated the clone as the first sender on this stream.
-            Self::Connected(stream) => Ok(UnixStreamHostSetupChannel::from_host_guaranteed(
-                stream,
-                setup_deadline,
-            )),
+            Self::Connected(stream) => Ok(UnixStreamHostSetupChannel::from_host_guaranteed(stream)),
             // The runner's one connection is accepted, so the listener closes with it.
-            Self::Listening { listener, .. } => {
-                accept_control_channel(&listener, runner, setup_deadline)
-            }
+            Self::Listening { listener, .. } => accept_control_channel(&listener, runner),
             Self::Closed => Err(IoError::new(
                 ErrorKind::NotConnected,
                 "the runner control endpoint is closed",
             )),
         };
-        serve_association(control_channel, runner, startup, setup_deadline, launcher)
+        serve_association(control_channel, runner, startup, launcher)
     }
 
     pub(super) fn close(&mut self) {
@@ -553,14 +552,16 @@ pub(crate) struct AuthenticatedClone {
 }
 
 /// Authenticates the natively cloned runner that `runner_descriptor` names as the first sender on
-/// `connection` before `deadline`, returning it with a pidfd that [`adopt`] checks.
+/// `connection` before the authentication timeout, returning it with a pidfd that [`adopt`] checks.
+///
+/// Shutting down `process`, which the clone is to run, ends the wait.
 ///
 /// Where the kernel identifies senders only by process ID, the named clone is first pinned as a
 /// running child of this broker, which keeps its ID from naming another process.
 pub(super) fn authenticate_clone(
+    process: &BrokerProcess,
     runner_descriptor: Vec<u8>,
     connection: Option<ChildConnection>,
-    deadline: Instant,
 ) -> IoResult<AuthenticatedClone> {
     let descriptor = ExistingRunnerDescriptor::decode(&runner_descriptor)?;
     let connection = connection.ok_or_else(|| {
@@ -569,10 +570,18 @@ pub(super) fn authenticate_clone(
             "the runner clone has no control connection",
         )
     })?;
-    let (connection, pidfd) =
-        connection.verify_first_sender(descriptor.process_id, deadline, || {
-            pin_running_child(descriptor.process_id)
-        })?;
+    // Until the clone is adopted, the broker can only shut down its connection. Without this, a
+    // silent clone would hold up the teardown of its dead parent, whose request waits here.
+    // Supervision replaces this action with terminating the runner.
+    let stream = connection.try_clone_stream()?;
+    process.install_shutdown(Arc::new(move || {
+        let _ = stream.shutdown(Shutdown::Both);
+    }));
+    let (connection, pidfd) = connection.verify_first_sender(
+        descriptor.process_id,
+        Instant::now() + CLONE_AUTHENTICATION_TIMEOUT,
+        || pin_running_child(descriptor.process_id),
+    )?;
     Ok(AuthenticatedClone {
         process_id: descriptor.process_id,
         pidfd,
@@ -643,7 +652,6 @@ fn serve_association(
     control_channel: IoResult<UnixStreamHostSetupChannel>,
     runner: &Arc<Mutex<RunnerProcess>>,
     mut startup: PendingRunnerAssociation,
-    setup_deadline: Instant,
     launcher: Arc<UserlandProcessLauncher>,
 ) -> AssociationOutcome {
     let image = startup.take_image();
@@ -693,10 +701,9 @@ fn serve_association(
         // Moving `image` into this one-shot closure releases the broker's
         // snapshot as soon as setup ends; the runner owns its copy after that.
         move |channel, shared_memory, control_memory| {
-            channel.send_memfd(shared_memory, Some(setup_deadline))?;
-            channel.send_memfd(control_memory, Some(setup_deadline))?;
-            channel
-                .send_shared_object_channel(runner_shared_objects.as_fd(), Some(setup_deadline))?;
+            channel.send_memfd(shared_memory)?;
+            channel.send_memfd(control_memory)?;
+            channel.send_shared_object_channel(runner_shared_objects.as_fd())?;
             let image = image.as_ref().map(|image| {
                 &image
                     .image()
@@ -705,7 +712,7 @@ fn serve_association(
                     .expect("the userland launcher creates every process image")
                     .0
             });
-            channel.send_process_image(image, Some(setup_deadline))
+            channel.send_process_image(image)
         },
         UnixStreamHostSetupChannel::into_active,
         Arc::clone(&launcher),
@@ -718,14 +725,12 @@ fn serve_association(
 fn accept_control_channel(
     control_listener: &UnixListener,
     runner: &Arc<Mutex<RunnerProcess>>,
-    setup_deadline: Instant,
 ) -> IoResult<UnixStreamHostSetupChannel> {
     let control_stream = accept_runner_channel(
-        setup_deadline,
         "control",
         || runner_has_exited(runner).map(|exited| exited.then(|| "exited".to_owned())),
         || control_listener.accept().map(|(stream, _)| stream),
-        |remaining| wait_for_runner_event(runner, Some(control_listener), Some(remaining)),
+        || wait_for_runner_event(runner, Some(control_listener), None),
     )?;
     {
         let mut runner = runner.lock().expect("runner process mutex poisoned");
@@ -739,7 +744,6 @@ fn accept_control_channel(
     }
     Ok(UnixStreamHostSetupChannel::from_host_guaranteed(
         control_stream,
-        setup_deadline,
     ))
 }
 
@@ -792,8 +796,19 @@ pub(super) fn wait_for_runner_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use litebox_broker_core::test_support::{TestBroker, TestBrokerBuilder};
+    use litebox_broker_core::{CallerCredential, ObjectRights, PolicyEngine};
     use std::os::fd::OwnedFd;
     use std::process::{Child, Stdio};
+
+    fn test_broker() -> TestBroker {
+        TestBrokerBuilder::new(
+            PolicyEngine::with_host_guaranteed_rights(ObjectRights::all())
+                .with_process_duplication_enabled(true),
+        )
+        .build()
+        .unwrap()
+    }
 
     #[test]
     fn control_endpoints_are_private_whatever_the_umask() {
@@ -958,12 +973,15 @@ mod tests {
     fn clones_are_adopted_only_as_running_children_that_sent_first() {
         use std::io::Write as _;
 
-        let deadline = || Instant::now() + Duration::from_secs(5);
+        let broker = test_broker();
+        let process = broker
+            .create_process(CallerCredential::HostGuaranteed)
+            .unwrap();
         let parent = Arc::new(Mutex::new(RunnerProcess::new(RunnerKind::Spawned(
             sleeper(),
         ))));
         let adopted = |process_id, broker_end| {
-            authenticate_clone(descriptor(process_id), broker_end, deadline())
+            authenticate_clone(&process, descriptor(process_id), broker_end)
                 .and_then(|clone| adopt(&parent, clone, &SupervisedRunners::new()))
         };
 
@@ -994,6 +1012,50 @@ mod tests {
 
         parent.lock().unwrap().kill().unwrap();
         super::super::wait_for_runner_exit(&parent).unwrap();
+    }
+
+    #[test]
+    fn owner_death_ends_the_wait_for_a_silent_clone() {
+        use litebox_broker_protocol::process::AllocateChildRequest;
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+
+        let broker = test_broker();
+        let mut clone = sleeper();
+        let clone_id = clone.id();
+        for dies_before_wait in [false, true] {
+            let parent = broker
+                .create_process(CallerCredential::HostGuaranteed)
+                .unwrap();
+            parent.complete_start().unwrap();
+            let child = parent
+                .allocate_child_process(AllocateChildRequest::default())
+                .unwrap();
+            let child = parent.take_child_process(child.process_id).unwrap();
+            // Held open without sending, as by a stuck clone.
+            let (broker_end, _runner_end) = SenderIdentifyingStream::pair().unwrap();
+            if dies_before_wait {
+                parent.handle_owner_death();
+            }
+            let (finished, result) = channel();
+            std::thread::spawn(move || {
+                let result = authenticate_clone(&child, descriptor(clone_id), Some(broker_end));
+                let _ = finished.send(result.map(drop));
+            });
+            if !dies_before_wait {
+                assert!(matches!(
+                    result.recv_timeout(Duration::from_millis(50)),
+                    Err(RecvTimeoutError::Timeout)
+                ));
+                parent.handle_owner_death();
+            }
+            let error = result
+                .recv_timeout(Duration::from_secs(5))
+                .expect("owner death must end the wait")
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
+        }
+        clone.kill().unwrap();
+        clone.wait().unwrap();
     }
 
     #[test]

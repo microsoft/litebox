@@ -9,7 +9,6 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result};
@@ -22,9 +21,6 @@ use litebox_broker_transport_linux_userland::unix_socket::{
     UnixControlRingLocalCallChannel, UnixControlRingLocalNotificationChannel,
     UnixControlRingLocalShutdown, UnixStreamLocalSetupChannel,
 };
-
-const SETUP_TIMEOUT: Duration = Duration::from_secs(5);
-const RETRY_DELAY: Duration = Duration::from_millis(20);
 
 /// An active Linux-userland broker association.
 pub struct BrokerConnection {
@@ -49,20 +45,14 @@ pub struct BrokerConnection {
 pub fn connect(
     control_socket_path: &Path,
 ) -> Result<(BrokerConnection, Option<ProcessStartupData>)> {
-    let setup_deadline = Instant::now() + SETUP_TIMEOUT;
-    let setup_channel = connect_with_retry(
-        control_socket_path,
-        setup_deadline,
-        "timed out connecting to broker",
-        |path, deadline| UnixStreamLocalSetupChannel::connect_with_setup_deadline(path, deadline),
-    )
-    .with_context(|| {
-        format!(
-            "failed to connect to broker at {}",
-            control_socket_path.display()
-        )
-    })?;
-    negotiate(setup_channel, setup_deadline)
+    let setup_channel =
+        UnixStreamLocalSetupChannel::connect(control_socket_path).with_context(|| {
+            format!(
+                "failed to connect to broker at {}",
+                control_socket_path.display()
+            )
+        })?;
+    negotiate(setup_channel)
 }
 
 /// Negotiates an association over a stream whose peer end the broker already holds, as in a
@@ -70,16 +60,11 @@ pub fn connect(
 pub fn connect_stream(
     stream: UnixStream,
 ) -> Result<(BrokerConnection, Option<ProcessStartupData>)> {
-    let setup_deadline = Instant::now() + SETUP_TIMEOUT;
-    negotiate(
-        UnixStreamLocalSetupChannel::from_connected_with_setup_deadline(stream, setup_deadline),
-        setup_deadline,
-    )
+    negotiate(UnixStreamLocalSetupChannel::from_connected(stream))
 }
 
 fn negotiate(
     setup_channel: UnixStreamLocalSetupChannel,
-    setup_deadline: Instant,
 ) -> Result<(BrokerConnection, Option<ProcessStartupData>)> {
     let association_coordinator = Arc::new(BrokerAssociationFailureCoordinator::new());
     let (
@@ -93,11 +78,11 @@ fn negotiate(
             process_image,
         ),
     ) = BrokerLocal::negotiate(setup_channel, |mut setup| {
-        let shared_memory = setup.receive_memfd(SHARED_BUFFER_POOL_SIZE, Some(setup_deadline))?;
+        let shared_memory = setup.receive_memfd(SHARED_BUFFER_POOL_SIZE)?;
         let layout = ControlRingLayout::MULTI_LANE;
-        let control_memory = setup.receive_control_ring(layout, Some(setup_deadline))?;
-        let shared_object_channel = setup.receive_shared_object_channel(Some(setup_deadline))?;
-        let process_image = setup.receive_process_image(Some(setup_deadline))?;
+        let control_memory = setup.receive_control_ring(layout)?;
+        let shared_object_channel = setup.receive_shared_object_channel()?;
+        let process_image = setup.receive_process_image()?;
         let positional_io_fds = [
             shared_memory.as_fd().as_raw_fd(),
             control_memory.as_fd().as_raw_fd(),
@@ -257,26 +242,6 @@ impl BrokerAssociationFailureCoordinator {
     }
 }
 
-fn connect_with_retry<Channel>(
-    socket_path: &Path,
-    setup_deadline: Instant,
-    timeout_message: &'static str,
-    mut connect: impl FnMut(&Path, Instant) -> std::io::Result<Channel>,
-) -> Result<Channel> {
-    loop {
-        match connect(socket_path, setup_deadline) {
-            Ok(channel) => return Ok(channel),
-            Err(error) => {
-                if Instant::now() >= setup_deadline {
-                    return Err(error).context(timeout_message);
-                }
-            }
-        }
-        let remaining = setup_deadline.saturating_duration_since(Instant::now());
-        std::thread::sleep(RETRY_DELAY.min(remaining));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,6 +264,7 @@ mod tests {
     use std::os::fd::AsFd;
     use std::os::unix::net::UnixStream;
     use std::sync::mpsc;
+    use std::time::Duration;
 
     fn negotiate_control_pair(
         local_stream: UnixStream,

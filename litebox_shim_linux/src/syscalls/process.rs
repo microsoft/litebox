@@ -155,8 +155,8 @@ impl<Platform: ProcessProvider, Runner: ForkRunner<Platform>> StartRunner
                 let descriptor = self
                     .runner
                     .encode_runner_descriptor(&process, &control_channel);
-                // Only the child keeps the channel, so a broker waiting on it sees the child's exit
-                // at once rather than at its deadline.
+                // Only the child keeps the channel: the broker relies on EOF to notice the
+                // child's exit during setup.
                 drop(control_channel);
                 // The broker waits for the clone to associate before answering, so the clone is
                 // resumed first.

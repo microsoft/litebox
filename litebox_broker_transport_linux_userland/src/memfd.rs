@@ -28,7 +28,6 @@ use std::ops::Range;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::ptr::NonNull;
-use std::time::Instant;
 
 use rustix::fs::{
     MemfdFlags, SealFlags, fcntl_add_seals, fcntl_get_seals, ftruncate, memfd_create,
@@ -46,10 +45,6 @@ use litebox_broker_transport::control_ring::{
 use litebox_broker_transport::shared_memory::{ControlRingMemory, SharedMemory, SharedMemoryError};
 use litebox_platform::buffer::RawBytes;
 use litebox_platform::peer_memory;
-
-use crate::unix_io::{
-    refresh_read_deadline, refresh_write_deadline, with_read_deadline, with_write_deadline,
-};
 
 const REQUIRED_MEMFD_SEALS: SealFlags = SealFlags::from_bits_retain(
     SealFlags::GROW.bits() | SealFlags::SHRINK.bits() | SealFlags::SEAL.bits(),
@@ -443,28 +438,18 @@ impl ControlRingMemory for MemfdSharedMemory {
 
 /// Sends one memfd-backed shared-memory resource over an exclusively owned
 /// connected Unix stream.
-///
-/// `deadline` bounds setup I/O without leaving a changed socket timeout behind.
-pub fn send_memfd(
-    stream: &mut UnixStream,
-    memory: &MemfdSharedMemory,
-    deadline: Option<Instant>,
-) -> IoResult<()> {
-    with_write_deadline(stream, deadline, |stream, deadline| {
-        send_fd(stream, memory.fd.as_fd(), deadline)
-    })
+pub fn send_memfd(stream: &mut UnixStream, memory: &MemfdSharedMemory) -> IoResult<()> {
+    send_fd(stream, memory.fd.as_fd())
 }
 
 /// Receives and maps one memfd-backed shared-memory resource from the broker.
 ///
-/// `expected_length` supplies the trusted expected size. `deadline` bounds
-/// setup I/O without leaving a changed socket timeout behind.
+/// `expected_length` supplies the trusted expected size.
 pub fn receive_memfd(
     stream: &mut UnixStream,
     expected_length: usize,
-    deadline: Option<Instant>,
 ) -> IoResult<MemfdSharedMemory> {
-    let fd = with_read_deadline(stream, deadline, receive_fd)?;
+    let fd = receive_fd(stream)?;
     MemfdSharedMemory::from_received_fd(fd, expected_length)
 }
 
@@ -472,9 +457,8 @@ pub fn receive_memfd(
 pub fn receive_control_ring_memfd(
     stream: &mut UnixStream,
     layout: ControlRingLayout,
-    deadline: Option<Instant>,
 ) -> IoResult<MemfdSharedMemory> {
-    let fd = with_read_deadline(stream, deadline, receive_fd)?;
+    let fd = receive_fd(stream)?;
     MemfdSharedMemory::control_ring_from_received_fd(fd, layout)
 }
 
@@ -577,7 +561,6 @@ impl MemfdProcessImage {
 pub fn send_process_image(
     stream: &mut UnixStream,
     image: Option<&MemfdProcessImage>,
-    deadline: Option<Instant>,
 ) -> IoResult<()> {
     let fd = match image {
         Some(image) => {
@@ -586,20 +569,15 @@ pub fn send_process_image(
         }
         None => None,
     };
-    with_write_deadline(stream, deadline, |stream, deadline| {
-        send_frame(stream, fd, deadline)
-    })
+    send_frame(stream, fd)
 }
 
 /// Receives the optional process image sent by [`send_process_image`].
 ///
 /// A received image is sealed against all changes, so its size and contents
 /// stay as validated.
-pub fn receive_process_image(
-    stream: &mut UnixStream,
-    deadline: Option<Instant>,
-) -> IoResult<Option<OwnedFd>> {
-    let (carrier, fd) = with_read_deadline(stream, deadline, receive_frame)?;
+pub fn receive_process_image(stream: &mut UnixStream) -> IoResult<Option<OwnedFd>> {
+    let (carrier, fd) = receive_frame(stream)?;
     match (carrier, fd) {
         (0, None) => Ok(None),
         (1, Some(fd)) => {
@@ -614,35 +592,22 @@ pub fn receive_process_image(
 
 /// Sends the runner's end of its shared-object socket during setup. See
 /// [`crate::shared_objects`].
-pub fn send_shared_object_channel(
-    stream: &mut UnixStream,
-    socket: BorrowedFd<'_>,
-    deadline: Option<Instant>,
-) -> IoResult<()> {
-    with_write_deadline(stream, deadline, |stream, deadline| {
-        send_fd(stream, socket, deadline)
-    })
+pub fn send_shared_object_channel(stream: &mut UnixStream, socket: BorrowedFd<'_>) -> IoResult<()> {
+    send_fd(stream, socket)
 }
 
 /// Receives the shared-object socket sent by [`send_shared_object_channel`].
-pub fn receive_shared_object_channel(
-    stream: &mut UnixStream,
-    deadline: Option<Instant>,
-) -> IoResult<OwnedFd> {
-    with_read_deadline(stream, deadline, receive_fd)
+pub fn receive_shared_object_channel(stream: &mut UnixStream) -> IoResult<OwnedFd> {
+    receive_fd(stream)
 }
 
-fn send_fd(stream: &mut UnixStream, fd: BorrowedFd<'_>, deadline: Option<Instant>) -> IoResult<()> {
-    send_frame(stream, Some(fd), deadline)
+fn send_fd(stream: &mut UnixStream, fd: BorrowedFd<'_>) -> IoResult<()> {
+    send_frame(stream, Some(fd))
 }
 
 /// Sends one setup frame: a carrier byte that is 1 when `fd` is attached and
 /// 0 otherwise.
-fn send_frame(
-    stream: &mut UnixStream,
-    fd: Option<BorrowedFd<'_>>,
-    deadline: Option<Instant>,
-) -> IoResult<()> {
+fn send_frame(stream: &mut UnixStream, fd: Option<BorrowedFd<'_>>) -> IoResult<()> {
     // Unix streams require an ordinary data byte to carry ancillary data.
     let carrier = [u8::from(fd.is_some())];
     let io = [IoSlice::new(&carrier)];
@@ -656,7 +621,6 @@ fn send_frame(
         );
     }
     loop {
-        refresh_write_deadline(stream, deadline)?;
         match rustix::net::sendmsg(stream.as_fd(), &io, &mut control, SendFlags::NOSIGNAL) {
             Ok(1) => return Ok(()),
             Ok(0) => {
@@ -672,8 +636,8 @@ fn send_frame(
     }
 }
 
-fn receive_fd(stream: &mut UnixStream, deadline: Option<Instant>) -> IoResult<OwnedFd> {
-    match receive_frame(stream, deadline)? {
+fn receive_fd(stream: &mut UnixStream) -> IoResult<OwnedFd> {
+    match receive_frame(stream)? {
         (_, Some(fd)) => Ok(fd),
         (_, None) => Err(invalid_data(
             "shared-memory setup contained invalid descriptor data",
@@ -682,16 +646,12 @@ fn receive_fd(stream: &mut UnixStream, deadline: Option<Instant>) -> IoResult<Ow
 }
 
 /// Receives one setup frame's carrier byte and at most one descriptor.
-fn receive_frame(
-    stream: &mut UnixStream,
-    deadline: Option<Instant>,
-) -> IoResult<(u8, Option<OwnedFd>)> {
+fn receive_frame(stream: &mut UnixStream) -> IoResult<(u8, Option<OwnedFd>)> {
     let mut carrier = [0];
     let mut io = [IoSliceMut::new(&mut carrier)];
     let mut control_space = crate::control_space::<{ rustix::cmsg_space!(ScmRights(4)) }>();
     let mut control = RecvAncillaryBuffer::new(&mut control_space);
     let received = loop {
-        refresh_read_deadline(stream, deadline)?;
         match rustix::net::recvmsg(
             stream.as_fd(),
             &mut io,
@@ -760,7 +720,7 @@ mod tests {
     use std::io::Write;
     use std::sync::{Arc, Barrier};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     const LAYOUT: ControlRingLayout = ControlRingLayout::MULTI_LANE;
     const MEMORY_SIZE: usize = LAYOUT.memory_size();
@@ -1058,9 +1018,8 @@ mod tests {
         }
         let (mut local_stream, mut host_stream) = UnixStream::pair().unwrap();
 
-        send_memfd(&mut host_stream, pool.memory(), None).unwrap();
-        let mapped_memory =
-            receive_memfd(&mut local_stream, SHARED_BUFFER_POOL_SIZE, None).unwrap();
+        send_memfd(&mut host_stream, pool.memory()).unwrap();
+        let mapped_memory = receive_memfd(&mut local_stream, SHARED_BUFFER_POOL_SIZE).unwrap();
         let mapped_pool = SharedBufferPool::new(mapped_memory, SHARED_BUFFER_LAYOUT).unwrap();
         for index in 0..SHARED_BUFFER_LAYOUT.slot_count() {
             let mut byte = [0];
@@ -1079,8 +1038,8 @@ mod tests {
         let ring = ControlRing::new(memory, LAYOUT).unwrap();
         let (mut receiver, mut sender) = UnixStream::pair().unwrap();
 
-        send_memfd(&mut sender, ring.memory(), None).unwrap();
-        let mapped = receive_control_ring_memfd(&mut receiver, LAYOUT, None).unwrap();
+        send_memfd(&mut sender, ring.memory()).unwrap();
+        let mapped = receive_control_ring_memfd(&mut receiver, LAYOUT).unwrap();
         let mapped_ring = ControlRing::new(mapped, LAYOUT).unwrap();
         ring.memory().write(13, &[1, 2, 3]).unwrap();
         let mut bytes = [0; 3];
@@ -1207,7 +1166,7 @@ mod tests {
         let (mut receiver, mut sender) = UnixStream::pair().unwrap();
         sender.write_all(&[0]).unwrap();
         assert_eq!(
-            receive_memfd(&mut receiver, length, None)
+            receive_memfd(&mut receiver, length)
                 .err()
                 .expect("missing descriptor must be rejected")
                 .kind(),
@@ -1218,7 +1177,7 @@ mod tests {
         let (mut receiver, mut sender) = UnixStream::pair().unwrap();
         send_test_fds(&mut sender, &[memory.fd.as_fd(), memory.fd.as_fd()]);
         assert_eq!(
-            receive_memfd(&mut receiver, length, None)
+            receive_memfd(&mut receiver, length)
                 .err()
                 .expect("multiple descriptors must be rejected")
                 .kind(),
@@ -1229,7 +1188,7 @@ mod tests {
         let fd = memory.fd.as_fd();
         send_test_fds(&mut sender, &[fd, fd, fd, fd, fd]);
         assert_eq!(
-            receive_memfd(&mut receiver, length, None)
+            receive_memfd(&mut receiver, length)
                 .err()
                 .expect("truncated descriptors must be rejected")
                 .kind(),
@@ -1238,41 +1197,17 @@ mod tests {
     }
 
     #[test]
-    fn reports_eof_and_expired_deadline() {
+    fn reports_eof() {
         let length = 8;
         let (mut receiver, sender) = UnixStream::pair().unwrap();
         drop(sender);
         assert_eq!(
-            receive_memfd(&mut receiver, length, None)
+            receive_memfd(&mut receiver, length)
                 .err()
                 .expect("setup EOF must be reported")
                 .kind(),
             ErrorKind::UnexpectedEof
         );
-
-        let (mut receiver, _sender) = UnixStream::pair().unwrap();
-        let previous_timeout = Some(Duration::from_secs(2));
-        receiver.set_read_timeout(previous_timeout).unwrap();
-        let expired = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
-        assert_eq!(
-            receive_memfd(&mut receiver, length, Some(expired))
-                .err()
-                .expect("expired setup deadline must be rejected")
-                .kind(),
-            ErrorKind::TimedOut
-        );
-        assert_eq!(receiver.read_timeout().unwrap(), previous_timeout);
-
-        let memory = MemfdSharedMemory::create(length).unwrap();
-        let (_receiver, mut sender) = UnixStream::pair().unwrap();
-        sender.set_write_timeout(previous_timeout).unwrap();
-        assert_eq!(
-            send_memfd(&mut sender, &memory, Some(expired))
-                .expect_err("expired send deadline must be rejected")
-                .kind(),
-            ErrorKind::TimedOut
-        );
-        assert_eq!(sender.write_timeout().unwrap(), previous_timeout);
     }
 
     #[test]
@@ -1311,36 +1246,28 @@ mod tests {
         let (mut receiver, mut sender) = UnixStream::pair().unwrap();
         sender.write_all(&[1]).unwrap();
         assert_eq!(
-            receive_process_image(&mut receiver, None)
-                .unwrap_err()
-                .kind(),
+            receive_process_image(&mut receiver).unwrap_err().kind(),
             ErrorKind::InvalidData
         );
 
         let (mut receiver, mut sender) = UnixStream::pair().unwrap();
         sender.write_all(&[2]).unwrap();
         assert_eq!(
-            receive_process_image(&mut receiver, None)
-                .unwrap_err()
-                .kind(),
+            receive_process_image(&mut receiver).unwrap_err().kind(),
             ErrorKind::InvalidData
         );
 
         let (mut receiver, mut sender) = UnixStream::pair().unwrap();
         send_test_fds(&mut sender, &[image.fd.as_fd()]);
         assert_eq!(
-            receive_process_image(&mut receiver, None)
-                .unwrap_err()
-                .kind(),
+            receive_process_image(&mut receiver).unwrap_err().kind(),
             ErrorKind::InvalidData
         );
 
         let (mut receiver, mut sender) = UnixStream::pair().unwrap();
-        send_frame(&mut sender, Some(image.fd.as_fd()), None).unwrap();
+        send_frame(&mut sender, Some(image.fd.as_fd())).unwrap();
         assert_eq!(
-            receive_process_image(&mut receiver, None)
-                .unwrap_err()
-                .kind(),
+            receive_process_image(&mut receiver).unwrap_err().kind(),
             ErrorKind::InvalidData
         );
     }

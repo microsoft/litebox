@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use clap::Parser;
 use litebox_broker_core::fs::FileService;
@@ -63,7 +63,6 @@ mod linux;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod windows;
 
-const SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -750,19 +749,11 @@ fn destination_rules(allowed_destinations: &[AllowedDestination]) -> Vec<Destina
 }
 
 fn accept_runner_channel<Channel>(
-    deadline: Instant,
     channel_name: &'static str,
     mut runner_status: impl FnMut() -> IoResult<Option<String>>,
     mut try_accept: impl FnMut() -> IoResult<Channel>,
 ) -> IoResult<Channel> {
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(IoError::new(
-                ErrorKind::TimedOut,
-                format!("timed out waiting for runner {channel_name} channel"),
-            ));
-        }
         if let Some(status) = runner_status()? {
             return Err(IoError::new(
                 ErrorKind::BrokenPipe,
@@ -774,7 +765,7 @@ fn accept_runner_channel<Channel>(
             Err(error) if error.kind() == ErrorKind::WouldBlock => {}
             Err(error) => return Err(error),
         }
-        std::thread::sleep(remaining.min(ACCEPT_RETRY_DELAY));
+        std::thread::sleep(ACCEPT_RETRY_DELAY);
     }
 }
 

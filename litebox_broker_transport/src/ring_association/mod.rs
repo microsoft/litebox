@@ -34,12 +34,12 @@ use crate::control_ring::ControlRingError;
 /// The setup stream of a broker association, which activation retains for
 /// liveness and fail-closed teardown once the control ring carries traffic.
 pub trait AssociationStream: Send + Sync {
-    /// Reads one setup frame, bounded by the setup deadline.
+    /// Reads one setup frame.
     ///
     /// Returns `Ok(None)` when the peer closed cleanly on a frame boundary.
     fn read_frame(&mut self) -> Result<Option<Vec<u8>>, Error>;
 
-    /// Writes one setup frame, bounded by the setup deadline.
+    /// Writes one setup frame.
     fn write_frame(&mut self, frame: &[u8]) -> Result<(), Error>;
 
     /// Blocks until the stream ends.

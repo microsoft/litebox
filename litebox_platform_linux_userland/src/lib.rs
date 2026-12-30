@@ -423,17 +423,6 @@ impl LinuxUserland {
         if let Some(stream_fd) = native_fork_stream_fd {
             // The clone's descriptor-specific rules are confined to its control socket.
             let stream = as_arg(stream_fd);
-            let socket_timeouts = [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO]
-                .into_iter()
-                .map(|option| {
-                    SeccompRule::new(vec![
-                        arg_eq(0, stream),
-                        arg_eq(1, as_arg(libc::SOL_SOCKET)),
-                        arg_eq(2, as_arg(option)),
-                    ])
-                    .unwrap()
-                })
-                .collect::<Vec<_>>();
 
             rules.extend([
                 // Parent: the clone, and cleanup of a clone the broker did not adopt.
@@ -465,8 +454,6 @@ impl LinuxUserland {
                     libc::SYS_recvmsg,
                     vec![SeccompRule::new(vec![arg_eq(0, stream)]).unwrap()],
                 ),
-                (libc::SYS_getsockopt, socket_timeouts.clone()),
-                (libc::SYS_setsockopt, socket_timeouts),
                 // Duplicates the process's own descriptors to the lowest free number at or above
                 // `stream_fd`: the clone moves its socket there once the descriptors above the
                 // standard streams are closed, and the transport duplicates the socket into its

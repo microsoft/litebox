@@ -5,11 +5,11 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::io::{Error as IoError, ErrorKind, Result as IoResult};
+use std::io::{Error as IoError, ErrorKind, Result as IoResult, Write as _};
 use std::process::ExitStatus;
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Instant;
+use std::time::Duration;
 
 use litebox_broker_core::fs::FileService;
 use litebox_broker_core::job::Job;
@@ -116,31 +116,32 @@ impl ProcessLifecycleNotifier {
         self.changed.notify_all();
     }
 
-    fn wait_for_start(
-        &self,
-        process: &BrokerProcess,
-        deadline: Instant,
-    ) -> Result<(), BrokerError> {
-        let mut state = self.state.lock().expect("process lifecycle mutex poisoned");
-        loop {
-            if let Some(result) = process.startup_result() {
-                return result;
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                drop(state);
-                return process.fail_start(BrokerError::PeerClosed, true, true);
-            }
-            let (next_state, wait_result) = self
-                .changed
-                .wait_timeout(state, remaining)
-                .expect("process lifecycle mutex poisoned");
-            state = next_state;
-            if wait_result.timed_out() {
-                drop(state);
-                return process.fail_start(BrokerError::PeerClosed, true, true);
-            }
+    fn wait_for_start(&self, process: &BrokerProcess) -> Result<(), BrokerError> {
+        const STARTUP_WARNING_DELAY: Duration = Duration::from_secs(5);
+        let state = self.state.lock().expect("process lifecycle mutex poisoned");
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, STARTUP_WARNING_DELAY, |()| {
+                process.startup_result().is_none()
+            })
+            .expect("process lifecycle mutex poisoned");
+        if let Some(result) = process.startup_result() {
+            return result;
         }
+        drop(state);
+        // Write to stderr directly: the broker CLI does not initialize a logger, so a
+        // litebox_util_log warning would be dropped.
+        let _ = writeln!(
+            std::io::stderr(),
+            "warning: runner for process {} is still starting",
+            process.id().0
+        );
+        let state = self.state.lock().expect("process lifecycle mutex poisoned");
+        let _state = self
+            .changed
+            .wait_while(state, |()| process.startup_result().is_none())
+            .expect("process lifecycle mutex poisoned");
+        process.startup_result().expect("startup result is set")
     }
 
     fn wait_for_drain(&self, job: &Job) {
@@ -254,7 +255,6 @@ impl UserlandProcessLauncher {
             .expect("runner registry mutex poisoned")
             .by_process
             .insert(key, Arc::downgrade(&instance.runner_process()));
-        let setup_deadline = instance.setup_deadline();
         let launcher = Arc::clone(&self);
         let completion_process = Arc::clone(&process);
         let thread = std::thread::Builder::new()
@@ -303,7 +303,7 @@ impl UserlandProcessLauncher {
         }
         drop(thread);
 
-        self.lifecycle.wait_for_start(&process, setup_deadline)
+        self.lifecycle.wait_for_start(&process)
     }
 
     fn runner_finished(
@@ -355,7 +355,7 @@ impl ProcessLauncher for UserlandProcessLauncher {
             litebox_util_log::warn!("rejected native fork runner: {error}");
             clone_adoption_error(&error)
         };
-        let adoption = RunnerInstance::authenticate_clone(runner_descriptor, connection)
+        let adoption = RunnerInstance::authenticate_clone(&process, runner_descriptor, connection)
             .map_err(rejected)
             .and_then(|clone| {
                 let mut runners = self.runners.lock().expect("runner registry mutex poisoned");
