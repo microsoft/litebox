@@ -118,10 +118,11 @@ pub(super) struct CodeRewriter {
 }
 
 impl CodeRewriter {
-    /// AArch64 does not skip segments without code.
-    #[expect(clippy::unused_self, reason = "shared interface with x86-64")]
+    /// Whether the segment is known to hold no code, so that it needs no rewriting.
     pub(super) fn has_no_code(&self) -> bool {
-        false
+        self.ranges
+            .as_ref()
+            .is_some_and(|ranges| ranges.executable().is_empty())
     }
 
     /// Patches `code` and returns the trampoline stubs plus addresses that
@@ -177,7 +178,8 @@ impl CodeRewriter {
 }
 
 impl<Platform: ShimPlatform> Task<Platform> {
-    /// Returns the rewriter of the `len` bytes of code at `code`, mapped from `file_offset`.
+    /// Returns the rewriter of the known code ranges mapped in the `len` bytes at `code`, or of
+    /// all of them if the file could not be pre-scanned.
     ///
     /// The word right before `code`, if readable now, is passed to the rewriter, so that an x18
     /// site at the start that a `MOVPRFX` there prefixes is trapped. A `MOVPRFX` mapped there
@@ -185,17 +187,16 @@ impl<Platform: ShimPlatform> Task<Platform> {
     pub(super) fn code_rewriter(
         state: &ElfPatchState,
         code: UserPtrMut<u8>,
-        file_offset: Option<usize>,
         len: usize,
     ) -> CodeRewriter {
-        // TODO: Find the ranges through `state.file_mappings`, as x86-64 does, so that `mprotect`
-        // does not scan data as code, and remove `file_offset`.
-        let ranges = file_offset.and_then(|file_offset| {
-            state
-                .arch
-                .code_metadata
-                .as_ref()
-                .and_then(|metadata| metadata.ranges_for_mapping(file_offset as u64, len).ok())
+        let ranges = state.arch.code_metadata.as_ref().and_then(|metadata| {
+            let mut ranges = CodeScanRanges::default();
+            for (position, file) in state.mapped_file_ranges(code.as_usize()..code.as_usize() + len)
+            {
+                let mapped = metadata.ranges_for_mapping(file.start as u64, file.len());
+                ranges.append_at(position, &mapped.ok()?);
+            }
+            Some(ranges)
         });
         let preceding_word = code
             .as_usize()

@@ -59,13 +59,20 @@ pub(crate) struct ScanSections<'a> {
 }
 
 /// Mapping-relative ranges used by AArch64 patch-site scanning.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CodeScanRanges {
     pub(crate) executable: Vec<Range<usize>>,
     pub(crate) identified: Vec<Range<usize>>,
 }
 
 impl CodeScanRanges {
+    /// Appends the ranges of another mapping, which starts `position` bytes into this one.
+    pub fn append_at(&mut self, position: usize, other: &Self) {
+        let shifted = |range: &Range<usize>| range.start + position..range.end + position;
+        self.executable.extend(other.executable.iter().map(shifted));
+        self.identified.extend(other.identified.iter().map(shifted));
+    }
+
     /// Mapping-relative executable ranges.
     pub fn executable(&self) -> &[Range<usize>] {
         &self.executable

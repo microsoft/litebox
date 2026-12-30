@@ -173,6 +173,27 @@ pub(crate) struct ElfPatchState {
     patched_ranges: BTreeSet<(usize, usize)>,
 }
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+impl ElfPatchState {
+    /// Returns the file ranges mapped at `addresses`, each with the position where it starts,
+    /// relative to `addresses.start`.
+    fn mapped_file_ranges(
+        &self,
+        addresses: Range<usize>,
+    ) -> impl Iterator<Item = (usize, Range<usize>)> {
+        self.file_mappings
+            .overlapping(addresses.clone())
+            .map(move |(mapping, &base)| {
+                let start = mapping.start.max(addresses.start);
+                let end = mapping.end.min(addresses.end);
+                (
+                    start - addresses.start,
+                    start.wrapping_sub(base)..end.wrapping_sub(base),
+                )
+            })
+    }
+}
+
 /// The ELF loader owns private opens; guest mappings address their descriptor table.
 pub(crate) enum MappedFile<'a, Platform: ShimPlatform> {
     Private(&'a litebox::fs::File<Platform>),
@@ -579,7 +600,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 key,
                 Some(file),
                 pending.syscall_entry,
-                Some(pending.offset),
                 &restore_protections,
             )
             .map_err(|_| Errno::ENOMEM)?;
@@ -711,7 +731,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 fd,
                 None,
                 syscall_entry,
-                None,
                 &restore_protections,
             )?;
         }
@@ -1197,7 +1216,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// binary's trampoline cannot be set up, the segment or trampoline cannot be
     /// made writable (e.g. part of it is unmapped), or the caller-selected code
     /// permissions cannot be restored.
-    #[allow(clippy::too_many_arguments)]
     fn maybe_patch_exec_segment(
         &self,
         mapped_addr: UserPtrMut<u8>,
@@ -1205,7 +1223,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
         fd: ObjectHandle,
         file: Option<&MappedFile<'_, Platform>>,
         syscall_entry: usize,
-        file_offset: Option<usize>,
         restore_protections: &[ProtectionRange],
     ) -> Result<(), Errno> {
         let (trampoline, guest_fd) = {
@@ -1265,7 +1282,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 mapped_addr,
                 len,
                 syscall_entry,
-                file_offset,
                 restore_protections,
                 &mut ended,
             )
@@ -1282,18 +1298,16 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// Returns an error, without rewriting anything, if the segment or the
     /// trampoline cannot be made writable (e.g. part of it is unmapped), or if
     /// the caller-selected code permissions cannot be restored.
-    #[allow(clippy::too_many_arguments)]
     fn patch_with_runtime_trampoline(
         &self,
         state: &mut ElfPatchState,
         mapped_addr: UserPtrMut<u8>,
         len: usize,
         syscall_entry: usize,
-        file_offset: Option<usize>,
         restore_protections: &[ProtectionRange],
         ended: &mut Vec<SegmentId>,
     ) -> Result<(), Errno> {
-        let rewriter = Self::code_rewriter(state, mapped_addr, file_offset, len);
+        let rewriter = Self::code_rewriter(state, mapped_addr, len);
         if rewriter.has_no_code() {
             // An executable load can also contain pages of pure ELF metadata.
             return Ok(());
@@ -2637,24 +2651,34 @@ mod tests {
         task.sys_close(fd).unwrap();
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn remapped_code_is_found_at_its_new_file_offset() {
+        #[cfg(target_arch = "x86_64")]
+        const SYSCALL: [u8; 2] = [0x0f, 0x05];
+        #[cfg(target_arch = "aarch64")]
+        const SYSCALL: [u8; 4] = 0xd400_0001_u32.to_le_bytes(); // svc #0
+
         let task = init_platform();
         let mut elf = dyn_elf_with_load_size(3 * PAGE_SIZE);
         elf.resize(3 * PAGE_SIZE, 0);
         elf[96..104].copy_from_slice(&(3 * PAGE_SIZE as u64).to_le_bytes()); // p_filesz
         elf[40..48].copy_from_slice(&128u64.to_le_bytes()); // e_shoff
         elf[58..60].copy_from_slice(&64u16.to_le_bytes());
-        elf[60..62].copy_from_slice(&2u16.to_le_bytes());
+        elf[60..62].copy_from_slice(&3u16.to_le_bytes());
+        elf[62..64].copy_from_slice(&2u16.to_le_bytes()); // e_shstrndx
         elf[196..200].copy_from_slice(&object::elf::SHT_PROGBITS.to_le_bytes());
         let flags = u64::from(object::elf::SHF_ALLOC | object::elf::SHF_EXECINSTR);
         elf[200..208].copy_from_slice(&flags.to_le_bytes());
         elf[216..224].copy_from_slice(&(2 * PAGE_SIZE as u64 + 256).to_le_bytes());
         elf[224..232].copy_from_slice(&48u64.to_le_bytes());
-        elf[256..].fill(0x90);
+        // The section names are one empty string: a zero byte of e_ident.
+        elf[260..264].copy_from_slice(&object::elf::SHT_STRTAB.to_le_bytes());
+        elf[280..288].copy_from_slice(&9u64.to_le_bytes());
+        elf[288..296].copy_from_slice(&1u64.to_le_bytes());
+        elf[320..].fill(0x90);
         for site in [128, 272] {
-            elf[2 * PAGE_SIZE + site..][..2].copy_from_slice(&[0x0f, 0x05]);
+            elf[2 * PAGE_SIZE + site..][..SYSCALL.len()].copy_from_slice(&SYSCALL);
         }
         let fd = open_test_file(&task, "/remapped-code", &elf);
         let key = elf_patch_key(&task, fd);
@@ -2689,8 +2713,8 @@ mod tests {
             let mapped = UserPtrMut::<u8>::from_usize(code)
                 .to_owned_slice::<Platform>(PAGE_SIZE)
                 .unwrap();
-            assert_eq!(&mapped[128..130], &[0x0f, 0x05], "data was patched");
-            assert_ne!(&mapped[272..274], &[0x0f, 0x05], "code was not patched");
+            assert!(mapped[128..].starts_with(&SYSCALL), "data was patched");
+            assert!(!mapped[272..].starts_with(&SYSCALL), "code was not patched");
             task.sys_munmap(address, 2 * PAGE_SIZE).unwrap();
         }
         task.sys_close(fd).unwrap();
