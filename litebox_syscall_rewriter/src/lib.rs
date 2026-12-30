@@ -1872,8 +1872,8 @@ fn rel32_bytes(target: u64, base: u64, context: &'static str) -> Result<[u8; 4]>
 ///
 /// `(trampoline_stubs, unredirected_addrs)`, both empty if `code` has no
 /// patchable instructions. The caller must copy the stubs to
-/// `trampoline_write_vaddr`. On x86-64 the addresses were left native; on
-/// AArch64 they were overwritten with `BRK`.
+/// `trampoline_write_vaddr`. The addresses were overwritten with traps:
+/// `ICEBP; HLT` on x86-64 and `BRK` on AArch64.
 ///
 /// # Caller obligations on AArch64
 ///
@@ -2912,6 +2912,36 @@ mod tests {
 
     #[cfg(target_arch = "x86_64")]
     #[test]
+    fn branches_from_later_ranges_limit_patch_windows() {
+        #[rustfmt::skip]
+        let original = [
+            0x90, 0x90, 0x90, // 0x1000: nop; nop; nop
+            0x0f, 0x05,       // 0x1003: syscall
+            0x48, 0x89, 0xc7, // 0x1005: mov rdi, rax
+            0xc3,             // 0x1008: ret
+            0x0f, 0x05,       // 0x1009: data
+            0xeb, 0xf5,       // 0x100b: jmp 0x1002
+        ];
+        let mut code = original;
+        let (_, trapped) = patch_x86_64_code_segment_with_ranges(
+            &mut code,
+            CODE_BASE,
+            &[0..9, 11..13],
+            TRAMPOLINE_BASE,
+            0x20_0000,
+        )
+        .unwrap();
+        assert!(trapped.is_empty(), "{trapped:#x?}");
+        // The jump must still land on an instruction, so the patch cannot cover the NOPs.
+        assert_eq!(code[..3], original[..3]);
+        let patch = decode_at(&code, CODE_BASE, 0x1003);
+        assert_eq!(patch.code(), iced_x86::Code::Jmp_rel32_64);
+        assert_eq!(patch.near_branch_target(), TRAMPOLINE_BASE);
+        assert_eq!(code[8..], original[8..]);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
     fn overlapping_code_ranges_are_rejected() {
         let original = [0xb8, 0x27, 0, 0, 0, 0x0f, 0x05, 0xc3];
         for ranges in [[0..6, 5..8], [5..8, 0..5]] {
@@ -2932,6 +2962,11 @@ mod tests {
     fn instruction_crossing_a_decode_chunk_is_decoded_once() {
         let mov = TARGET_DECODE_CHUNK_LEN - 1;
         let mut code = vec![0x90; TARGET_DECODE_CHUNK_LEN + 16];
+        // Mostly fill the chunk with a long instruction, `movabs rax, 0`, to decode fewer of them.
+        code[..mov]
+            .as_chunks_mut()
+            .0
+            .fill([0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0]);
         // The immediate, which starts the next chunk, looks like a syscall.
         code[mov..mov + 5].copy_from_slice(&[0xb8, 0x0f, 0x05, 0, 0]);
         code[mov + 5..mov + 7].copy_from_slice(&[0x0f, 0x05]);

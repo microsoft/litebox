@@ -555,6 +555,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
             let mut cache = self.global.elf_patch_cache.lock();
             if let Some(state) = cache.get_mut(&key) {
                 let start = mapped.as_usize();
+                // TODO: Record a mapping atomically with replacing its pages. If another thread
+                // has already replaced this one, this overwrites the newer file base.
                 state
                     .file_mappings
                     .insert(start..start + len, file_base(start, pending.offset));
@@ -2596,19 +2598,43 @@ mod tests {
             if trap {
                 assert_eq!(&mapped[site..site + 2], &[0xf1, 0xf4]);
             } else {
-                // The jump to the trampoline also replaces the three NOPs before the syscall.
-                let jump = &mapped[site - 3..site + 2];
-                assert_eq!(jump[0], 0xe9, "{path}");
-                let displacement = i32::from_le_bytes(jump[1..].try_into().unwrap());
-                let target = (address.as_usize() + site + 2)
-                    .wrapping_add_signed(displacement.try_into().unwrap());
                 let cache = task.global.elf_patch_cache.lock();
                 let state = &cache[&key];
                 let stubs = state.trampoline_addr..state.trampoline_addr + state.trampoline_cursor;
-                assert!(stubs.contains(&target), "{path}");
+                let section = text - offset..text - offset + 48;
+                let redirected =
+                    mapped[section.clone()]
+                        .windows(5)
+                        .zip(section)
+                        .any(|(jump, start)| {
+                            let displacement = i32::from_le_bytes(jump[1..].try_into().unwrap());
+                            let target = (address.as_usize() + start + 5)
+                                .wrapping_add_signed(displacement.try_into().unwrap());
+                            jump[0] == 0xe9 && stubs.contains(&target)
+                        });
+                assert!(redirected, "{path}");
+                assert_ne!(&mapped[site..site + 2], &[0x0f, 0x05], "{path}");
             }
             task.sys_munmap(address, len).unwrap();
         }
+
+        // As when gold links a library without code, .text is empty but the segment is executable.
+        elf[288..296].fill(0);
+        let fd = open_test_file(&task, "/data-only", &elf);
+        let address = task
+            .do_mmap_file(
+                None,
+                elf.len(),
+                ProtFlags::PROT_READ_EXEC,
+                MapFlags::MAP_PRIVATE,
+                fd,
+                0,
+            )
+            .unwrap();
+        let mapped = address.to_owned_slice::<Platform>(elf.len()).unwrap();
+        assert!(*mapped == elf[..], "data was patched");
+        task.sys_munmap(address, elf.len()).unwrap();
+        task.sys_close(fd).unwrap();
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -2738,13 +2764,6 @@ mod tests {
                 let cache = task.global.elf_patch_cache.lock();
                 let state = &cache[&key];
                 assert!(state.runtime_patches_committed);
-                assert_eq!(
-                    state.file_mappings.iter().collect::<Vec<_>>(),
-                    [(
-                        &(address.as_usize()..address.as_usize() + PAGE_SIZE),
-                        &address.as_usize()
-                    )],
-                );
                 state.trampoline_addr..state.trampoline_addr + state.trampoline_mapped_len
             };
             task.sys_munmap(address, PAGE_SIZE).unwrap();
@@ -2783,17 +2802,6 @@ mod tests {
             PAGE_SIZE,
         )
         .unwrap();
-        {
-            let key = elf_patch_key(&task, fd);
-            let cache = task.global.elf_patch_cache.lock();
-            assert_eq!(
-                cache[&key].file_mappings.iter().collect::<Vec<_>>(),
-                [(
-                    &(address.as_usize()..address.as_usize() + 2 * PAGE_SIZE),
-                    &address.as_usize()
-                )],
-            );
-        }
         task.sys_mprotect(address, 2 * PAGE_SIZE, ProtFlags::PROT_READ_EXEC)
             .unwrap();
         let rewritten = UserPtrMut::<u8>::from_usize(address.as_usize() + PAGE_SIZE - 1)

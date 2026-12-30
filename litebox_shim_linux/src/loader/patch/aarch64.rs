@@ -188,6 +188,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
         file_offset: Option<usize>,
         len: usize,
     ) -> CodeRewriter {
+        // TODO: Find the ranges through `state.file_mappings`, as x86-64 does, so that `mprotect`
+        // does not scan data as code, and remove `file_offset`.
         let ranges = file_offset.and_then(|file_offset| {
             state
                 .arch

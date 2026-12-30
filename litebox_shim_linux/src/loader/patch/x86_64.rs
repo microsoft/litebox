@@ -31,8 +31,8 @@ pub(super) const PRE_PATCHED_CALLBACK_SLOT: bool = true;
 
 #[derive(Default)]
 pub(super) struct ArchPatchState {
-    /// File offsets of executable sections. Empty means no usable section table.
-    text: Vec<Range<usize>>,
+    /// File offsets of the executable sections. `None` means no usable section table.
+    text: Option<Vec<Range<usize>>>,
 }
 
 impl ArchPatchState {
@@ -46,19 +46,16 @@ impl ArchPatchState {
 /// Match the offline rewriter's allocated text sections without reading an
 /// entire shared library just to discover its code boundaries.
 ///
-/// Fails with `ENOEXEC` if the section table is unusable, or with the error that
-/// kept it from being read.
+/// Returns `None` if the file has no usable section table, and fails if the table
+/// could not be read.
 fn read_text_sections<Platform: ShimPlatform>(
     file: &MappedFile<'_, Platform>,
     ehdr: &FileHeader64<LittleEndian>,
     file_size: u64,
-) -> Result<Vec<Range<usize>>, Errno> {
+) -> Result<Option<Vec<Range<usize>>>, Errno> {
     type Header = SectionHeader64<LittleEndian>;
     let offset: usize = ehdr.e_shoff.get(ENDIAN).trunc();
     let count = usize::from(ehdr.e_shnum.get(ENDIAN));
-    if offset == 0 && count == 0 {
-        return Ok(Vec::new());
-    }
     // Extended section counts are not supported. The ordinary u16 count
     // bounds the table allocation to at most 4 MiB.
     if ehdr.e_ident.class != ELFCLASS64
@@ -68,17 +65,18 @@ fn read_text_sections<Platform: ShimPlatform>(
         || count == 0
         || usize::from(ehdr.e_shentsize.get(ENDIAN)) != size_of::<Header>()
     {
-        return Err(Errno::ENOEXEC);
+        return Ok(None);
     }
     let size: usize = file_size.trunc();
     let bytes = count * size_of::<Header>();
     if bytes > size.saturating_sub(offset) {
-        return Err(Errno::ENOEXEC);
+        return Ok(None);
     }
     let mut table = u64::new_vec_zeroed(bytes / size_of::<u64>()).map_err(|_| Errno::ENOMEM)?;
     read_file_exact_at(file, table.as_mut_bytes(), offset)?;
-    let (headers, _) =
-        object::slice_from_bytes::<Header>(table.as_bytes(), count).map_err(|()| Errno::ENOEXEC)?;
+    let Ok((headers, _)) = object::slice_from_bytes::<Header>(table.as_bytes(), count) else {
+        return Ok(None);
+    };
     let mut text = Vec::new();
     let required = u64::from(SHF_ALLOC | SHF_EXECINSTR);
     for header in headers {
@@ -89,19 +87,19 @@ fn read_text_sections<Platform: ShimPlatform>(
             continue;
         }
         let start: usize = header.sh_offset.get(ENDIAN).trunc();
-        let end = start
+        let Some(end) = start
             .checked_add(header.sh_size.get(ENDIAN).trunc())
-            .ok_or(Errno::ENOEXEC)?;
-        if end > size {
-            return Err(Errno::ENOEXEC);
-        }
+            .filter(|&end| end <= size)
+        else {
+            return Ok(None);
+        };
         text.push(start..end);
     }
     text.sort_unstable_by_key(|section| section.start);
     if text.windows(2).any(|pair| pair[0].end > pair[1].start) {
-        return Err(Errno::ENOEXEC);
+        return Ok(None);
     }
-    Ok(text)
+    Ok(Some(text))
 }
 
 /// x86-64 does not track trampoline unmaps.
@@ -172,17 +170,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
         ehdr: &FileHeader64<LittleEndian>,
         file_size: u64,
     ) -> Result<(ArchPatchState, usize), super::ElfPatchInit> {
-        let text = match read_text_sections(file, ehdr, file_size) {
-            Ok(text) => text,
-            Err(Errno::ENOEXEC) => {
-                litebox_util_log::warn!(
-                    "unusable ELF section table; scanning entire executable mappings"
-                );
-                Vec::new()
-            }
-            // Scanning everything could corrupt data that a readable table would exclude.
-            Err(error) => return Err(super::ElfPatchInit::ReadFailed(error)),
-        };
+        // Scanning everything could corrupt data that a readable table would exclude.
+        let text =
+            read_text_sections(file, ehdr, file_size).map_err(super::ElfPatchInit::ReadFailed)?;
+        if text.is_none() {
+            litebox_util_log::warn!(
+                "no usable ELF section table; scanning entire executable mappings"
+            );
+        }
         Ok((ArchPatchState { text }, RUNTIME_TRAMPOLINE_SIZE))
     }
 
@@ -197,12 +192,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
         _file_offset: Option<usize>,
         len: usize,
     ) -> CodeRewriter {
-        let text = &state.arch.text;
-        if text.is_empty() {
+        let Some(text) = &state.arch.text else {
             return CodeRewriter {
                 ranges: core::iter::once(0..len).collect(),
             };
-        }
+        };
         let code = code.as_usize()..code.as_usize() + len;
         let mut ranges = Vec::new();
         for (mapping, &base) in state.file_mappings.overlapping(code.clone()) {
