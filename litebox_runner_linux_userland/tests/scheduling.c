@@ -146,6 +146,8 @@ static void test_affinity(char *self_path) {
     long size = syscall(SYS_sched_getaffinity, 0, sizeof(words), words);
     CHECK(size >= (long)sizeof(long) && size % sizeof(long) == 0);
     CHECK_ERRNO(syscall(SYS_sched_getaffinity, 0, 0, words), EINVAL);
+    // Linux counts bits in an unsigned int, so this byte length wraps to zero bits.
+    CHECK_ERRNO(syscall(SYS_sched_getaffinity, 0, 1UL << 29, words), EINVAL);
     CHECK_ERRNO(syscall(SYS_sched_getaffinity, 0, 1UL << 32, words), EINVAL);
     CHECK_ERRNO(syscall(SYS_sched_getaffinity, 0, size + 1, words), EINVAL);
     CHECK_ERRNO(syscall(SYS_sched_getaffinity, 0, size, NULL), EFAULT);

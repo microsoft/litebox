@@ -3769,24 +3769,26 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
     /// Whether a process or thread has the ID `pid`.
     fn has_process_or_thread(&self, pid: i32) -> Result<bool, Errno> {
-        if pid <= 0 {
-            return Ok(false);
-        }
-        if pid == self.pid || self.process().has_thread(pid) {
+        if pid > 0 && (pid == self.pid || self.process().has_thread(pid)) {
             return Ok(true);
         }
-        let exists = match self
-            .global
-            .litebox
-            .process_info(ProcessId(pid.cast_unsigned()))
-        {
-            Err(ProcessError::NoSuchProcess) => self.thread_owner(pid).map(drop),
-            result => result.map(drop),
+        Ok(self.broker_target_owner(pid)?.is_some())
+    }
+
+    /// Resolves a process or thread ID to its owning process in the broker.
+    fn broker_target_owner(&self, pid: i32) -> Result<Option<ProcessId>, Errno> {
+        if pid <= 0 {
+            return Ok(None);
+        }
+        let process = ProcessId(pid.cast_unsigned());
+        let owner = match self.global.litebox.process_info(process) {
+            Err(ProcessError::NoSuchProcess) => self.thread_owner(pid),
+            result => result.map(|_| process),
         };
-        match exists {
-            Ok(()) => Ok(true),
+        match owner {
+            Ok(owner) => Ok(Some(owner)),
             // Without a process service, no other process exists.
-            Err(ProcessError::NoSuchProcess | ProcessError::Unavailable) => Ok(false),
+            Err(ProcessError::NoSuchProcess | ProcessError::Unavailable) => Ok(None),
             Err(error) => Err(error.into()),
         }
     }
@@ -4071,8 +4073,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
         len: u32,
         mask: UserPtrMut<u8>,
     ) -> Result<usize, Errno> {
-        let len = len as usize;
-        if len < CPU_MASK_SIZE || !len.is_multiple_of(size_of::<usize>()) {
+        // Linux computes the bit count in the syscall's unsigned 32-bit length type.
+        if len.wrapping_mul(u8::BITS) < NR_CPUS || !(len as usize).is_multiple_of(CPU_MASK_SIZE) {
             return Err(Errno::EINVAL);
         }
         let pid = self.affinity_target_tid(pid)?;
@@ -4085,10 +4087,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 .lock()
                 .thread_affinity(pid)
                 .map(|mask| mask.load(Ordering::Relaxed));
-            match local {
-                Some(cpus) => cpus,
-                None if self.has_process_or_thread(pid)? => ALL_CPUS,
-                None => return Err(Errno::ESRCH),
+            if let Some(cpus) = local {
+                cpus
+            } else {
+                self.check_remote_affinity_target(pid)?;
+                ALL_CPUS
             }
         };
         mask.copy_from_slice::<Platform>(0, &(cpus as usize).to_ne_bytes())
@@ -4120,7 +4123,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
             let inner = self.process().inner.lock();
             let Some(affinity) = inner.thread_affinity(pid) else {
                 drop(inner);
-                return Err(self.unreachable_target_error(pid));
+                self.check_remote_affinity_target(pid)?;
+                return Err(Errno::EPERM);
             };
             affinity.store(cpus?, Ordering::Relaxed);
         } else if let Some(vfork) = self.vfork.borrow_mut().as_mut() {
@@ -4129,6 +4133,15 @@ impl<Platform: ShimPlatform> Task<Platform> {
             self.thread.set_cpu_affinity(cpus?);
         }
         Ok(())
+    }
+
+    /// After a local miss, only another process's threads qualify for the remote fallback.
+    /// A detached worker can still be registered with the broker until its exit completes.
+    fn check_remote_affinity_target(&self, tid: i32) -> Result<(), Errno> {
+        match self.broker_target_owner(tid)? {
+            Some(owner) if owner.0 != self.pid.cast_unsigned() => Ok(()),
+            _ => Err(Errno::ESRCH),
+        }
     }
 
     /// Returns zero for the caller, or a TID visible to it before looking in the parent's thread
@@ -5441,6 +5454,31 @@ mod tests {
             // The signal is pending though its notification has not arrived.
             assert!(task.pending_signal_set().contains(signal));
         });
+    }
+
+    #[test]
+    fn affinity_rejects_a_detached_worker_before_broker_exit() {
+        use litebox_common_linux::errno::Errno;
+
+        let (leader, worker, call_started, call_release) = tasks_with_blocking_calls(
+            |op| matches!(op, BrokerOperation::Thread(ThreadRequest::Exit(_))),
+            |_| {},
+        );
+        let tid = worker.tid();
+        let exiting = std::thread::spawn(move || drop(worker));
+        call_started
+            .recv_timeout(Duration::from_secs(30))
+            .expect("worker did not begin broker thread exit");
+
+        let mut output = [0; super::CPU_MASK_SIZE];
+        let input = 1usize.to_ne_bytes();
+        let len = u32::try_from(input.len()).unwrap();
+        let get = leader.sys_sched_getaffinity(tid, len, UserPtrMut::from_ptr(output.as_mut_ptr()));
+        let set = leader.sys_sched_setaffinity(tid, len, UserPtr::from_ptr(input.as_ptr()));
+
+        call_release.send(()).unwrap();
+        exiting.join().unwrap();
+        assert_eq!((get, set), (Err(Errno::ESRCH), Err(Errno::ESRCH)));
     }
 
     #[test]
