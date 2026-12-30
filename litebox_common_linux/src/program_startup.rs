@@ -21,7 +21,7 @@ use crate::{PtRegs, ResourceLimitValues, TASK_COMM_LEN};
 use litebox::arch::aarch64::vector::SveVectorLength;
 
 const HEADER_SIZE: usize = size_of::<u8>()
-    + size_of::<[u32; 11]>()
+    + size_of::<[u32; 12]>()
     + size_of::<[u64; 2]>()
     + size_of::<ResourceLimitValues>()
     + size_of::<u8>()
@@ -91,6 +91,8 @@ pub struct LinuxProgramStartup {
     pub resource_limits: ResourceLimitValues,
     /// Whether the thread calling `execve` has `no_new_privs` set, which the program keeps.
     pub no_new_privs: bool,
+    /// The CPU affinity mask of the thread calling `execve`, which the program keeps.
+    pub cpu_affinity: u32,
     /// Whether the thread calling `execve` has `PR_SVE_VL_INHERIT` set, which the program keeps.
     #[cfg(target_arch = "aarch64")]
     pub sve_vl_inherit: bool,
@@ -141,6 +143,8 @@ pub struct LinuxForkStartup {
     pub dumpable: bool,
     /// Whether the thread calling `fork` has `no_new_privs` set, which the child copies.
     pub no_new_privs: bool,
+    /// The CPU affinity mask of the thread calling `fork`, which the child copies.
+    pub cpu_affinity: u32,
     /// Command name.
     pub comm: [u8; TASK_COMM_LEN],
     /// Blocked signals.
@@ -239,6 +243,7 @@ impl LinuxProgramStartup {
         push_u32(&mut output, self.umask);
         output.extend_from_slice(self.resource_limits.as_bytes());
         output.push(u8::from(self.no_new_privs));
+        push_u32(&mut output, self.cpu_affinity);
         #[cfg(target_arch = "aarch64")]
         output.push(u8::from(self.sve_vl_inherit));
         push_u32(
@@ -303,6 +308,7 @@ impl LinuxProgramStartup {
         let umask = read_u32(&mut input)?;
         let resource_limits = read_value(&mut input)?;
         let no_new_privs = read_bool(&mut input)?;
+        let cpu_affinity = read_u32(&mut input)?;
         #[cfg(target_arch = "aarch64")]
         let sve_vl_inherit = read_bool(&mut input)?;
         let path_length = usize::try_from(read_u32(&mut input)?)
@@ -361,6 +367,7 @@ impl LinuxProgramStartup {
             umask,
             resource_limits,
             no_new_privs,
+            cpu_affinity,
             #[cfg(target_arch = "aarch64")]
             sve_vl_inherit,
             path,
@@ -410,6 +417,7 @@ impl LinuxForkStartup {
         output.extend_from_slice(self.resource_limits.as_bytes());
         output.push(u8::from(self.dumpable));
         output.push(u8::from(self.no_new_privs));
+        push_u32(&mut output, self.cpu_affinity);
         push_u32(
             &mut output,
             u32::try_from(self.regions.len()).map_err(|_| LinuxProgramStartupError::TooLarge)?,
@@ -467,6 +475,7 @@ impl LinuxForkStartup {
         let resource_limits = read_value(&mut input)?;
         let dumpable = read_bool(&mut input)?;
         let no_new_privs = read_bool(&mut input)?;
+        let cpu_affinity = read_u32(&mut input)?;
         let region_count = usize::try_from(read_u32(&mut input)?)
             .map_err(|_| LinuxProgramStartupError::Malformed)?;
         if region_count > input.len() / FORK_REGION_SIZE {
@@ -495,6 +504,7 @@ impl LinuxForkStartup {
             resource_limits,
             dumpable,
             no_new_privs,
+            cpu_affinity,
             comm,
             blocked_signals,
             signal_actions,
@@ -792,6 +802,7 @@ mod tests {
             umask: 0o022,
             resource_limits: resource_limits(),
             no_new_privs: false,
+            cpu_affinity: 1,
             #[cfg(target_arch = "aarch64")]
             sve_vl_inherit: false,
             path: "/child".into(),
@@ -861,6 +872,7 @@ mod tests {
             umask: 0o027,
             resource_limits: resource_limits(),
             no_new_privs: true,
+            cpu_affinity: 1,
             #[cfg(target_arch = "aarch64")]
             sve_vl_inherit: true,
             path: "/bin/child".into(),
@@ -891,6 +903,7 @@ mod tests {
             umask: 0o022,
             resource_limits: resource_limits(),
             no_new_privs: false,
+            cpu_affinity: 1,
             #[cfg(target_arch = "aarch64")]
             sve_vl_inherit: false,
             path: "/child".into(),
@@ -967,6 +980,7 @@ mod tests {
             resource_limits: resource_limits(),
             dumpable: false,
             no_new_privs: true,
+            cpu_affinity: 1,
             comm: *b"python3\0\0\0\0\0\0\0\0\0",
             blocked_signals: SigSet::empty().with(Signal::SIGUSR1),
             signal_actions,
@@ -1013,6 +1027,7 @@ mod tests {
         assert!(decoded.signal_actions[0].mask.contains(Signal::SIGUSR2));
         assert_eq!(decoded.resource_limits, startup.resource_limits);
         assert!(!decoded.dumpable && decoded.no_new_privs);
+        assert_eq!(decoded.cpu_affinity, 1);
         #[cfg(target_arch = "aarch64")]
         {
             assert_eq!(decoded.vector_state, startup.vector_state);

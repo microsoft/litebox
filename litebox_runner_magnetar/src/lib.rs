@@ -197,6 +197,7 @@ fn run(
         umask: None,
         resource_limits: None,
         no_new_privs: false,
+        cpu_affinity: None,
         execfn: None,
     };
     let program = shim

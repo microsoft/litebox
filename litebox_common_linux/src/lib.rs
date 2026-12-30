@@ -2157,6 +2157,8 @@ pub struct TaskParams {
     pub resource_limits: Option<ResourceLimitValues>,
     /// Whether the initial thread starts with `no_new_privs` set, as kept across `execve`.
     pub no_new_privs: bool,
+    /// The initial thread's CPU affinity mask, as kept across `execve`, or `None` for all CPUs.
+    pub cpu_affinity: Option<u32>,
     /// Whether the initial thread starts with `PR_SVE_VL_INHERIT` set, as kept across `execve`.
     #[cfg(target_arch = "aarch64")]
     pub sve_vl_inherit: bool,
@@ -3886,9 +3888,14 @@ pub enum SyscallRequest {
         count: usize,
     },
     SchedGetAffinity {
-        pid: Option<i32>,
-        len: usize,
+        pid: i32,
+        len: u32,
         mask: UserPtrMut<u8>,
+    },
+    SchedSetAffinity {
+        pid: i32,
+        len: u32,
+        mask: UserPtr<u8>,
     },
     SchedGetParam {
         pid: i32,
@@ -4713,14 +4720,8 @@ impl SyscallRequest {
             Sysno::sysinfo => sys_req!(Sysinfo { buf:* }),
             Sysno::capget => sys_req!(CapGet { header:*,data:* }),
             Sysno::getdents64 => sys_req!(GetDirent64 { fd,dirp:*,count }),
-            Sysno::sched_getaffinity => {
-                let pid = ctx.sys_req_arg(0);
-                SyscallRequest::SchedGetAffinity {
-                    pid: if pid == 0 { None } else { Some(pid) },
-                    len: ctx.sys_req_arg(1),
-                    mask: ctx.sys_req_ptr(2),
-                }
-            }
+            Sysno::sched_getaffinity => sys_req!(SchedGetAffinity { pid, len, mask:* }),
+            Sysno::sched_setaffinity => sys_req!(SchedSetAffinity { pid, len, mask:* }),
             Sysno::sched_getparam => sys_req!(SchedGetParam { pid, param:* }),
             Sysno::sched_getscheduler => sys_req!(SchedGetScheduler { pid }),
             Sysno::sched_yield => SyscallRequest::SchedYield,
