@@ -278,6 +278,29 @@ int main(int argc, char **argv) {
         printf("%.*s", (int)size, content);
         return 0;
     }
+    // The test connects outbound first, then inbound, and expects each original destination back.
+    if (strcmp(mode, "intercept") == 0) {
+        int listeners[2];
+        for (int i = 0; i < 2; i++) {
+            struct sockaddr_in addr = endpoint(i ? "0.0.0.0:15006" : "127.0.0.1:15001");
+            listeners[i] = socket(AF_INET, SOCK_STREAM, 0);
+            if (bind(listeners[i], (struct sockaddr *)&addr, sizeof addr) || listen(listeners[i], 1))
+                return 61;
+        }
+        dprintf(1, "listening\n");
+        for (int i = 0; i < 2; i++) {
+            int client = accept(listeners[i], NULL, NULL);
+            struct sockaddr_in dst;
+            socklen_t size = sizeof dst;
+            if (client < 0 || getsockopt(client, SOL_IP, 80 /* SO_ORIGINAL_DST */, &dst, &size))
+                return 62;
+            char ping[4];
+            if (!i && recv(client, ping, sizeof ping, MSG_WAITALL) != sizeof ping) return 63;
+            dprintf(client, "%s:%d", inet_ntoa(dst.sin_addr), ntohs(dst.sin_port));
+            close(client);
+        }
+        return 0;
+    }
     // Listens on port 80, accepts one client, prints the accepted socket's local address, and
     // sends the client "hello".
     if (strcmp(mode, "serve") == 0) {

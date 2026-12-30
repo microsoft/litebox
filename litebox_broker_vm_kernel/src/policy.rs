@@ -13,13 +13,12 @@ use litebox_broker_core::{
     SocketPolicyError,
 };
 use litebox_broker_protocol::socket::{Ipv4Address, Port};
-use litebox_broker_smoltcp::{Publishing, Served};
+use litebox_broker_smoltcp::{InboundInterception, Publishing, Served};
 
 /// Why [`parse`] rejected a `policy`.
 #[derive(Debug)]
 pub enum PolicyError {
-    /// Line `line` (from 1) is not `egress`, `publish` or `ingress`, `tcp` or
-    /// `udp`, and a value.
+    /// Line `line` (from 1) is not a valid policy rule.
     Line { line: usize },
     /// The value on line `line`, `value`, is not its rule's `form`.
     Value {
@@ -38,10 +37,7 @@ pub enum PolicyError {
 impl fmt::Display for PolicyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Line { line } => write!(
-                f,
-                "line {line} is not `egress`, `publish` or `ingress`, `tcp` or `udp`, and a value"
-            ),
+            Self::Line { line } => write!(f, "invalid network policy rule on line {line}"),
             Self::Value {
                 line,
                 value,
@@ -60,6 +56,8 @@ impl core::error::Error for PolicyError {}
 pub struct Policy {
     /// The guest network, and the `egress` destinations.
     pub sockets: SocketPolicy,
+    /// The outbound TCP proxy's loopback port, if configured.
+    pub outbound_interception: Option<u16>,
     /// The `publish` ports, and their `ingress` sources.
     pub publishing: Publishing,
 }
@@ -69,6 +67,7 @@ impl Default for Policy {
     fn default() -> Self {
         Self {
             sockets: SocketPolicy::guest_network(),
+            outbound_interception: None,
             publishing: Publishing::default(),
         }
     }
@@ -82,6 +81,7 @@ impl Default for Policy {
 pub fn parse(policy: &[u8]) -> Result<Policy, PolicyError> {
     let (mut tcp, mut udp) = (Vec::new(), Vec::new());
     let mut publishing = Publishing::default();
+    let mut outbound = None;
     for (index, text) in policy.split(|&byte| byte == b'\n').enumerate() {
         let line = index + 1;
         if text.is_empty() {
@@ -95,11 +95,6 @@ pub fn parse(policy: &[u8]) -> Result<Policy, PolicyError> {
         else {
             return Err(PolicyError::Line { line });
         };
-        let tcp_rule = match protocol {
-            "tcp" => true,
-            "udp" => false,
-            _ => return Err(PolicyError::Line { line }),
-        };
         let invalid = |form| {
             move |reason| PolicyError::Value {
                 line,
@@ -107,6 +102,31 @@ pub fn parse(policy: &[u8]) -> Result<Policy, PolicyError> {
                 form,
                 reason,
             }
+        };
+        if kind == "intercept" {
+            let port = parse_port(value).map_err(invalid("PORT"))?;
+            match protocol {
+                "outbound" if outbound.is_none() => outbound = Some(port),
+                "inbound" if publishing.inbound_interception.is_none() => {
+                    publishing.inbound_interception = Some(InboundInterception {
+                        port,
+                        excluded_ports: Vec::new(),
+                    });
+                }
+                "exclude" => publishing
+                    .inbound_interception
+                    .as_mut()
+                    .ok_or(PolicyError::Line { line })?
+                    .excluded_ports
+                    .push(port),
+                _ => return Err(PolicyError::Line { line }),
+            }
+            continue;
+        }
+        let tcp_rule = match protocol {
+            "tcp" => true,
+            "udp" => false,
+            _ => return Err(PolicyError::Line { line }),
         };
         match kind {
             "egress" => {
@@ -153,6 +173,7 @@ pub fn parse(policy: &[u8]) -> Result<Policy, PolicyError> {
         })?;
     Ok(Policy {
         sockets,
+        outbound_interception: outbound,
         publishing,
     })
 }
@@ -208,7 +229,7 @@ fn parse_destination(value: &str) -> Result<DestinationRule, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PolicyError, parse, parse_destination};
+    use super::{InboundInterception, PolicyError, parse, parse_destination};
     use alloc::string::ToString as _;
     use litebox_broker_core::{
         CallerCredential, DestinationPortRange, DestinationRule, Ipv4Cidr, MAX_DESTINATION_RULES,
@@ -286,6 +307,22 @@ mod tests {
     }
 
     #[test]
+    fn interception_does_not_grant_network_access() {
+        let policy =
+            parse(b"intercept outbound 15001\nintercept inbound 15006\nintercept exclude 8080\n")
+                .unwrap();
+        assert_eq!(policy.publishing.tcp_sources, []);
+        assert_eq!(
+            policy.publishing.inbound_interception,
+            Some(InboundInterception {
+                port: 15006,
+                excluded_ports: alloc::vec![8080],
+            })
+        );
+        assert_eq!(policy.sockets, SocketPolicy::guest_network());
+    }
+
+    #[test]
     fn malformed_policies_are_rejected() {
         assert!(matches!(
             parse(b"publish tcp *\npublish tcp 0\n"),
@@ -304,6 +341,8 @@ mod tests {
             (b"egress tcp 10.0.2.100/32:7 extra", 1),
             (b"\negress tcp \xff", 2),
             (b"publish icmp 80", 1),
+            (b"intercept outbound 15001\nintercept outbound 15002", 2),
+            (b"intercept exclude 8080", 1),
         ] {
             assert!(
                 matches!(parse(policy), Err(PolicyError::Line { line }) if line == bad),

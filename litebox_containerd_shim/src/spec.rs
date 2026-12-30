@@ -42,8 +42,8 @@ const PUBLISH_TCP: &str = "io.litebox.publish.tcp";
 /// guest's address or every address.
 const PUBLISH_UDP: &str = "io.litebox.publish.udp";
 
-/// `PORT`, `PORT` and `PORT,...`: the broker's `--pod-sidecar` `outbound`, `inbound` and `exclude`.
-/// A CRI pod's sandbox's apply to all its containers.
+/// Outbound and inbound TCP proxy ports and a comma-separated list of inbound destination
+/// ports to bypass. In CRI pods, the sandbox annotations apply to every container.
 const INTERCEPT_OUTBOUND: &str = "io.litebox.intercept.outbound";
 const INTERCEPT_INBOUND: &str = "io.litebox.intercept.inbound";
 const INTERCEPT_INBOUND_EXCLUDE: &str = "io.litebox.intercept.inbound.exclude";

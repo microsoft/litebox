@@ -67,6 +67,15 @@
 //! - `ingress tcp|udp CIDR`, as the userland broker's `--allow-tcp-source`
 //!   and `--allow-udp-source`, admits the published ports' clients from
 //!   `CIDR`, as the network device shows them.
+//! - `intercept outbound PORT` diverts non-loopback TCP connections from other mount views
+//!   while the proxy listens on loopback at `PORT`. Otherwise `egress` applies directly.
+//!   The proxy's own connections always follow `egress`.
+//! - `intercept inbound PORT` diverts admitted external TCP clients of other published ports
+//!   while the proxy listens on the guest IP or wildcard at `PORT`. Subsequent
+//!   `intercept exclude PORT` rules bypass the proxy for those destination ports.
+//!
+//! Both directions fail open when the proxy isn't listening. Interception alone cannot
+//! enforce mutual TLS or authorization.
 //!
 //! Empty lines are ignored; others are rejected.
 //!
@@ -205,6 +214,8 @@ pub struct Config {
     /// What sockets may reach: the guest network, and the destinations it
     /// allows beyond, through [`Self::network`] (see [`policy`]).
     pub socket_policy: SocketPolicy,
+    /// The outbound TCP interception port (see [`policy`]).
+    pub outbound_interception: Option<u16>,
     /// The guest ports that [`Self::network`]'s clients reach (see
     /// [`policy`]).
     pub publishing: Publishing,
@@ -323,6 +334,7 @@ impl Broker {
             timers.clone(),
             sockets.clone(),
             &config.socket_policy,
+            config.outbound_interception,
             vsock
                 .clone()
                 .map(|vsock| vsock as Arc<dyn litebox_broker_core::vsock_socket::VsockProvider>),

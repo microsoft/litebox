@@ -180,6 +180,7 @@ pub(crate) fn core(
     timers: Arc<dyn TimerProvider>,
     sockets: Arc<dyn SocketProvider>,
     socket_policy: &SocketPolicy,
+    outbound_interception: Option<u16>,
     vsock: Option<Arc<dyn VsockProvider>>,
     allow_process_duplication: bool,
     pid_namespace: PidNamespaceOptions,
@@ -190,6 +191,7 @@ pub(crate) fn core(
     let core = BrokerCore::new(
         PolicyEngine::with_host_guaranteed_rights(ObjectRights::WAIT | ObjectRights::WRITE)
             .with_socket_policy(*socket_policy)
+            .with_tcp_interception_port(outbound_interception)
             .with_vsock_policy(if vsock.is_some() {
                 VsockPolicy::any()
             } else {

@@ -16,11 +16,17 @@
 //! [`Stack::serve_published`]). A client not of the sources is reset, as on
 //! the userland broker; a SYN beyond the backlog or the memory budget is
 //! dropped, as Linux drops it, as is a retransmitted one that the listening
-//! socket takes ahead of its client's socket. A client is accepted once
-//! connected; one whose handshake fails is dropped. A listener on a port
+//! socket takes ahead of its client's socket. A completed handshake makes
+//! the client eligible for accept; a failed handshake drops it. A listener on a port
 //! the broker chose can be published too. Unlike Linux, a connection in TIME-WAIT that smoltcp puts
 //! ahead of the listening socket drops a new SYN from its client's port
 //! until TIME-WAIT ends.
+//!
+//! Inbound interception changes who can accept a client, not where it waits.
+//! While the proxy listens, it accepts external clients on intercepted ports
+//! and the application accepts guest connections. Each intercepted listener
+//! applies its backlog limit separately to the two groups so external clients
+//! cannot fill the slots the proxy needs to connect to the application.
 
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
@@ -151,6 +157,7 @@ pub(super) struct Queued {
     pub(super) process: Option<ProcessKey>,
     /// The destination it connected to: the accepted socket's address.
     local: SocketAddrV4,
+    original_destination: Option<SocketAddrV4>,
     lease: GuestSourceLease,
 }
 
@@ -168,7 +175,19 @@ enum Pending {
     },
 }
 
+impl super::InboundInterception {
+    fn diverts(&self, port: u16) -> bool {
+        port != self.port && !self.excluded_ports.contains(&port)
+    }
+}
+
 impl Queued {
+    /// Guest connections, including the proxy's connections back to the application, stay local.
+    fn diverted(&self, inbound: Option<&super::InboundInterception>) -> bool {
+        matches!(self.pending, Pending::Client { .. })
+            && inbound.is_some_and(|proxy| proxy.diverts(self.local.port()))
+    }
+
     /// Whether it may be accepted.
     fn connected(&self) -> bool {
         !matches!(
@@ -181,7 +200,32 @@ impl Queued {
     }
 }
 
+/// While a proxy takes external clients, each acceptor needs its own backlog:
+/// neither can drain the other's queue. Half-open clients count against the proxy's.
+enum Backlog {
+    Shared,
+    Guest,
+    External,
+}
+
 impl Listener {
+    fn reserve(&mut self, backlog: Backlog) -> bool {
+        let waiting = self.queue.iter().filter(|queued| match backlog {
+            Backlog::Shared => true,
+            Backlog::Guest => matches!(queued.pending, Pending::Guest(_)),
+            Backlog::External => matches!(queued.pending, Pending::Client { .. }),
+        });
+        let room = self.queue.len() < self.backlog
+            || (!matches!(backlog, Backlog::Shared) && waiting.count() < self.backlog);
+        room && self.queue.try_reserve(1).is_ok()
+    }
+
+    fn next_local(&self, inbound: Option<&super::InboundInterception>) -> Option<usize> {
+        self.queue
+            .iter()
+            .position(|q| q.connected() && !q.diverted(inbound))
+    }
+
     /// Follows its clients' handshakes: one that completed may be accepted;
     /// one that failed (reset, which makes smoltcp's socket listen again, or
     /// timed out) is dropped. Returns whether one was, freeing its buffers.
@@ -396,7 +440,7 @@ impl Tcp {
                         *heard = run.now;
                     }
                 }
-                let flags = if listener.queue.iter().any(Queued::connected) {
+                let flags = if listener.next_local(run.inbound_interception).is_some() {
                     ReadinessFlags::READ
                 } else {
                     ReadinessFlags::default()
@@ -889,6 +933,7 @@ pub(super) struct Accepted {
     pub(super) id: u64,
     pub(super) snapshot: Arc<AtomicU32>,
     pub(super) local_address: SocketAddrV4,
+    pub(super) original_destination: Option<SocketAddrV4>,
     pub(super) guest_source_lease: GuestSourceLease,
 }
 
@@ -907,6 +952,7 @@ impl Stack {
         id: u64,
         address: SocketAddrV4,
         lease: Option<GuestSourceLease>,
+        original_destination: Option<SocketAddrV4>,
     ) -> Result<SocketConnectionStatus, PlatformConnectError> {
         let unchanged = PlatformConnectError::PeerUnchanged(BrokerError::Internal);
         let process = self.entries.get(&id).ok_or(unchanged)?.process;
@@ -924,14 +970,15 @@ impl Stack {
                 return Ok(tcp.status);
             }
         };
+        // The source lease follows the original route, not the proxy's loopback address.
         let source = binding
-            .source_address_for_destination(destination)
+            .source_address_for_destination(original_destination.unwrap_or(destination))
             .ok_or(unchanged)?;
         let result = if self.ipv4.guest().is_internal(destination) {
             let lease = lease
                 .filter(|lease| lease.source_address() == source)
                 .ok_or(unchanged)?;
-            self.connect_internal(process, destination, lease)?
+            self.connect_internal(process, destination, lease, original_destination)?
         } else {
             drop(lease);
             self.connect_external(id, source, destination)?
@@ -960,6 +1007,7 @@ impl Stack {
         process: ProcessKey,
         destination: SocketAddrV4,
         lease: GuestSourceLease,
+        original_destination: Option<SocketAddrV4>,
     ) -> Result<Result<Phase, SocketError>, PlatformConnectError> {
         // Until accepted, the connection is the connecting process's: the
         // listener's side of it costs a socket.
@@ -969,30 +1017,33 @@ impl Stack {
                 BrokerError::ResourceExhausted,
             ));
         }
+        let inbound = self
+            .inbound_proxy()
+            .and(self.publishing.inbound_interception.as_ref());
+        let backlog = if inbound.is_some_and(|p| p.diverts(destination.port())) {
+            Backlog::Guest
+        } else {
+            Backlog::Shared
+        };
         let listener = self
             .entries
-            .iter()
-            .find_map(|(&listener, entry)| match &entry.kind {
-                Kind::Tcp(tcp) if tcp.listens_at(destination) => Some(listener),
+            .iter_mut()
+            .find_map(|(&id, entry)| match &mut entry.kind {
+                Kind::Tcp(tcp) if tcp.listens_at(destination) => Some((id, &mut tcp.phase)),
                 _ => None,
             });
-        let Some(listener) = listener else {
+        let Some((id, Phase::Listening(queue))) = listener else {
             return Ok(Err(SocketError::ConnectionRefused));
         };
-        let pair = self.sockets.open_pair(listener);
-        let Some(Phase::Listening(queue)) = self.tcp_entry(listener).map(|tcp| &mut tcp.phase)
-        else {
-            return Err(PlatformConnectError::PeerUnchanged(BrokerError::Internal));
-        };
-        if queue.queue.len() >= queue.backlog || queue.queue.try_reserve(1).is_err() {
-            self.sockets.close_pair(pair, 0, false);
-            self.sockets.close_pair(pair, 1, false);
+        if !queue.reserve(backlog) {
             return Ok(Err(SocketError::ConnectionRefused));
         }
+        let pair = self.sockets.open_pair(id);
         queue.queue.push_back(Queued {
             pending: Pending::Guest(pair),
             process: Some(process),
             local: destination,
+            original_destination,
             lease,
         });
         Ok(Ok(Phase::Internal(pair, 0)))
@@ -1088,6 +1139,7 @@ impl Stack {
             return dropped;
         }
         let now = self.now();
+        let proxy = self.inbound_proxy();
         let mut count = self.entries.len()
             + (self.entries.values())
                 .map(|entry| match &entry.kind {
@@ -1104,6 +1156,7 @@ impl Stack {
             handshaking,
             ..
         } = self;
+        let inbound = proxy.and(publishing.inbound_interception.as_ref());
         // What the pass takes of the memory budget; what it frees counts at the next.
         let mut room = sockets.room();
         for (id, port) in unserved {
@@ -1145,10 +1198,14 @@ impl Stack {
                 let socket = sockets.tcp(handle);
                 let client = (socket.remote_endpoint().map(socket_address))
                     .filter(|&client| admits(&publishing.tcp_sources, client));
+                let backlog = if inbound.is_some_and(|p| p.diverts(port)) {
+                    Backlog::External
+                } else {
+                    Backlog::Shared
+                };
                 let takes_client = socket.recv_capacity() != 0
-                    && listener.queue.len() < listener.backlog
                     && count < *max_sockets
-                    && listener.queue.try_reserve(1).is_ok();
+                    && listener.reserve(backlog);
                 match client {
                     Some(client) if takes_client && !retransmitted => {
                         listener.queue.push_back(Queued {
@@ -1159,6 +1216,7 @@ impl Stack {
                             },
                             process: None,
                             local,
+                            original_destination: None,
                             lease: GuestSourceLease::external(client),
                         });
                         count += 1;
@@ -1205,32 +1263,91 @@ impl Stack {
         dropped
     }
 
-    /// The oldest connection queued at listener `id` that may be accepted, as
-    /// a new socket with `registration`.
+    pub(super) fn inbound_proxy(&self) -> Option<u64> {
+        let port = self.publishing.inbound_interception.as_ref()?.port;
+        let address = SocketAddrV4::new(self.ipv4.cidr.address(), port);
+        self.entries
+            .iter()
+            .find_map(|(&id, entry)| match &entry.kind {
+                Kind::Tcp(tcp) if tcp.listens_at(address) => Some(id),
+                _ => None,
+            })
+    }
+
+    pub(super) fn next_proxy_client(&self, proxy: u64) -> Option<(u64, usize)> {
+        self.entries
+            .range(self.next_inbound..)
+            .chain(self.entries.range(..self.next_inbound))
+            .find_map(|(&id, entry)| {
+                let Kind::Tcp(tcp) = &entry.kind else {
+                    return None;
+                };
+                let index = tcp.queued().position(|q| {
+                    q.connected()
+                        && (id == proxy
+                            || q.diverted(self.publishing.inbound_interception.as_ref()))
+                })?;
+                Some((id, index))
+            })
+    }
+
+    /// Accept from listener `id`'s queue. The inbound proxy rotates among its own
+    /// queue and intercepted listeners' queues, subject to the accepting process's quota.
     pub(super) fn accept_tcp(
         &mut self,
         id: u64,
         registration: ReadinessRegistration,
     ) -> BrokerResult<SocketOutcome<Accepted>> {
-        let process = self.entries.get(&id).ok_or(BrokerError::Internal)?.process;
-        let (process_sockets, _) = self.socket_counts(process);
-        let max_sockets_per_process = self.max_sockets_per_process;
-        let listener = self.tcp_entry(id).ok_or(BrokerError::Internal)?;
-        let (no_delay, keep_alive) = (listener.no_delay, listener.keep_alive);
-        let Phase::Listening(queue) = &mut listener.phase else {
+        let entry = self.entries.get(&id).ok_or(BrokerError::Internal)?;
+        let Kind::Tcp(listener) = &entry.kind else {
+            return Err(BrokerError::Internal);
+        };
+        let Phase::Listening(own_queue) = &listener.phase else {
             return Ok(SocketOutcome::Failed(SocketError::InvalidArgument));
         };
-        let index = (queue.queue.iter())
-            .position(Queued::connected)
-            .ok_or(BrokerError::WouldBlock)?;
-        // As on the userland broker: the accepted socket counts against the
-        // listener's process, where the connection, if the process made it,
-        // no longer counts as pending.
-        let own = usize::from(queue.queue[index].process == Some(process));
-        if process_sockets + 1 - own > max_sockets_per_process {
+        let process = entry.process;
+        let listener_port = listener.local.ok_or(BrokerError::Internal)?.port();
+        let (no_delay, keep_alive) = (listener.no_delay, listener.keep_alive);
+        let proxy = self.inbound_proxy();
+        let (source, index) = if proxy == Some(id) {
+            self.next_proxy_client(id).ok_or(BrokerError::WouldBlock)?
+        } else {
+            let inbound = proxy.and(self.publishing.inbound_interception.as_ref());
+            (
+                id,
+                own_queue
+                    .next_local(inbound)
+                    .ok_or(BrokerError::WouldBlock)?,
+            )
+        };
+        let (process_sockets, _) = self.socket_counts(process);
+        // A guest connection made by this process already counts against its quota.
+        // At quota, don't let a diverted client hide one waiting on the proxy itself.
+        let (source, index) = if process_sockets < self.max_sockets_per_process
+            || (source == id && own_queue.queue[index].process == Some(process))
+        {
+            (source, index)
+        } else if proxy == Some(id) {
+            let own = own_queue
+                .queue
+                .iter()
+                .position(|q| q.process == Some(process));
+            (id, own.ok_or(BrokerError::ResourceExhausted)?)
+        } else {
             return Err(BrokerError::ResourceExhausted);
+        };
+        let Some(Phase::Listening(queue)) = self.tcp_entry(source).map(|tcp| &mut tcp.phase) else {
+            return Err(BrokerError::Internal);
+        };
+        let mut queued = queue.queue.remove(index).ok_or(BrokerError::Internal)?;
+        if proxy == Some(id) {
+            self.next_inbound = source.wrapping_add(1);
         }
-        let queued = queue.queue.remove(index).ok_or(BrokerError::Internal)?;
+        if source != id {
+            // Only the guest-visible endpoint changes. smoltcp keeps the wire tuple.
+            queued.original_destination = Some(queued.local);
+            queued.local.set_port(listener_port);
+        }
         let mut tcp = Tcp::new();
         tcp.phase = match queued.pending {
             Pending::Guest(pair) => {
@@ -1255,6 +1372,7 @@ impl Stack {
             id,
             snapshot,
             local_address: queued.local,
+            original_destination: queued.original_destination,
             guest_source_lease: queued.lease,
         }))
     }
