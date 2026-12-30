@@ -1860,12 +1860,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
             SyscallRequest::SchedSetScheduler { pid, policy, param } => {
                 syscall!(sys_sched_setscheduler(pid, Some(policy), param))
             }
-            SyscallRequest::SchedGetPriorityMax { policy } => {
-                syscalls::process::sched_priorities(policy).map(|range| *range.end())
-            }
-            SyscallRequest::SchedGetPriorityMin { policy } => {
-                syscalls::process::sched_priorities(policy).map(|range| *range.start())
-            }
+            SyscallRequest::SchedGetPriorityMax { policy } => Ok(*policy.priorities().end()),
+            SyscallRequest::SchedGetPriorityMin { policy } => Ok(*policy.priorities().start()),
             SyscallRequest::SchedYield => {
                 // Do nothing until we have more scheduler integration with the
                 // platform.

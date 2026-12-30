@@ -48,8 +48,8 @@ use litebox_common_linux::signal::{CLD_EXITED, Siginfo, SiginfoChild, Signal};
 use litebox_common_linux::vmem::VmFlags;
 use litebox_common_linux::{
     ArchPrctlArg, CloneFlags, IntervalTimer, ItimerVal, PrctlArg, ResourceLimitValues, Rlimit,
-    Rusage, SchedParam, TimeParam, Tms, WaitIdType, WaitOptions, clock_ticks, errno::Errno,
-    program_startup::LinuxProgramStartup,
+    Rusage, SchedParam, SchedPolicy, TimeParam, Tms, WaitIdType, WaitOptions, clock_ticks,
+    errno::Errno, program_startup::LinuxProgramStartup,
 };
 use litebox_common_linux::{
     PAGE_SIZE,
@@ -4165,7 +4165,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// Every thread runs under the default `SCHED_OTHER` policy, the only one that can be set.
     pub(crate) fn sys_sched_getscheduler(&self, pid: i32) -> Result<usize, Errno> {
         self.check_sched_target(pid)?;
-        Ok(SCHED_OTHER.cast_unsigned() as usize)
+        Ok(SchedPolicy::Other as usize)
     }
 
     /// Handle syscall `sched_getparam`.
@@ -4202,16 +4202,19 @@ impl<Platform: ShimPlatform> Task<Platform> {
             .ok_or(Errno::EFAULT)?
             .sched_priority;
         self.check_sched_target(pid)?;
-        let policy = policy.unwrap_or(SCHED_OTHER);
-        let priorities = sched_priorities(policy)?;
-        if !usize::try_from(priority).is_ok_and(|priority| priorities.contains(&priority)) {
+        let policy = match policy {
+            Some(raw) => SchedPolicy::try_from(raw).map_err(|_| Errno::EINVAL)?,
+            None => SchedPolicy::Other,
+        };
+        if !usize::try_from(priority).is_ok_and(|priority| policy.priorities().contains(&priority))
+        {
             return Err(Errno::EINVAL);
         }
         match policy {
-            SCHED_OTHER => Ok(()),
-            SCHED_FIFO | SCHED_RR => Err(Errno::EPERM),
-            _ => {
-                log_unsupported!("sched_setscheduler(policy = {policy})");
+            SchedPolicy::Other => Ok(()),
+            SchedPolicy::Fifo | SchedPolicy::RoundRobin => Err(Errno::EPERM),
+            SchedPolicy::Batch | SchedPolicy::Idle => {
+                log_unsupported!("sched_setscheduler(policy = {})", policy as i32);
                 Err(Errno::ENOSYS)
             }
         }
@@ -4227,22 +4230,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
         } else {
             Err(Errno::ESRCH)
         }
-    }
-}
-
-/// Linux's scheduling policies.
-const SCHED_OTHER: i32 = 0;
-const SCHED_FIFO: i32 = 1;
-const SCHED_RR: i32 = 2;
-const SCHED_BATCH: i32 = 3;
-const SCHED_IDLE: i32 = 5;
-
-/// Returns the static priorities of threads under `policy`.
-pub(crate) fn sched_priorities(policy: i32) -> Result<core::ops::RangeInclusive<usize>, Errno> {
-    match policy {
-        SCHED_FIFO | SCHED_RR => Ok(1..=99),
-        SCHED_OTHER | SCHED_BATCH | SCHED_IDLE => Ok(0..=0),
-        _ => Err(Errno::EINVAL),
     }
 }
 
