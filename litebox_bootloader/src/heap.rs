@@ -3,74 +3,73 @@
 
 //! Heap and page-table allocations share the RAM supplied by `seed_heap`.
 
-use core::alloc::{GlobalAlloc, Layout};
+use crate::handoff::PAGE_SIZE;
+use core::alloc::{Allocator, GlobalAlloc, Layout};
+use core::ptr::NonNull;
+use litebox::mm::allocator::{MAX_SLAB_ALLOC_SIZE, MemoryProvider, SafeZoneAllocator};
+use litebox_platform_vm_kernel::mm::frames::Frames;
 use litebox_platform_vm_kernel::preempt::NoPreempt;
 
-/// Largest single allocation: `1 << (HEAP_ORDER - 1)` bytes (1 GiB), e.g., an in-memory file's
-/// contents.
-const HEAP_ORDER: usize = 31;
-
-type Allocator = litebox::mm::allocator::SafeZoneAllocator<'static, HEAP_ORDER, NoHost>;
-
-/// Upstream's locks, which kernel threads share: each entry point takes a
-/// [`NoPreempt`].
 #[global_allocator]
-static KERNEL_ALLOCATOR: KernelAllocator = KernelAllocator(Allocator::new());
+static KERNEL_ALLOCATOR: KernelAllocator = KernelAllocator {
+    pages: Frames::new(),
+    slabs: SafeZoneAllocator::new(),
+};
 
-struct KernelAllocator(Allocator);
+struct KernelAllocator {
+    pages: Frames,
+    // The largest slab refill is 2 MiB (byte order 21).
+    slabs: SafeZoneAllocator<'static, 22, SlabPages>,
+}
 
-// Safety: forwards to the allocator, with interrupts disabled.
+pub(super) fn pages() -> &'static Frames {
+    &KERNEL_ALLOCATOR.pages
+}
+
+// Match SafeZoneAllocator's bypass so freed blocks return to the frame
+// pool rather than the heap's private buddy or page cache.
+fn direct(layout: Layout) -> bool {
+    let size = layout.pad_to_align().size();
+    size as u64 == PAGE_SIZE || size > MAX_SLAB_ALLOC_SIZE
+}
+
+// Safety: `direct` depends only on the layout, so each block goes back to
+// the allocator that supplied it.
 unsafe impl GlobalAlloc for KernelAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if direct(layout) {
+            return self
+                .pages
+                .allocate(layout)
+                .map_or(core::ptr::null_mut(), |block| block.cast::<u8>().as_ptr());
+        }
         let _no_preempt = NoPreempt::new();
-        // Safety: forwarded to the caller.
-        unsafe { self.0.alloc(layout) }
+        // Safety: the caller supplied a nonempty layout.
+        unsafe { self.slabs.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if direct(layout) {
+            // Safety: the caller returns the live block with its original layout.
+            unsafe { self.pages.deallocate(NonNull::new_unchecked(ptr), layout) };
+            return;
+        }
         let _no_preempt = NoPreempt::new();
-        // Safety: forwarded to the caller.
-        unsafe { self.0.dealloc(ptr, layout) }
+        // Safety: the allocation came from the slab heap with this layout.
+        unsafe { self.slabs.dealloc(ptr, layout) };
     }
 }
 
-struct NoHost;
+struct SlabPages;
 
-impl litebox::mm::allocator::MemoryProvider for NoHost {
-    /// Must not log: fallible allocations end up here too.
-    fn alloc(_layout: &core::alloc::Layout) -> Option<(usize, usize)> {
-        None
+impl MemoryProvider for SlabPages {
+    // Called with the heap locked; Frames needs no heap storage.
+    fn alloc(layout: &Layout) -> Option<(usize, usize)> {
+        let block = pages().allocate(*layout).ok()?;
+        Some((block.cast::<u8>().expose_provenance().get(), block.len()))
     }
 
     unsafe fn free(_addr: usize) {
-        unreachable!("the kernel heap never obtains memory from a host");
-    }
-}
-
-/// Transfers the range permanently to the heap.
-///
-/// # Safety
-///
-/// The range must be mapped, writable, and unused by anything else.
-pub unsafe fn add_memory(start: usize, size: usize) {
-    // Safety: forwarded to the caller.
-    unsafe { KERNEL_ALLOCATOR.0.fill_pages(start, size) }
-}
-
-pub struct KernelPages;
-
-// Safety: the heap hands out disjoint, page-aligned buddy blocks (live ones
-// are never reused) carved only from RAM that `seed_heap` adds, which is inside
-// `BootConfig::ram` and mapped at `PA + KERNEL_OFFSET` from then on.
-unsafe impl litebox_platform_vm_kernel::mm::PageAllocator for KernelPages {
-    fn allocate_pages(&self, order: u32) -> Option<*mut u8> {
-        let _no_preempt = NoPreempt::new();
-        KERNEL_ALLOCATOR.0.allocate_pages(order)
-    }
-
-    unsafe fn free_pages(&self, ptr: *mut u8, order: u32) {
-        let _no_preempt = NoPreempt::new();
-        // Safety: forwarded to the caller.
-        unsafe { KERNEL_ALLOCATOR.0.free_pages(ptr, order) }
+        unreachable!("the slab heap never releases its backing pages");
     }
 }

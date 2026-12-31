@@ -316,6 +316,10 @@ unsafe impl<const ORDER: usize, M: MemoryProvider> GlobalAlloc
     }
 }
 
+/// [`SafeZoneAllocator`]'s slab limit in bytes after alignment padding.
+/// A single 4 KiB page bypasses slabs.
+pub const MAX_SLAB_ALLOC_SIZE: usize = ZoneAllocator::MAX_ALLOC_SIZE;
+
 #[cfg(test)]
 mod tests {
     extern crate std;

@@ -45,8 +45,8 @@ impl<M: super::MemoryProvider> PageTableAllocator<M> {
     /// Allocate a zeroed frame.
     pub(crate) fn allocate_frame() -> Option<PhysFrame<Size4KiB>> {
         M::mem_allocate_pages(0).map(|addr| {
-            // Safety: `PageAllocator`'s contract makes this a valid, page-aligned,
-            // exclusively owned page in the kernel mapping.
+            // Safety: `mem_allocate_pages` handed us one exclusively owned,
+            // writable page in the kernel mapping.
             unsafe { core::slice::from_raw_parts_mut(addr, PAGE_SIZE).fill(0) };
             // The zeroes before the entry that links the frame into a live
             // table, which any CPU's page walk (or user access) may then

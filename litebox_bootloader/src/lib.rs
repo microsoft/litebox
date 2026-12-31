@@ -177,7 +177,7 @@ fn kernel_start(boot_info: impl FnOnce() -> BootInfo) -> ! {
     unsafe {
         VmKernel::boot(
             BootConfig {
-                page_allocator: &heap::KernelPages,
+                page_allocator: heap::pages(),
                 clock,
                 ram: &ram,
                 image: to_pa(text_start_address())..to_pa(image_end_address()),
@@ -315,8 +315,8 @@ unsafe fn seed_heap(info: &BootInfo, window: core::ops::Range<PhysAddr>) -> u64 
         let len = usize::try_from(end - start).unwrap();
         // Safety: free RAM above the image, in `window`, so mapped and not yet
         // in the heap (the caller's).
-        unsafe { heap::add_memory(va, len) };
-        total += end - start;
+        let usable = unsafe { heap::pages().add_memory(va, len) };
+        total += usable as u64;
         litebox_util_log::debug!(
             start:% = format_args!("{:#x}", start.as_u64()),
             end:% = format_args!("{:#x}", end.as_u64());

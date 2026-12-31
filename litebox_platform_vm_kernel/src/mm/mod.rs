@@ -5,39 +5,24 @@
 
 use crate::arch::{PhysAddr, PhysFrame, Size4KiB, VirtAddr};
 use core::sync::atomic::AtomicU32;
+use frames::Frames;
 use x86_64::structures::paging::frame::PhysFrameRange;
 use x86_64::structures::paging::page::PageRange;
 use x86_64::structures::paging::{Page, PageSize as _};
 
+pub mod frames;
 pub(crate) mod pgtable;
 pub mod shared_memory;
 
 #[cfg(test)]
 mod tests;
 
-/// Kernel-supplied page source for [`crate::BootConfig`].
-///
-/// # Safety
-///
-/// Successful allocations must provide `1 << order` contiguous, page-aligned,
-/// readable/writable pages, exclusively owned until freed. They must lie in
-/// `BootConfig::ram` and remain accessible at `VA = PA + KERNEL_OFFSET`.
-pub unsafe trait PageAllocator: Sync {
-    /// Allocate `1 << order` pages, or `None` when out of memory.
-    fn allocate_pages(&self, order: u32) -> Option<*mut u8>;
-
-    /// # Safety
-    ///
-    /// `ptr` must come from [`Self::allocate_pages`] with the same `order`.
-    unsafe fn free_pages(&self, ptr: *mut u8, order: u32);
-}
-
-static PAGE_ALLOCATOR: spin::Once<&'static dyn PageAllocator> = spin::Once::new();
+static PAGE_ALLOCATOR: spin::Once<&'static Frames> = spin::Once::new();
 
 /// # Panics
 ///
 /// Panics if a page allocator is already set.
-pub(crate) fn set_page_allocator(allocator: &'static dyn PageAllocator) {
+pub(crate) fn set_page_allocator(allocator: &'static Frames) {
     let mut installed = false;
     PAGE_ALLOCATOR.call_once(|| {
         installed = true;
@@ -46,8 +31,8 @@ pub(crate) fn set_page_allocator(allocator: &'static dyn PageAllocator) {
     assert!(installed, "the page allocator is already set");
 }
 
-fn page_allocator() -> &'static dyn PageAllocator {
-    *PAGE_ALLOCATOR
+fn page_allocator() -> &'static Frames {
+    PAGE_ALLOCATOR
         .get()
         .expect("page allocation before VmKernel::boot")
 }
@@ -55,7 +40,8 @@ fn page_allocator() -> &'static dyn PageAllocator {
 /// Physical memory for page tables, the VA/PA translation of the kernel
 /// mapping (`VA = PA + KERNEL_OFFSET`), and TLB flushes.
 pub(crate) trait MemoryProvider {
-    /// Allocate `1 << order` virtually and physically contiguous pages.
+    /// Allocate `1 << order` virtually and physically contiguous, page-aligned
+    /// pages in the kernel mapping, exclusively owned until freed.
     fn mem_allocate_pages(order: u32) -> Option<*mut u8>;
 
     /// # Safety
