@@ -1885,6 +1885,8 @@ dependencies = [
  "tar-core",
  "tempfile",
  "thiserror 2.0.17",
+ "vlitebox_externals",
+ "vstd",
  "zeroize",
 ]
 
@@ -5037,6 +5039,7 @@ version = "0.1.0"
 dependencies = [
  "allocator-api2",
  "hashbrown 0.15.5",
+ "litebox_broker_protocol",
  "spin 0.9.8",
  "vstd",
 ]

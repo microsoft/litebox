@@ -15,6 +15,7 @@ use ::hashbrown::{DefaultHashBuilder, Equivalent, HashMap, TryReserveError};
 use allocator_api2::alloc::{Allocator, Global};
 use core::borrow::Borrow;
 use core::hash::{BuildHasher, Hash, Hasher};
+use litebox_broker_protocol::ThreadId;
 use vstd::laws_eq::obeys_concrete_eq;
 use vstd::prelude::*;
 use vstd::std_specs::borrow::BorrowSpec;
@@ -327,6 +328,18 @@ pub broadcast axiom fn u32_usize_no_unwind_model()
     ensures
         #[trigger] non_unwinding_map_components::<u32, usize, DefaultHashBuilder, Global>(),
         #[trigger] non_unwinding_query::<u32, u32>(),
+;
+
+/// Trusted non-unwinding components for maps keyed by `ThreadId`.
+pub broadcast axiom fn thread_id_map_components_do_not_unwind<V>()
+    ensures
+        #[trigger] non_unwinding_map_components::<ThreadId, V, DefaultHashBuilder, Global>(),
+;
+
+/// `ThreadId` derives its equality and hashing from its `u32` field.
+pub broadcast axiom fn axiom_thread_id_obeys_hash_table_key_model()
+    ensures
+        #[trigger] obeys_key_model::<ThreadId>(),
 ;
 
 pub assume_specification<K: Eq + Hash, V, S: BuildHasher, A: Allocator>[ HashMap::<
