@@ -357,6 +357,7 @@ impl containerd_shim::Shim for Shim {
         Service(Arc::new(Inner {
             backend: self.backend,
             lifecycle: Mutex::default(),
+            processes: Mutex::default(),
             state: Mutex::default(),
             changed: Condvar::new(),
             events,
@@ -493,10 +494,14 @@ pub struct Service(Arc<Inner>);
 
 struct Inner {
     backend: Backend,
-    /// Held by `Create`, `Start`, `Delete` and `Shutdown`, through their hooks and logging
-    /// programs. A hook that starts, deletes or shuts down its own task waits for itself, as it
-    /// would with runc.
+    /// Serializes container creation, start, deletion and shutdown, including hooks.
+    /// A hook that starts, deletes or shuts down its own task waits for itself, as with runc.
+    // TODO: allow other containers to start and be deleted during an image unpack.
     lifecycle: Mutex<()>,
+    /// Serializes process start, deletion and release. Create doesn't need it: exec probes
+    /// in running containers must proceed while another image unpacks. Lock order when
+    /// combined: lifecycle, processes, state.
+    processes: Mutex<()>,
     /// Held only briefly: never across a hook, a logging program's readiness or its reaping, so
     /// that they can call the shim.
     state: Mutex<State>,
@@ -684,6 +689,10 @@ impl Inner {
         self.lifecycle
             .lock()
             .expect("the lifecycle's lock is poisoned")
+    }
+
+    fn lock_processes(&self) -> MutexGuard<'_, ()> {
+        self.processes.lock().expect("the process lock is poisoned")
     }
 
     fn publish(&self, topic: &'static str, event: Box<dyn MessageDyn>) {
@@ -1068,9 +1077,7 @@ impl Inner {
                     volumes: binds.iter().map(|bind| bind.destination.clone()).collect(),
                     ..Default::default()
                 };
-                // TODO: hold the lifecycle's lock per container, so that unpacking holds up none of
-                // the pod's other containers' requests; and tell a slow unpack from a lost guest
-                // service rather than stop the broker past `IMAGE_TIMEOUT`.
+                // TODO: distinguish a slow unpack from a lost guest service at `IMAGE_TIMEOUT`.
                 let created = client.create_container(deadline(IMAGE_TIMEOUT), &request);
                 stop_unless_answered(&broker, created)
                     .map(drop)
@@ -1125,7 +1132,8 @@ impl Inner {
 
     fn start(self: &Arc<Self>, request: &StartRequest) -> Result<StartResponse> {
         let exec_id = request.exec_id.as_str();
-        let _lifecycle = self.lock_lifecycle();
+        let _lifecycle = exec_id.is_empty().then(|| self.lock_lifecycle());
+        let processes = self.lock_processes();
         let startable = |state: &mut State| {
             let container = container(state, &request.id)?;
             let init_running = container
@@ -1143,7 +1151,7 @@ impl Inner {
         let mut state = self.lock();
         let io = startable(&mut state)?;
         // An exec's host ends, opened without the state's lock: its logging program may call the
-        // shim before it is ready. The lifecycle's lock keeps the container and the process.
+        // shim before it is ready. The process lock keeps the container and the process.
         let mut files = None;
         if !exec_id.is_empty() {
             drop(state);
@@ -1248,6 +1256,7 @@ impl Inner {
         };
         self.publish(event.0, event.1);
         drop(state);
+        drop(processes);
         if exec_id.is_empty() {
             hooks.poststart();
         }
@@ -1320,7 +1329,7 @@ impl Inner {
             }
             // Only in the same container, its init's exit tells, which no `Delete` and `Create`
             // replaces meanwhile: a deleted container's processes went with it.
-            let _lifecycle = self.lock_lifecycle();
+            let _processes = self.lock_processes();
             let ours = |state: &State| {
                 (state.containers.get(id))
                     .and_then(|container| container.processes.get(""))
@@ -1426,7 +1435,8 @@ impl Inner {
     }
 
     fn delete(&self, request: &DeleteRequest) -> Result<DeleteResponse> {
-        let _lifecycle = self.lock_lifecycle();
+        let _lifecycle = request.exec_id.is_empty().then(|| self.lock_lifecycle());
+        let processes = self.lock_processes();
         let mut state = self.lock();
         let others = state.containers.len() > 1;
         let container = container(&mut state, &request.id)?;
@@ -1454,8 +1464,9 @@ impl Inner {
             let process = container.processes.remove(&request.exec_id);
             self.changed.notify_all();
             drop(state);
-            // Reaps its logging program.
+            // Container deletion must not run poststop until this logger is reaped.
             drop(process);
+            drop(processes);
             return Ok(response(exit, pid));
         }
         // Deleting a created container ends it.
@@ -1510,6 +1521,7 @@ impl Inner {
             .remove(&request.id)
             .expect("kept by the lifecycle");
         drop(state);
+        drop(processes);
         self.changed.notify_all();
         // The outputs of an init that never ran end with its broker, or its removal.
         if let Some(pumps) = container
