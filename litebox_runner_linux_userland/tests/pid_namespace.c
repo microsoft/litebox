@@ -131,6 +131,13 @@ static int exec_identity_check(void *unused) {
     if (vfork_child_pid == 1 && (getpgid(2) != -1 || errno != ESRCH)) {
         _exit(5);
     }
+    struct sched_param param = {.sched_priority = -1};
+    if (sched_getscheduler(vfork_child_pid) != SCHED_OTHER ||
+        sched_getparam(vfork_child_pid, &param) != 0 ||
+        sched_setscheduler(vfork_child_pid, SCHED_OTHER, &param) != 0 ||
+        sched_setparam(vfork_child_pid, &param) != 0) {
+        _exit(6);
+    }
     snprintf(pid, sizeof pid, "%d", (int)vfork_child_pid);
     char *const argv[] = {self_path, "identity", pid, NULL};
     execve(self_path, argv, NULL);
@@ -583,7 +590,7 @@ static void vfork_makes_a_first_process(void) {
     CHECK(exited_with(child, 0));
 }
 
-static int check_vfork_affinity(void *arg) {
+static int check_vfork_scheduling(void *arg) {
     pid_t parent = *(pid_t *)arg;
     pid_t self = gettid();
     cpu_set_t mask;
@@ -604,10 +611,15 @@ static int check_vfork_affinity(void *arg) {
     cpu_set_t other;
     int hidden = sched_getaffinity(parent, sizeof(other), &other) == -1 && errno == ESRCH;
     int denied = sched_setaffinity(parent, sizeof(mask), &mask) == -1 && errno == ESRCH;
-    _exit(hidden && denied ? 0 : 3);
+    struct sched_param param = {0};
+    int policy_hidden = sched_getscheduler(parent) == -1 && errno == ESRCH &&
+                        sched_getparam(parent, &param) == -1 && errno == ESRCH &&
+                        sched_setscheduler(parent, SCHED_OTHER, &param) == -1 && errno == ESRCH &&
+                        sched_setparam(parent, &param) == -1 && errno == ESRCH;
+    _exit(!hidden || !denied ? 3 : policy_hidden ? 0 : 4);
 }
 
-static void vfork_affinity_respects_the_child_namespace(void) {
+static void vfork_scheduling_respects_the_child_namespace(void) {
     // The test root and the new child both have ID 1. Use a parent with a distinct, live TID.
     pid_t helper = fork();
     REQUIRE(helper >= 0);
@@ -617,7 +629,7 @@ static void vfork_affinity_respects_the_child_namespace(void) {
         if (parent <= 1 || sched_getaffinity(0, sizeof(before), &before) != 0) {
             _exit(1);
         }
-        pid_t child = clone(check_vfork_affinity, vfork_stack + sizeof vfork_stack,
+        pid_t child = clone(check_vfork_scheduling, vfork_stack + sizeof vfork_stack,
                             CLONE_VM | CLONE_VFORK | CLONE_NEWPID | SIGCHLD, &parent);
         if (child <= 0 || !exited_with(child, 0)) {
             _exit(2);
@@ -897,7 +909,7 @@ int main(int argc, char **argv) {
     the_namespace_ends_with_its_first_process();
     clone_parent_makes_a_sibling();
     vfork_makes_a_first_process();
-    vfork_affinity_respects_the_child_namespace();
+    vfork_scheduling_respects_the_child_namespace();
     a_vfork_first_process_ignores_its_own_sigkill();
     setns_joins_a_process_s_namespace();
     setns_checks_its_arguments();

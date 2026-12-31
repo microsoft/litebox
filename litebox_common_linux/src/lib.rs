@@ -2602,6 +2602,33 @@ pub struct CapData {
     pub inheritable: u32,
 }
 
+/// Linux scheduling policies recognized by the scheduling syscalls.
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, IntEnum)]
+pub enum SchedPolicy {
+    /// `SCHED_OTHER`.
+    Other = 0,
+    /// `SCHED_FIFO`.
+    Fifo = 1,
+    /// `SCHED_RR`.
+    RoundRobin = 2,
+    /// `SCHED_BATCH`.
+    Batch = 3,
+    /// `SCHED_IDLE`.
+    Idle = 5,
+}
+
+impl SchedPolicy {
+    /// The range of static priorities accepted by this policy.
+    #[must_use]
+    pub fn priorities(self) -> core::ops::RangeInclusive<usize> {
+        match self {
+            Self::Fifo | Self::RoundRobin => 1..=99,
+            Self::Other | Self::Batch | Self::Idle => 0..=0,
+        }
+    }
+}
+
 /// Linux's `struct sched_param`.
 #[repr(C)]
 #[derive(Clone, Debug, Default, FromBytes, IntoBytes)]
@@ -3904,6 +3931,21 @@ pub enum SyscallRequest {
     SchedGetScheduler {
         pid: i32,
     },
+    SchedSetParam {
+        pid: i32,
+        param: Option<UserPtr<SchedParam>>,
+    },
+    SchedSetScheduler {
+        pid: i32,
+        policy: i32,
+        param: Option<UserPtr<SchedParam>>,
+    },
+    SchedGetPriorityMax {
+        policy: SchedPolicy,
+    },
+    SchedGetPriorityMin {
+        policy: SchedPolicy,
+    },
     SchedYield,
     Futex {
         args: FutexArgs,
@@ -4724,6 +4766,10 @@ impl SyscallRequest {
             Sysno::sched_setaffinity => sys_req!(SchedSetAffinity { pid, len, mask:* }),
             Sysno::sched_getparam => sys_req!(SchedGetParam { pid, param:* }),
             Sysno::sched_getscheduler => sys_req!(SchedGetScheduler { pid }),
+            Sysno::sched_setparam => sys_req!(SchedSetParam { pid, param:* }),
+            Sysno::sched_setscheduler => sys_req!(SchedSetScheduler { pid, policy, param:* }),
+            Sysno::sched_get_priority_max => sys_req!(SchedGetPriorityMax { policy:? }),
+            Sysno::sched_get_priority_min => sys_req!(SchedGetPriorityMin { policy:? }),
             Sysno::sched_yield => SyscallRequest::SchedYield,
             Sysno::futex => Self::parse_futex(ctx, TimeParam::timespec_old, unsupported_einval)?,
             Sysno::execve => sys_req!(Execve { pathname:*, argv:*, envp:* }),

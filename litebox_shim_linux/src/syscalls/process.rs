@@ -48,8 +48,8 @@ use litebox_common_linux::signal::{CLD_EXITED, Siginfo, SiginfoChild, Signal};
 use litebox_common_linux::vmem::VmFlags;
 use litebox_common_linux::{
     ArchPrctlArg, CloneFlags, IntervalTimer, ItimerVal, PrctlArg, ResourceLimitValues, Rlimit,
-    Rusage, SchedParam, TimeParam, Tms, WaitIdType, WaitOptions, clock_ticks, errno::Errno,
-    program_startup::LinuxProgramStartup,
+    Rusage, SchedParam, SchedPolicy, TimeParam, Tms, WaitIdType, WaitOptions, clock_ticks,
+    errno::Errno, program_startup::LinuxProgramStartup,
 };
 use litebox_common_linux::{
     PAGE_SIZE,
@@ -4075,7 +4075,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         if len.wrapping_mul(u8::BITS) < NR_CPUS || !(len as usize).is_multiple_of(CPU_MASK_SIZE) {
             return Err(Errno::EINVAL);
         }
-        let pid = self.affinity_target_tid(pid)?;
+        let pid = self.sched_target_tid(pid)?;
         let cpus = if pid == 0 {
             self.cpu_affinity()
         } else {
@@ -4115,7 +4115,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let cpus = u32::try_from(usize::from_ne_bytes(bytes) & ALL_CPUS as usize)
             .expect("the mask of every CPU fits");
 
-        let pid = self.affinity_target_tid(pid)?;
+        let pid = self.sched_target_tid(pid)?;
         let cpus = (cpus != 0).then_some(cpus).ok_or(Errno::EINVAL);
         if pid != 0 {
             let inner = self.process().inner.lock();
@@ -4144,7 +4144,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
     /// Returns zero for the caller, or a TID visible to it before looking in the parent's thread
     /// map during `vfork`.
-    fn affinity_target_tid(&self, pid: i32) -> Result<i32, Errno> {
+    fn sched_target_tid(&self, pid: i32) -> Result<i32, Errno> {
         if pid == 0 || pid == self.sys_gettid() {
             Ok(0)
         } else {
@@ -4162,10 +4162,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
     /// Handle syscall `sched_getscheduler`.
     ///
-    /// Every thread runs under the default `SCHED_OTHER` policy, as no syscall changes it.
+    /// Every thread runs under the default `SCHED_OTHER` policy, the only one that can be set.
     pub(crate) fn sys_sched_getscheduler(&self, pid: i32) -> Result<usize, Errno> {
         self.check_sched_target(pid)?;
-        Ok(SCHED_OTHER)
+        Ok(SchedPolicy::Other as usize)
     }
 
     /// Handle syscall `sched_getparam`.
@@ -4183,11 +4183,49 @@ impl<Platform: ShimPlatform> Task<Platform> {
             .ok_or(Errno::EFAULT)
     }
 
+    /// Handle syscall `sched_setscheduler`, or `sched_setparam` if `policy` is `None`.
+    ///
+    /// Only the policy and priority every thread already has can be set, since scheduling is up to
+    /// the host.
+    pub(crate) fn sys_sched_setscheduler(
+        &self,
+        pid: i32,
+        policy: Option<i32>,
+        param: Option<UserPtr<SchedParam>>,
+    ) -> Result<(), Errno> {
+        let param = param.ok_or(Errno::EINVAL)?;
+        if pid < 0 || policy.is_some_and(|policy| policy < 0) {
+            return Err(Errno::EINVAL);
+        }
+        let priority = param
+            .read_at_offset::<Platform>(0)
+            .ok_or(Errno::EFAULT)?
+            .sched_priority;
+        self.check_sched_target(pid)?;
+        let policy = match policy {
+            Some(raw) => SchedPolicy::try_from(raw).map_err(|_| Errno::EINVAL)?,
+            None => SchedPolicy::Other,
+        };
+        if !usize::try_from(priority).is_ok_and(|priority| policy.priorities().contains(&priority))
+        {
+            return Err(Errno::EINVAL);
+        }
+        match policy {
+            SchedPolicy::Other => Ok(()),
+            SchedPolicy::Fifo | SchedPolicy::RoundRobin => Err(Errno::EPERM),
+            SchedPolicy::Batch | SchedPolicy::Idle => {
+                log_unsupported!("sched_setscheduler(policy = {})", policy as i32);
+                Err(Errno::ENOSYS)
+            }
+        }
+    }
+
     /// Checks that `pid` names a thread, with zero naming the calling thread.
     fn check_sched_target(&self, pid: i32) -> Result<(), Errno> {
         if pid < 0 {
             return Err(Errno::EINVAL);
         }
+        let pid = self.sched_target_tid(pid)?;
         if pid == 0 || self.has_process_or_thread(pid)? {
             Ok(())
         } else {
@@ -4195,9 +4233,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
         }
     }
 }
-
-/// Linux's `SCHED_OTHER` scheduling policy.
-const SCHED_OTHER: usize = 0;
 
 const MAX_VEC: usize = 4096; // limit count
 const MAX_TOTAL_BYTES: usize = 256 * 1024; // size cap
@@ -5949,7 +5984,7 @@ mod tests {
         let task = crate::syscalls::tests::init_platform();
 
         for pid in [0, task.tid()] {
-            assert_eq!(task.sys_sched_getscheduler(pid), Ok(super::SCHED_OTHER));
+            assert_eq!(task.sys_sched_getscheduler(pid), Ok(0));
             let mut param = SchedParam { sched_priority: -1 };
             task.sys_sched_getparam(pid, Some(UserPtrMut::from_ptr(&raw mut param)))
                 .expect("sched_getparam of an existing thread succeeds");

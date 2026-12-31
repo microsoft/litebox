@@ -3,10 +3,6 @@
 
 // litebox-test: multiprocess
 
-// Checks CPU affinity masks: argument checks, and that threads, fork, vfork and execve carry a
-// thread's mask. Usage: scheduling [exec-child CPU]; an exec-child exits 0 if
-// CPU is the only one it may run on.
-
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
@@ -238,10 +234,56 @@ static void test_affinity(char *self_path) {
     CHECK(sched_setaffinity(0, sizeof(all), &all) == 0);
 }
 
+static void *run_scheduled(void *arg) {
+    return arg;
+}
+
+static void test_policies(void) {
+    CHECK(sched_get_priority_min(SCHED_OTHER) == 0 && sched_get_priority_max(SCHED_OTHER) == 0);
+    CHECK(sched_get_priority_min(SCHED_FIFO) == 1 && sched_get_priority_max(SCHED_FIFO) == 99);
+    CHECK(sched_get_priority_min(SCHED_RR) == 1 && sched_get_priority_max(SCHED_RR) == 99);
+    CHECK_ERRNO(sched_get_priority_min(-1), EINVAL);
+    CHECK_ERRNO(sched_get_priority_max(100), EINVAL);
+
+    struct sched_param zero = {0}, one = {1}, large = {100};
+    CHECK(sched_setscheduler(0, SCHED_OTHER, &zero) == 0);
+    CHECK(sched_setscheduler(gettid(), SCHED_OTHER, &zero) == 0);
+    CHECK(sched_getscheduler(0) == SCHED_OTHER);
+    CHECK_ERRNO(sched_setscheduler(0, SCHED_OTHER, &one), EINVAL);
+    CHECK_ERRNO(sched_setscheduler(0, SCHED_FIFO, &zero), EINVAL);
+    CHECK_ERRNO(sched_setscheduler(0, SCHED_RR, &large), EINVAL);
+    CHECK_ERRNO(sched_setscheduler(0, 100, &zero), EINVAL);
+    CHECK_ERRNO(sched_setscheduler(0, SCHED_OTHER, NULL), EINVAL);
+    CHECK_ERRNO(sched_setscheduler(-1, SCHED_OTHER, &zero), EINVAL);
+    CHECK_ERRNO(sched_setscheduler(NO_SUCH_TID, 100, &zero), ESRCH);
+    const struct sched_param *inaccessible = (const struct sched_param *)1;
+    CHECK_ERRNO(sched_setscheduler(NO_SUCH_TID, SCHED_OTHER, inaccessible), EFAULT);
+    CHECK_ERRNO(sched_setscheduler(-1, SCHED_OTHER, inaccessible), EINVAL);
+    CHECK(sched_setparam(0, &zero) == 0);
+    CHECK_ERRNO(sched_setparam(0, &one), EINVAL);
+    CHECK_ERRNO(sched_setparam(NO_SUCH_TID, &zero), ESRCH);
+
+    // glibc sets the policy of a thread with explicit scheduling before running it.
+    pthread_attr_t attr;
+    pthread_t thread;
+    CHECK(pthread_attr_init(&attr) == 0);
+    CHECK(pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED) == 0);
+    CHECK(pthread_attr_setschedpolicy(&attr, SCHED_OTHER) == 0);
+    int error = pthread_create(&thread, &attr, run_scheduled, NULL);
+    if (error == 0) {
+        CHECK(pthread_join(thread, NULL) == 0);
+    } else {
+        fprintf(stderr, "pthread_create: %s\n", strerror(error));
+        failures++;
+    }
+    CHECK(pthread_attr_destroy(&attr) == 0);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "exec-child") == 0) {
         return pinned(0) == atoi(argv[2]) ? 0 : 1;
     }
+    test_policies();
     test_affinity(argv[0]);
     return failures != 0;
 }

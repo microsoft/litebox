@@ -1036,6 +1036,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     | SyscallRequest::Prlimit { pid: 0, .. }
                     | SyscallRequest::SchedGetAffinity { .. }
                     | SyscallRequest::SchedSetAffinity { .. }
+                    | SyscallRequest::SchedGetParam { .. }
+                    | SyscallRequest::SchedSetParam { .. }
+                    | SyscallRequest::SchedGetScheduler { .. }
+                    | SyscallRequest::SchedSetScheduler { .. }
+                    | SyscallRequest::SchedGetPriorityMax { .. }
+                    | SyscallRequest::SchedGetPriorityMin { .. }
                     | SyscallRequest::Prctl {
                         args: PrctlArg::GetDumpable
                             | PrctlArg::SetDumpable(_)
@@ -1848,6 +1854,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 syscall!(sys_sched_getparam(pid, param))
             }
             SyscallRequest::SchedGetScheduler { pid } => syscall!(sys_sched_getscheduler(pid)),
+            SyscallRequest::SchedSetParam { pid, param } => {
+                syscall!(sys_sched_setscheduler(pid, None, param))
+            }
+            SyscallRequest::SchedSetScheduler { pid, policy, param } => {
+                syscall!(sys_sched_setscheduler(pid, Some(policy), param))
+            }
+            SyscallRequest::SchedGetPriorityMax { policy } => Ok(*policy.priorities().end()),
+            SyscallRequest::SchedGetPriorityMin { policy } => Ok(*policy.priorities().start()),
             SyscallRequest::SchedYield => {
                 // Do nothing until we have more scheduler integration with the
                 // platform.
