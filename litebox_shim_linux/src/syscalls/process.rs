@@ -4075,7 +4075,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         if len.wrapping_mul(u8::BITS) < NR_CPUS || !(len as usize).is_multiple_of(CPU_MASK_SIZE) {
             return Err(Errno::EINVAL);
         }
-        let pid = self.affinity_target_tid(pid)?;
+        let pid = self.sched_target_tid(pid)?;
         let cpus = if pid == 0 {
             self.cpu_affinity()
         } else {
@@ -4115,7 +4115,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let cpus = u32::try_from(usize::from_ne_bytes(bytes) & ALL_CPUS as usize)
             .expect("the mask of every CPU fits");
 
-        let pid = self.affinity_target_tid(pid)?;
+        let pid = self.sched_target_tid(pid)?;
         let cpus = (cpus != 0).then_some(cpus).ok_or(Errno::EINVAL);
         if pid != 0 {
             let inner = self.process().inner.lock();
@@ -4144,7 +4144,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
     /// Returns zero for the caller, or a TID visible to it before looking in the parent's thread
     /// map during `vfork`.
-    fn affinity_target_tid(&self, pid: i32) -> Result<i32, Errno> {
+    fn sched_target_tid(&self, pid: i32) -> Result<i32, Errno> {
         if pid == 0 || pid == self.sys_gettid() {
             Ok(0)
         } else {
@@ -4225,6 +4225,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         if pid < 0 {
             return Err(Errno::EINVAL);
         }
+        let pid = self.sched_target_tid(pid)?;
         if pid == 0 || self.has_process_or_thread(pid)? {
             Ok(())
         } else {

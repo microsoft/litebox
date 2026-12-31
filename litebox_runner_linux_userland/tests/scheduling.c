@@ -256,6 +256,9 @@ static void test_policies(void) {
     CHECK_ERRNO(sched_setscheduler(0, SCHED_OTHER, NULL), EINVAL);
     CHECK_ERRNO(sched_setscheduler(-1, SCHED_OTHER, &zero), EINVAL);
     CHECK_ERRNO(sched_setscheduler(NO_SUCH_TID, 100, &zero), ESRCH);
+    const struct sched_param *inaccessible = (const struct sched_param *)1;
+    CHECK_ERRNO(sched_setscheduler(NO_SUCH_TID, SCHED_OTHER, inaccessible), EFAULT);
+    CHECK_ERRNO(sched_setscheduler(-1, SCHED_OTHER, inaccessible), EINVAL);
     CHECK(sched_setparam(0, &zero) == 0);
     CHECK_ERRNO(sched_setparam(0, &one), EINVAL);
     CHECK_ERRNO(sched_setparam(NO_SUCH_TID, &zero), ESRCH);
@@ -266,8 +269,14 @@ static void test_policies(void) {
     CHECK(pthread_attr_init(&attr) == 0);
     CHECK(pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED) == 0);
     CHECK(pthread_attr_setschedpolicy(&attr, SCHED_OTHER) == 0);
-    CHECK(pthread_create(&thread, &attr, run_scheduled, NULL) == 0);
-    CHECK(pthread_join(thread, NULL) == 0);
+    int error = pthread_create(&thread, &attr, run_scheduled, NULL);
+    if (error == 0) {
+        CHECK(pthread_join(thread, NULL) == 0);
+    } else {
+        fprintf(stderr, "pthread_create: %s\n", strerror(error));
+        failures++;
+    }
+    CHECK(pthread_attr_destroy(&attr) == 0);
 }
 
 int main(int argc, char **argv) {
