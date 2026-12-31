@@ -9,8 +9,16 @@ litebox_util_log = { version = "0.1.0", path = "../litebox_util_log" }
 spin = { version = "0.10.0", default-features = false, features = ["once", "spin_mutex"] }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
+bitflags = "2.9.0"
+modular-bitfield = { version = "0.12.0", default-features = false }
+num_enum = { version = "0.7.3", default-features = false }
+thiserror = { version = "2.0.6", default-features = false }
 x86_64 = { version = "0.15.2", default-features = false, features = ["instructions"] }
 zerocopy = { version = "0.8", default-features = false, features = ["derive"] }
+
+[features]
+# The serial port on COM2, not COM1.
+serial-com2 = []
 
 [lints]
 workspace = true

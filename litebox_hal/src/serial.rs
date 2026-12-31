@@ -1,7 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! The serial port, for the kernel's own output: a 16550 UART on COM1.
+//! The serial port, for the kernel's own output: a 16550 UART on COM1, or on
+//! COM2 with the `serial-com2` feature (the legacy LVBS platform's `devbox`).
 //! Output is dropped if no UART answers.
 
 use core::fmt;
@@ -9,6 +10,12 @@ use spin::{Mutex, Once};
 use x86_64::instructions::port::{Port, PortReadOnly};
 
 const COM1: u16 = 0x3F8;
+const COM2: u16 = 0x2F8;
+const PORT: u16 = if cfg!(feature = "serial-com2") {
+    COM2
+} else {
+    COM1
+};
 
 const MAX_WAIT_ITERATIONS: u32 = 1_000_000;
 
@@ -99,7 +106,7 @@ static COM_ONCE: Once<Mutex<ComPort>> = Once::new();
 
 fn com() -> &'static Mutex<ComPort> {
     COM_ONCE.call_once(|| {
-        let mut com_port = ComPort::new(COM1);
+        let mut com_port = ComPort::new(PORT);
         com_port.init();
         Mutex::new(com_port)
     })
@@ -152,7 +159,7 @@ pub fn panic_print(args: core::fmt::Arguments) {
     }
     // Assume a UART is present: without one, writes go nowhere and the
     // transmit wait is bounded.
-    let mut com = ComPort::new(COM1);
+    let mut com = ComPort::new(PORT);
     com.available = true;
     let _ = com.write_fmt(args);
 }
