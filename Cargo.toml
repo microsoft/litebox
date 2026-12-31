@@ -71,6 +71,7 @@ members = [
     "dev_tools/compat_scanner",
     "dev_tools/guest_service_test_client",
     "dev_tools/magnetar_pack",
+    "vlitebox_externals",
 ]
 default-members = [
     "litebox",
