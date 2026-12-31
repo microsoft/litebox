@@ -4186,7 +4186,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// Handle syscall `sched_setscheduler`, or `sched_setparam` if `policy` is `None`.
     ///
     /// Only the policy and priority every thread already has can be set, since scheduling is up to
-    /// the host. The guest is unprivileged, so Linux would refuse it the real-time policies too.
+    /// the host.
     pub(crate) fn sys_sched_setscheduler(
         &self,
         pid: i32,

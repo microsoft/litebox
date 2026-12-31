@@ -131,7 +131,7 @@ static int exec_identity_check(void *unused) {
     if (vfork_child_pid == 1 && (getpgid(2) != -1 || errno != ESRCH)) {
         _exit(5);
     }
-    struct sched_param param = {0};
+    struct sched_param param = {.sched_priority = -1};
     if (sched_getscheduler(vfork_child_pid) != SCHED_OTHER ||
         sched_getparam(vfork_child_pid, &param) != 0 ||
         sched_setscheduler(vfork_child_pid, SCHED_OTHER, &param) != 0 ||
