@@ -4180,36 +4180,27 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// [`process_memory_barrier`](litebox::platform::ThreadProvider::process_memory_barrier).
     /// Elsewhere this fails like a Linux kernel built without `membarrier`.
     pub(crate) fn sys_membarrier(&self, command: i32, flags: u32) -> Result<usize, Errno> {
-        let registered = &self.process().membarrier_registered;
-        // Querying and registering issue a barrier too, to learn whether the platform has one.
-        let barrier = || {
-            if self.global.platform.process_memory_barrier() {
-                Ok(())
-            } else {
-                Err(Errno::ENOSYS)
-            }
-        };
+        // Every command issues the barrier, even one that fails or needs none, as only that tells
+        // whether the platform has one.
+        if !self.global.platform.process_memory_barrier() {
+            return Err(Errno::ENOSYS);
+        }
         if flags != 0 {
             return Err(Errno::EINVAL);
         }
+        let registered = &self.process().membarrier_registered;
         match command {
             MEMBARRIER_CMD_QUERY => {
-                barrier()?;
                 let supported =
                     MEMBARRIER_CMD_PRIVATE_EXPEDITED | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED;
                 Ok(supported.cast_unsigned() as usize)
             }
             MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED => {
-                barrier()?;
                 registered.store(true, Ordering::Relaxed);
                 Ok(0)
             }
-            MEMBARRIER_CMD_PRIVATE_EXPEDITED => {
-                if !registered.load(Ordering::Relaxed) {
-                    return Err(Errno::EPERM);
-                }
-                barrier().map(|()| 0)
-            }
+            MEMBARRIER_CMD_PRIVATE_EXPEDITED if registered.load(Ordering::Relaxed) => Ok(0),
+            MEMBARRIER_CMD_PRIVATE_EXPEDITED => Err(Errno::EPERM),
             _ => Err(Errno::EINVAL),
         }
     }
