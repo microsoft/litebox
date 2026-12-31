@@ -6,7 +6,7 @@
 
 use std::fs::Permissions;
 use std::io;
-use std::os::fd::{IntoRawFd as _, OwnedFd};
+use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -104,9 +104,13 @@ pub fn connect_bridge(path: &Path) -> io::Result<UnixStream> {
     Ok(stream)
 }
 
-/// A ttrpc client on the guest service's `stream`.
 pub fn client(stream: UnixStream) -> ttrpc::Result<ttrpc::Client> {
-    ttrpc::Client::new(stream.into_raw_fd())
+    use std::mem::ManuallyDrop;
+
+    // ttrpc 0.8.6 returns Err only if its socket pair allocation fails, before
+    // taking ownership. A panic spawning its threads can come after the transfer.
+    let stream = ManuallyDrop::new(stream);
+    ttrpc::Client::new(stream.as_raw_fd()).inspect_err(|_| drop(ManuallyDrop::into_inner(stream)))
 }
 
 #[cfg(test)]
@@ -114,6 +118,34 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::private_root;
+
+    #[test]
+    fn a_failed_ttrpc_client_closes_its_socket() {
+        use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+        use std::io::Read as _;
+        use std::os::unix::net::UnixStream;
+
+        if std::env::var_os("NEXTEST_EXECUTION_MODE").is_none_or(|mode| mode != "process-per-test")
+        {
+            return;
+        }
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        // Leave no descriptors for ttrpc's internal socket pair.
+        let limit = getrlimit(Resource::Nofile);
+        setrlimit(
+            Resource::Nofile,
+            Rlimit {
+                current: Some(0),
+                ..limit
+            },
+        )
+        .unwrap();
+        let result = super::client(socket);
+        setrlimit(Resource::Nofile, limit).unwrap();
+        assert!(result.is_err());
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    }
 
     #[test]
     fn a_state_root_must_be_a_directory_only_its_user_writes() {

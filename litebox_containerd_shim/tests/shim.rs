@@ -314,8 +314,17 @@ struct Shim {
     daemon: Child,
     client: TaskClient,
     events: Arc<EventLog>,
-    _event_server: Server,
+    event_server: Server,
     bundle: PathBuf,
+}
+
+fn event_server(socket: &Path, events: Arc<EventLog>) -> Server {
+    let mut server = Server::new()
+        .bind(&format!("unix://{}", socket.display()))
+        .unwrap()
+        .register_service(create_events(events));
+    server.start().unwrap();
+    server
 }
 
 impl Shim {
@@ -371,11 +380,7 @@ impl Shim {
         std::fs::write(bundle.join("config.json"), config.to_string()).unwrap();
         let events = Arc::new(EventLog::new(NAMESPACE));
         let event_socket = dir.path().join("events.sock");
-        let mut event_server = Server::new()
-            .bind(&format!("unix://{}", event_socket.display()))
-            .unwrap()
-            .register_service(create_events(events.clone()));
-        event_server.start().unwrap();
+        let event_server = event_server(&event_socket, events.clone());
         // Like containerd, run the daemon in a directory with its `log`.
         let work = dir.path().join("shim");
         std::fs::create_dir(&work).unwrap();
@@ -447,7 +452,7 @@ impl Shim {
             daemon,
             client,
             events,
-            _event_server: event_server,
+            event_server,
             bundle,
         }
     }
@@ -2557,6 +2562,12 @@ fn as_root_the_broker_joins_or_creates_the_container_s_network_namespace(backend
 fn a_created_container_is_deleted_with_its_broker(backend: Backend) {
     let mut shim = Shim::launch(backend, &process(&["guest", "exit", "0"]));
     let pid = shim.create().unwrap();
+    // The first server must have accepted the connection before containerd restarts.
+    assert_eq!(shim.events(1), ["/tasks/create c"]);
+    let socket = shim.dir.path().join("events.sock");
+    std::fs::remove_file(&socket).unwrap();
+    let replacement = event_server(&socket, shim.events.clone());
+    std::mem::replace(&mut shim.event_server, replacement).shutdown();
     let image = match backend {
         Backend::Userland => "rootfs.tar",
         Backend::Vm | Backend::CloudHypervisor => "payload.tar",

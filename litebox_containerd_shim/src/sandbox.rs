@@ -31,9 +31,11 @@ use self::linux::{
     socket_dir, socket_root, temp_dir, unmount_rootfs,
 };
 #[cfg(unix)]
+pub(crate) use self::unix::client;
+#[cfg(unix)]
 use self::unix::{
-    Lock, client, connect_bridge, create_dir, create_traversable, default_state_root, lock,
-    private_root, wait_lock,
+    Lock, connect_bridge, create_dir, create_traversable, default_state_root, lock, private_root,
+    wait_lock,
 };
 #[cfg(windows)]
 pub(crate) use self::windows::{
