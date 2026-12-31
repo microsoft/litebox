@@ -228,11 +228,15 @@ fn aarch64_metadata_projects_text_into_file_mapping() {
     assert_eq!(ranges.identified().len(), 1);
     assert_eq!(ranges.identified()[0], 0x110..0x140);
 
-    let ranges = metadata.ranges_for_mapping(0x100, 0x40).unwrap();
+    let mut ranges = metadata.ranges_for_mapping(0x100, 0x40).unwrap();
     assert_eq!(ranges.executable().len(), 1);
     assert_eq!(ranges.executable()[0], 0x10..0x40);
     assert_eq!(ranges.identified().len(), 1);
     assert_eq!(ranges.identified()[0], 0x10..0x40);
+
+    ranges.append_at(0x1000, &ranges.clone());
+    assert_eq!(ranges.executable(), [0x10..0x40, 0x1010..0x1040]);
+    assert_eq!(ranges.identified(), [0x10..0x40, 0x1010..0x1040]);
 }
 
 #[test]

@@ -117,7 +117,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
     pub(super) fn code_rewriter(
         _state: &ElfPatchState,
         _code: UserPtrMut<u8>,
-        _file_offset: Option<usize>,
         _len: usize,
     ) -> CodeRewriter {
         CodeRewriter

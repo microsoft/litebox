@@ -183,13 +183,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
     /// Returns the rewriter of the known text sections mapped in `code`, or of all of `code`
     /// if the file has no usable section table.
-    ///
-    /// Finds the sections through the recorded mappings, since an `mprotect` range has no file
-    /// offset and may span several.
     pub(super) fn code_rewriter(
         state: &ElfPatchState,
         code: UserPtrMut<u8>,
-        _file_offset: Option<usize>,
         len: usize,
     ) -> CodeRewriter {
         let Some(text) = &state.arch.text else {
@@ -197,17 +193,13 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 ranges: core::iter::once(0..len).collect(),
             };
         };
-        let code = code.as_usize()..code.as_usize() + len;
         let mut ranges = Vec::new();
-        for (mapping, &base) in state.file_mappings.overlapping(code.clone()) {
-            let mapped = mapping.start.max(code.start)..mapping.end.min(code.end);
-            let file = mapped.start.wrapping_sub(base)..mapped.end.wrapping_sub(base);
+        for (position, file) in state.mapped_file_ranges(code.as_usize()..code.as_usize() + len) {
             for section in text {
                 let start = section.start.max(file.start);
                 let end = section.end.min(file.end);
                 if start < end {
-                    let shift = mapped.start - code.start;
-                    ranges.push(start - file.start + shift..end - file.start + shift);
+                    ranges.push(start - file.start + position..end - file.start + position);
                 }
             }
         }

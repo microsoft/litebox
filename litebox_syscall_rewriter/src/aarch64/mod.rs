@@ -59,13 +59,20 @@ pub(crate) struct ScanSections<'a> {
 }
 
 /// Mapping-relative ranges used by AArch64 patch-site scanning.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CodeScanRanges {
     pub(crate) executable: Vec<Range<usize>>,
     pub(crate) identified: Vec<Range<usize>>,
 }
 
 impl CodeScanRanges {
+    /// Appends the ranges of another mapping, which starts `position` bytes into this one.
+    pub fn append_at(&mut self, position: usize, other: &Self) {
+        let shifted = |range: &Range<usize>| range.start + position..range.end + position;
+        self.executable.extend(other.executable.iter().map(shifted));
+        self.identified.extend(other.identified.iter().map(shifted));
+    }
+
     /// Mapping-relative executable ranges.
     pub fn executable(&self) -> &[Range<usize>] {
         &self.executable
@@ -86,6 +93,9 @@ pub struct ElfCodeMetadata {
 impl ElfCodeMetadata {
     /// Parse an ELF image in aligned storage, relocating an unaligned program
     /// header table within that storage if required by the object parser.
+    ///
+    /// Fails if executable code is misaligned in the file, because its mapping
+    /// could not be scanned.
     pub fn parse_aligned_in_place(aligned: &mut [u64], byte_len: usize) -> Result<Self> {
         let bytes = aligned.as_mut_bytes();
         if byte_len > bytes.len() {
@@ -101,14 +111,26 @@ impl ElfCodeMetadata {
                 "code metadata requires an AArch64 ELF".into(),
             ));
         }
-        match elf_code_metadata(&file) {
-            Ok(metadata) => Ok(metadata),
-            Err(InternalError::Public(error)) => Err(error),
-            Err(InternalError::NoTextSectionFound) => Err(Error::UnsupportedExecutable(
-                "AArch64 ELF has no executable code ranges".into(),
-            )),
+        let metadata = match elf_code_metadata(&file) {
+            Ok(metadata) => metadata,
+            Err(InternalError::Public(error)) => return Err(error),
+            Err(InternalError::NoTextSectionFound) => {
+                return Err(Error::UnsupportedExecutable(
+                    "AArch64 ELF has no executable code ranges".into(),
+                ));
+            }
             Err(error) => unreachable!("unexpected metadata error: {error:?}"),
+        };
+        if metadata
+            .executable
+            .iter()
+            .any(|range| range.size != 0 && !range.file_offset.is_multiple_of(INSN_BYTES_U64))
+        {
+            return Err(Error::ParseError(
+                "AArch64 executable range is not 4-byte aligned in the file".into(),
+            ));
         }
+        Ok(metadata)
     }
 
     /// Project ELF file ranges into one file-backed mapping.
