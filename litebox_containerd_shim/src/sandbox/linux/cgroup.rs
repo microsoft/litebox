@@ -296,6 +296,8 @@ fn destroy(dir: &Path, ino: u64) -> io::Result<()> {
             let members = || -> io::Result<HashSet<Pid>> {
                 std::io::read_to_string(open("cgroup.threads", OFlags::RDONLY)?)?
                     .lines()
+                    // An exiting thread that has already lost its TID.
+                    .filter(|line| *line != "0")
                     .map(|line| {
                         line.parse()
                             .ok()
