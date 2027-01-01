@@ -22,10 +22,14 @@ pub const PATH_KEY: &str = "litebox.init";
 pub const DEFAULT_PATH: &str = "/.litebox/guest-service";
 
 /// The command line's keys for the POSIX user and group IDs of a POSIX guest's init, which go
-/// together, and which the kernel passes to init's runner as `--guest-uid` and `--guest-gid`;
-/// without them, the runner chooses.
+/// together. They build the security of init's process (by default, as user and group 1000), and
+/// the kernel also passes them to init's runner as `--guest-uid` and `--guest-gid`.
 pub const GUEST_UID_KEY: &str = "litebox.guest_uid";
 pub const GUEST_GID_KEY: &str = "litebox.guest_gid";
+
+/// The command line's key for the POSIX supplementary groups of a POSIX guest's init, a
+/// comma-separated list of IDs, in any order, for the security of init's process.
+pub const GUEST_GROUPS_KEY: &str = "litebox.guest_groups";
 
 /// The command line's key that, set to `1`, makes `rootfs.tar` a pod's archive (see
 /// `litebox_broker_vm_kernel::Config::pod_archive`).

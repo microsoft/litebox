@@ -542,7 +542,7 @@ mod tests {
         let sender = process(&broker);
         let target = process(&broker);
         let other = process(&broker);
-        let thread = target.create_thread().unwrap();
+        let thread = target.create_thread(target.initial_thread_id()).unwrap();
         let initial = target.initial_thread_id();
         let sink = Arc::new(TestReadinessSink::default());
         let handle = super::open(&target, sink.clone()).unwrap();
@@ -636,7 +636,9 @@ mod tests {
     fn threads_of_an_ended_process_drop_their_signals() {
         let broker = broker();
         let sender = process(&broker);
-        let target = sender.create_child(sender.pid_namespace(), false).unwrap();
+        let target = sender
+            .create_test_child(sender.pid_namespace(), false)
+            .unwrap();
         target.complete_start().unwrap();
         let initial = target.initial_thread_id();
         let to_initial = SignalTarget::Thread {
@@ -672,8 +674,8 @@ mod tests {
             super::send(&other, SignalTarget::All, 0),
             Err(BrokerError::UnknownObject)
         );
-        let first = root.create_child(root.pid_namespace(), false).unwrap();
-        let second = root.create_child(root.pid_namespace(), false).unwrap();
+        let first = root.create_test_child(root.pid_namespace(), false).unwrap();
+        let second = root.create_test_child(root.pid_namespace(), false).unwrap();
         crate::process_group::set(&root, second.id(), second.id().into()).unwrap();
         let sink = Arc::new(TestReadinessSink::default());
         let handles = [&root, &other, &first, &second]

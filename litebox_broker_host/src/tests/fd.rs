@@ -110,7 +110,7 @@ fn descriptor_tables_copy_and_commit_exec() {
         &parent,
         BrokerOperation::Process(ProcessRequest::AllocateChild(AllocateChildRequest {
             vfork: true,
-            ..AllocateChildRequest::default()
+            ..AllocateChildRequest::new(parent.initial_thread_id())
         })),
         &buffers,
         &readiness,

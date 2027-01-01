@@ -3,7 +3,7 @@
 
 //! A module to house all the code for the top-level [`LiteBox`] object.
 
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
 use litebox_broker_protocol::ProcessId;
 
 use litebox_broker_local::BrokerLocal;
@@ -52,6 +52,7 @@ impl<Platform: RawSyncPrimitivesProvider> LiteBox<Platform> {
             platform,
             None,
             Arc::new(broker::BrokerPollableRegistry::new()),
+            Vec::new(),
         )
     }
 
@@ -76,6 +77,7 @@ impl<Platform: RawSyncPrimitivesProvider> LiteBox<Platform> {
         Channel: LocalCallChannel + Send + Sync + 'static,
     {
         let broker_pollables = Arc::new(broker::BrokerPollableRegistry::new());
+        let presentation = broker_local.presentation().to_vec();
         let broker_control: Arc<dyn broker::BrokerControl> =
             Arc::new(broker::BrokerLocalControl::<Platform, Channel>::new(
                 broker_local,
@@ -85,6 +87,7 @@ impl<Platform: RawSyncPrimitivesProvider> LiteBox<Platform> {
             platform,
             Some(Arc::clone(&broker_control)),
             broker_pollables,
+            presentation,
         );
         (litebox, broker_control)
     }
@@ -109,6 +112,7 @@ impl<Platform: RawSyncPrimitivesProvider> LiteBox<Platform> {
         platform: &'static Platform,
         broker_control: Option<Arc<dyn broker::BrokerControl>>,
         broker_pollables: Arc<broker::BrokerPollableRegistry<Platform>>,
+        presentation: Vec<u8>,
     ) -> Self {
         // This check ensures that there is exactly one `LiteBox` instance in the process.
         //
@@ -155,6 +159,7 @@ impl<Platform: RawSyncPrimitivesProvider> LiteBox<Platform> {
                 descriptors,
                 broker: broker_control,
                 broker_pollables,
+                presentation,
             }),
         }
     }
@@ -187,6 +192,14 @@ impl<Platform: RawSyncPrimitivesProvider> LiteBox<Platform> {
 
     pub(crate) fn broker_control(&self) -> Option<Arc<dyn broker::BrokerControl>> {
         self.x.broker.clone()
+    }
+
+    /// Returns this process's presentation map: bytes the broker delivered
+    /// unchanged from its root (a child takes its creator's), for the shim
+    /// to decode. It is empty without a broker.
+    #[must_use]
+    pub fn presentation(&self) -> &[u8] {
+        &self.x.presentation
     }
 
     /// Returns a reader of the broker's monotonic and wall-clock times, in that order, for a
@@ -252,4 +265,6 @@ pub(crate) struct LiteBoxX<Platform: RawSyncPrimitivesProvider> {
     descriptors: RwLock<Platform, Descriptors<Platform>>,
     broker: Option<Arc<dyn broker::BrokerControl>>,
     broker_pollables: Arc<broker::BrokerPollableRegistry<Platform>>,
+    /// The presentation map the broker delivered, empty without a broker.
+    presentation: Vec<u8>,
 }
