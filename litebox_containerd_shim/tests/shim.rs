@@ -1409,6 +1409,26 @@ fn with_mount_privilege_a_pod_s_application_container_runs_from_its_image(backen
     shim.configure(|spec| spec["annotations"] = serde_json::json!({SANDBOX_ID: "c"}));
     let pid = shim.create().unwrap();
     shim.start("").unwrap();
+    // Each hook waits for an exec in the sandbox to finish, including its Delete.
+    let release = shim.mkfifo("release");
+    let mut gate = File::options()
+        .read(true)
+        .write(true)
+        .open(&release)
+        .unwrap();
+    let hook = script(
+        &shim,
+        "block",
+        "cat >/dev/null\necho ready >\"$1\"\nread -r line <\"$2\"\necho done >>\"$1\"\n",
+    );
+    let stages = ["createRuntime", "poststart", "poststop"];
+    shim.configure(|spec| {
+        for stage in stages {
+            spec["hooks"][stage] = serde_json::json!([{
+                "path": hook, "args": ["block", shim.path(stage), release], "timeout": 30,
+            }]);
+        }
+    });
     let later = application(&shim, "d", &["guest", "read", "/bin", "/etc/later"]);
     std::fs::write(later.join("rootfs/etc/later"), "later\n").unwrap();
     let create = CreateTaskRequest {
@@ -1417,31 +1437,43 @@ fn with_mount_privilege_a_pod_s_application_container_runs_from_its_image(backen
         stdout: format!("file://{}", shim.path("d.out")),
         ..Default::default()
     };
-    assert_eq!(shim.client.create(deadline(), &create).unwrap().pid, pid);
-    // Unpacked, the image is gone.
-    let images = shim.state_dir().join("images");
-    assert_eq!(std::fs::read_dir(images).unwrap().count(), 0);
-    let start = StartRequest {
-        id: "d".to_owned(),
-        ..Default::default()
-    };
-    shim.client.start(deadline(), &start).unwrap();
-    let wait = WaitRequest {
-        id: "d".to_owned(),
-        ..Default::default()
-    };
-    assert_eq!(shim.client.wait(deadline(), &wait).unwrap().exit_status, 0);
-    assert!(shim.output("d.out").ends_with("link=usr/bin\nlater\n"));
-    // The sandbox's root is its own.
-    assert_eq!(
-        shim.run("e1", &["guest", "read", "/bin", "/etc/later"]).0,
-        82
-    );
-    let delete = DeleteRequest {
-        id: "d".to_owned(),
-        ..Default::default()
-    };
-    shim.client.delete(deadline(), &delete).unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for stage in stages {
+                shim.wait_output(stage, "ready\n");
+                assert_eq!(shim.run(stage, &["guest", "exit", "0"]).0, 0);
+                writeln!(gate, "go").unwrap();
+            }
+        });
+        assert_eq!(shim.client.create(deadline(), &create).unwrap().pid, pid);
+        // Unpacked, the image is gone.
+        let images = shim.state_dir().join("images");
+        assert_eq!(std::fs::read_dir(images).unwrap().count(), 0);
+        let start = StartRequest {
+            id: "d".to_owned(),
+            ..Default::default()
+        };
+        shim.client.start(deadline(), &start).unwrap();
+        let wait = WaitRequest {
+            id: "d".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(shim.client.wait(deadline(), &wait).unwrap().exit_status, 0);
+        assert!(shim.output("d.out").ends_with("link=usr/bin\nlater\n"));
+        // The sandbox's root is its own.
+        assert_eq!(
+            shim.run("e1", &["guest", "read", "/bin", "/etc/later"]).0,
+            82
+        );
+        let delete = DeleteRequest {
+            id: "d".to_owned(),
+            ..Default::default()
+        };
+        shim.client.delete(deadline(), &delete).unwrap();
+    });
+    for stage in stages {
+        assert_eq!(shim.output(stage), "ready\ndone\n", "{stage}");
+    }
     assert!(!is_gone(pid));
     shim.kill("", 9, false).unwrap();
     assert_eq!(shim.wait(""), 137);
